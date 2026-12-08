@@ -69,7 +69,7 @@
   margin: 1.2em 0 0.5em;
   color: var(--dsw-alias-label-primary, #0f1115);
 }
-.ds-studio .cm-line:has(> .ds-md-heading) { font-size: 1.32em; }
+.ds-studio .cm-line:has(.ds-md-heading) { font-size: 1.32em; }
 .ds-readonly h1 { font-size: 1.6em; }
 .ds-readonly h2 { font-size: 1.32em; }
 .ds-readonly h3 { font-size: 1.14em; }
