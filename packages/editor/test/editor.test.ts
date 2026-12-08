@@ -93,11 +93,9 @@ describe("rail greedy layout", () => {
     expect(tops.get("b")).toBe(70);
     expect(tops.get("c")).toBe(400);
   });
-  it("pins the active card to its anchor and pushes both ways", () => {
+  it("moves the active card down when its preceding cards cannot fit above it", () => {
     const { tops } = layoutRail({ items: [{ id: "a", y: 10, above: false }, { id: "b", y: 40, above: false }, { id: "c", y: 60, above: false }], heights, activeId: "c", gap: 10 });
-    expect(tops.get("c")).toBe(60);
-    expect(tops.get("b")!).toBeLessThanOrEqual(0);
-    expect(tops.get("a")!).toBeLessThanOrEqual(tops.get("b")! - 60);
+    expect([...tops]).toEqual([["a", 0], ["b", 60], ["c", 120]]);
   });
 });
 
