@@ -88,6 +88,7 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
         prefixContext: text("prefixContext") ?? "",
         suffixContext: text("suffixContext") ?? "",
         ...(text("provider") && text("model") ? { provider: text("provider"), model: text("model") } : {}),
+        ...(Array.isArray(body.marks) ? { marks: body.marks.filter(inlineMarkRef) as never } : {}),
       }, request.signal);
     } },
     { method: "POST", path: `${API_PREFIX}/doc/save`, handler: async ({ body }) => {
@@ -178,6 +179,37 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
         thread: body.thread as never,
       });
     } },
+    { method: "GET", path: `${API_PREFIX}/marks`, handler: async ({ query }) =>
+      service.listMarks(query.get("workdir") || undefined, query.get("file") || undefined).then((marks) => ({ marks, seq: service.currentSeq() })) },
+    { method: "POST", path: `${API_PREFIX}/marks/set`, handler: async ({ body }) => {
+      const anchor = body.anchor;
+      if (anchor !== undefined && !isRecord(anchor)) throw new ServiceError("anchor must be an object", 400, "BAD_REQUEST");
+      const kind = body.kind;
+      if (kind !== undefined && kind !== "keep" && kind !== "like" && kind !== "note") throw new ServiceError("kind must be one of keep | like | note", 400, "BAD_REQUEST");
+      return service.setMark({
+        workdir: typeof body.workdir === "string" ? body.workdir : undefined,
+        file: str(typeof body.file === "string" ? body.file : null, "file"),
+        ...(typeof body.id === "string" && body.id ? { id: body.id } : {}),
+        kind,
+        ...(typeof body.expectedHash === "string" ? { expectedHash: body.expectedHash } : {}),
+        ...(anchor ? { anchor: anchor as never } : {}),
+        ...(typeof body.quote === "string" ? { quote: body.quote } : {}),
+        ...(typeof body.hintLine === "number" ? { hintLine: body.hintLine } : {}),
+        ...(body.note === null ? { note: null } : typeof body.note === "string" ? { note: body.note } : {}),
+      });
+    } },
+    { method: "POST", path: `${API_PREFIX}/marks/import`, handler: async ({ body }) =>
+      service.importMarks(
+        typeof body.workdir === "string" ? body.workdir : undefined,
+        str(typeof body.file === "string" ? body.file : null, "file"),
+        str(typeof body.sourceFile === "string" ? body.sourceFile : null, "sourceFile"),
+      ) },
+    { method: "POST", path: `${API_PREFIX}/marks/remove`, handler: async ({ body }) =>
+      service.removeMark({
+        workdir: typeof body.workdir === "string" ? body.workdir : undefined,
+        file: str(typeof body.file === "string" ? body.file : null, "file"),
+        id: str(typeof body.id === "string" ? body.id : null, "id"),
+      }) },
     { method: "POST", path: `${API_PREFIX}/doc/apply-revision`, handler: async ({ body }) => {
       if (!isRecord(body.edits) && !Array.isArray(body.edits)) throw new ServiceError("edits must be an array", 400, "BAD_REQUEST");
       return service.applyRevision({
@@ -196,6 +228,14 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A highlighter mark reference as the editor sends it (see `InlineMarkRef` in core). */
+function inlineMarkRef(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (value.kind === "keep" || value.kind === "like" || value.kind === "note") && typeof value.quote === "string"
+    && typeof value.startLine === "number" && typeof value.endLine === "number" && typeof value.insideSelection === "boolean"
+    && (value.note === undefined || typeof value.note === "string");
 }
 
 /** Error → HTTP status mapping shared by every route. */

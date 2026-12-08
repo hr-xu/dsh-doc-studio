@@ -1,7 +1,7 @@
 /**
  * High-quality sample documents and preset comments for the offline playground.
  */
-import type { CommentThread, StorageMode } from "./types.js";
+import type { CommentThread, Mark, StorageMode } from "./types.js";
 
 export const PLAYGROUND_WORKDIR = "playground://samples";
 
@@ -177,6 +177,8 @@ export const SAMPLE_FILES = [SAMPLE_MD_PATH, SAMPLE_TEX_PATH];
 export interface MockStore {
   docs: Map<string, { content: string; storageMode: StorageMode; hash: number }>;
   threads: CommentThread[];
+  /** Highlighter marks (empty until the user adds some). */
+  marks?: Mark[];
 }
 
 export function createMockStore(): MockStore {

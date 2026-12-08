@@ -15,6 +15,7 @@ import { Facet, StateEffect, StateField, type EditorState, type Extension } from
 import { Decoration, EditorView, keymap, showTooltip, type DecorationSet, type DOMEventHandlers, type Tooltip, type ViewUpdate } from "@codemirror/view";
 import { buildAnchor } from "../anchor.js";
 import type { ResolvedRange, TextQuoteAnchor } from "../types.js";
+import { marksHandlers } from "./marks.js";
 
 export interface CommentEntry {
   id: string;
@@ -58,6 +59,7 @@ export const commentsHandlers = Facet.define<CommentsHandlers, CommentsHandlers>
 
 export const CAPSULE_BUTTONS = [
   { kind: "comment", label: "批注", title: "为选中内容添加批注 (⌘⇧M)" },
+  { kind: "mark", label: "标记", title: "用荧光笔标记：保留 ⌘⇧1 · 佳作 ⌘⇧2 · 留意 ⌘⇧3" },
   { kind: "edit", label: "改写 ⌘K", title: "用模型精修选中内容" },
   { kind: "ask", label: "提问", title: "针对选中内容提问" },
 ] as const;
@@ -168,7 +170,11 @@ const createCapsule: Tooltip["create"] = (view) => {
       const selection = selectionAnchor(view);
       if (!selection) return;
       const handlers = view.state.facet(commentsHandlers);
-      if (spec.kind === "comment") {
+      if (spec.kind === "mark") {
+        view.state.facet(marksHandlers).onPickMark?.({ anchor: selection.anchor, range: selection.range });
+        // collapse the selection so the capsule goes away while the kind picker is open
+        view.dispatch({ selection: { anchor: selection.to }, effects: refreshSelectionEffect.of(null) });
+      } else if (spec.kind === "comment") {
         handlers.onStartDraft?.(selection.anchor, selection.range);
         // keep the visual anchor: the draft highlight replaces the browser selection
         view.dispatch({ selection: { anchor: selection.to }, effects: [setDraftRangeEffect.of({ from: selection.from, to: selection.to }), setActiveCommentEffect.of(null)] });
@@ -316,6 +322,7 @@ export function showContextMenu(view: EditorView, event: MouseEvent): boolean {
   if (!selection) return true;
   const items: FloatingMenuItem[] = [];
   if (handlers.onStartDraft) items.push({ id: "comment", label: "添加批注 (⌘⇧M)", run: () => handlers.onStartDraft?.(selection.anchor, selection.range) });
+  if (view.state.facet(marksHandlers).onPickMark) items.push({ id: "mark", label: "荧光笔标记… (⌘⇧1/2/3)", run: () => view.state.facet(marksHandlers).onPickMark?.({ anchor: selection.anchor, range: selection.range }) });
   if (handlers.onCmdK) {
     items.push({ id: "edit", label: "AI 改写选区 (⌘K)", run: () => handlers.onCmdK?.(selection.from, selection.to, "edit") });
     items.push({ id: "ask", label: "针对选区提问", run: () => handlers.onCmdK?.(selection.from, selection.to, "ask") });

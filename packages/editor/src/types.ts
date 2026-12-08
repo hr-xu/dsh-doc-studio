@@ -56,6 +56,39 @@ export interface CommentThread {
   updatedAt: string;
 }
 
+/**
+ * Highlighter mark kinds. Shape encodes strength, colour encodes the kind:
+ *  - `keep` 保留 — solid underline; the wording must survive verbatim.
+ *  - `like` 佳作 — highlighter; a style to keep and match.
+ *  - `note` 留意 — dotted underline; a detail to keep accurate.
+ */
+export type MarkKind = "keep" | "like" | "note";
+export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
+export const MARK_LABELS: Record<MarkKind, string> = { keep: "保留", like: "佳作", note: "留意" };
+export const MARK_MEANINGS: Record<MarkKind, string> = {
+  keep: "一字不改地保留",
+  like: "喜欢的写法，新写的文字照这个风格来",
+  note: "在意的细节，保持准确",
+};
+
+/** A highlighter mark; structurally identical to `Mark` in `packages/core`. */
+export interface Mark {
+  id: string;
+  file: string;
+  kind: MarkKind;
+  anchor: TextQuoteAnchor;
+  originalQuote?: string;
+  candidate?: { quote: string; range: ResolvedRange };
+  /** The human's optional one-line reason. */
+  note?: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Runtime: fuzzy anchoring failed. */
+  orphaned?: boolean;
+  /** Runtime: where the anchor resolves in the current text. */
+  resolvedRange?: ResolvedRange;
+}
+
 export type StorageMode = "sidecar" | "inline";
 
 export interface DocPayload {
@@ -63,6 +96,8 @@ export interface DocPayload {
   content: string;
   storageMode: StorageMode;
   threads: CommentThread[];
+  /** Highlighter marks resolved against `content`. */
+  marks?: Mark[];
   baselineHash: string;
   /** Inline-mode migration rewrote the body on load. */
   updatedDocText?: string;
@@ -98,6 +133,27 @@ export interface ResolveInput {
   threadId: string;
   status: "open" | "resolved";
   resolutionNote?: string;
+}
+
+export interface SetMarkInput {
+  workdir?: string;
+  file: string;
+  /** Present when an existing mark is changed instead of added. */
+  id?: string;
+  /** Omitted on an update: keeps the mark's kind. */
+  kind?: MarkKind;
+  anchor?: TextQuoteAnchor;
+  expectedHash?: string;
+  /** `null` clears the note; omitted keeps the current one. */
+  note?: string | null;
+}
+export interface RemoveMarkInput {
+  workdir?: string;
+  file: string;
+  id: string;
+}
+export interface MarkMutationResult {
+  marks: Mark[];
 }
 
 /** Result of a mutation that may rewrite the document in `inline` storage mode. */
@@ -183,6 +239,10 @@ export interface DocStudioAdapter {
   /** Apply a reviewed candidate revision hunk by hunk; 409 when the base text is stale. */
   applyRevision(input: ApplyRevisionInput): Promise<ApplyRevisionResult>;
   setStorageMode(workdir: string, file: string, targetMode: StorageMode): Promise<StorageModeResult>;
+  /** Add a mark, or change the one with `id`. */
+  setMark(input: SetMarkInput): Promise<MarkMutationResult>;
+  importMarks(workdir: string, file: string, sourceFile: string): Promise<MarkMutationResult & { added: number }>;
+  removeMark(input: RemoveMarkInput): Promise<MarkMutationResult & { removed: Mark }>;
   /** Register dirty/draft state and read the file's sync snapshot (M2). */
   watchSync(input: SyncWatchInput): Promise<SyncState>;
   /** Write a human decision (Accept/Reject) back to disk and move the baseline. */
@@ -206,6 +266,18 @@ export interface InlineEditInput {
   suffixContext: string;
   provider?: string;
   model?: string;
+  /** Highlighter marks inside the context window, for the model to respect. */
+  marks?: InlineMarkRef[];
+}
+
+/** One highlighter mark as sent with a Cmd+K request (mirrors `InlineMarkRef` in core). */
+export interface InlineMarkRef {
+  kind: MarkKind;
+  quote: string;
+  note?: string;
+  startLine: number;
+  endLine: number;
+  insideSelection: boolean;
 }
 
 /** One selectable model route (`provider/model`), as listed by the Host. */
@@ -281,7 +353,7 @@ export interface SyncResolveResult {
 
 export type StudioEvent =
   | { type: "sync"; seq: number; workdir: string; state: SyncState }
-  | { type: "comments"; seq: number; workdir: string; file: string; storageMode: StorageMode; threads: CommentThread[] }
+  | { type: "comments"; seq: number; workdir: string; file: string; storageMode: StorageMode; threads: CommentThread[]; marks?: Mark[] }
   | { type: "rotate"; seq?: number };
 
 /** Compact pointer instruction handed to the Composer (text is what the model receives). */

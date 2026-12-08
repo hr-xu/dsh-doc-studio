@@ -13,10 +13,11 @@
  *  - `Ask`: streamed into the panel only (markdown + KaTeX); the document is
  *    never touched.
  */
-import { Facet, Prec, Transaction, type Extension } from "@codemirror/state";
+import { Facet, Prec, Transaction, type EditorState, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import type { MergeDiffController } from "./merge-diff.js";
-import type { DocStudioAdapter, InlineEditInput, InlineEditMeta } from "../types.js";
+import type { DocStudioAdapter, InlineEditInput, InlineMarkRef, InlineEditMeta } from "../types.js";
+import { marksInRange } from "./marks.js";
 export type { InlineEditMeta };
 
 /** Every programmatic doc change of a session carries this userEvent (never "revert"/"accept"). */
@@ -46,6 +47,34 @@ export function contextWindows(doc: string, from: number, to: number, lines = CO
 }
 
 export type InlineSessionPhase = "idle" | "streaming" | "done" | "aborted" | "error";
+
+/**
+ * Highlighter marks overlapping [windowFrom, windowTo) as the model receives them, strongest
+ * kind first. `quote` is the current text (the mark follows the document), lines are 1-based.
+ */
+export function marksForPrompt(state: EditorState, doc: string, windowFrom: number, windowTo: number, selectionFrom: number, selectionTo: number): InlineMarkRef[] {
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < doc.length; i++) if (doc.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  const lineOf = (pos: number) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= pos) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  return marksInRange(state, windowFrom, windowTo)
+    .map((mark) => ({
+      kind: mark.kind,
+      quote: doc.slice(mark.from, mark.to),
+      ...(mark.note ? { note: mark.note } : {}),
+      startLine: lineOf(mark.from),
+      endLine: lineOf(Math.max(mark.from, mark.to - 1)),
+      insideSelection: mark.to > selectionFrom && mark.from < selectionTo,
+    }));
+}
 
 export interface InlineRun {
   mode: "edit" | "ask";
@@ -82,6 +111,8 @@ export interface InlineEditSessionDeps {
    * a word-level review inside the preview instead.
    */
   showDiff?: () => boolean;
+  /** Highlighter marks of the current editor state; those inside the context window go to the model. */
+  marks?: () => EditorState | undefined;
   /** Persist the accepted text (default: `adapter.saveDoc`); returns when the baseline is refreshed. */
   persist?: (run: InlineRun, text: string) => Promise<void>;
   onChange: (snapshot: InlineEditSessionSnapshot) => void;
@@ -118,6 +149,8 @@ export class InlineEditSession {
     const to = Math.min(request.to, doc.length);
     const selection = doc.slice(from, to);
     const { prefixContext, suffixContext } = contextWindows(doc, from, to);
+    const markState = this.deps.marks?.();
+    const markRefs = markState ? marksForPrompt(markState, doc, from - prefixContext.length, to + suffixContext.length, from, to) : [];
     const run: InlineRun = {
       mode: request.mode,
       from,
@@ -147,6 +180,7 @@ export class InlineEditSession {
       selection: run.selection,
       prefixContext,
       suffixContext,
+      ...(markRefs.length > 0 ? { marks: markRefs } : {}),
       ...(request.provider ? { provider: request.provider } : {}),
       ...(request.model ? { model: request.model } : {}),
     };

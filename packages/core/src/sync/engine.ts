@@ -66,6 +66,8 @@ export interface CommentsEvent {
   /** Re-anchored threads after the change — clients apply them directly instead of re-fetching. */
   threads?: unknown[];
   storageMode?: string;
+  /** Highlighter marks re-anchored with the threads (present whenever the Host published a payload). */
+  marks?: unknown[];
 }
 
 export type DocStudioEvent = SyncEvent | CommentsEvent;
@@ -225,8 +227,8 @@ export class DocSyncEngine {
   }
 
   /** Broadcast a comments change for a document (from Host mutations or external sidecar writes). */
-  publishComments(workdir: string, file: string, reason: CommentsEvent["reason"], payload?: { threads: unknown[]; storageMode: string }): void {
-    this.publish({ type: "comments", workdir, file, reason, ...(payload ? { threads: payload.threads, storageMode: payload.storageMode } : {}) });
+  publishComments(workdir: string, file: string, reason: CommentsEvent["reason"], payload?: { threads: unknown[]; storageMode: string; marks?: unknown[] }): void {
+    this.publish({ type: "comments", workdir, file, reason, ...(payload ? { threads: payload.threads, storageMode: payload.storageMode, ...(payload.marks ? { marks: payload.marks } : {}) } : {}) });
   }
 
   /** Route sidecar-change notifications through `fn` (e.g. to attach the refreshed threads). */

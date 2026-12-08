@@ -15,6 +15,7 @@ import { RangeSetBuilder, StateField, type EditorState, type Extension } from "@
 import MarkdownIt from "markdown-it";
 import { buildDomSourceMap, domRangeOf, sourceRangeForSelection } from "../dom-source-map.js";
 import { widgetCommentRanges, commentsField, commentsHandlers, setCommentsEffect, setActiveCommentEffect, type CommentEntry } from "./comments.js";
+import { marksField, marksHandlers, setMarksEffect, setMarksVisibleEffect, setActiveMarkEffect, type MarkEntry } from "./marks.js";
 
 /** Local renderer for table widgets (avoids a cycle with the Read view). */
 const tableMd = new MarkdownIt({ html: false, linkify: false });
@@ -116,11 +117,14 @@ class TableWidget extends WidgetType {
     readonly firstLine: number,
     readonly marks: CommentEntry[],
     readonly activeId: string | null,
+    readonly highlights: MarkEntry[] = [],
+    readonly activeMarkId: string | null = null,
   ) {
     super();
   }
   override eq(other: TableWidget): boolean {
-    return other.markdown === this.markdown && other.firstLine === this.firstLine && other.activeId === this.activeId &&
+    return other.markdown === this.markdown && other.firstLine === this.firstLine && other.activeId === this.activeId && this.activeMarkId === other.activeMarkId &&
+      this.highlights.length === other.highlights.length && this.highlights.every((mark, i) => { const m = other.highlights[i]!; return mark.id === m.id && mark.kind === m.kind && mark.from === m.from && mark.to === m.to; }) &&
       this.marks.length === other.marks.length && this.marks.every((mark, i) => {
         const match = other.marks[i]!;
         return mark.id === match.id && mark.from === match.from && mark.to === match.to && mark.status === match.status;
@@ -138,6 +142,7 @@ class TableWidget extends WidgetType {
     const points = buildDomSourceMap(wrap, this.markdown);
     const base = view.state.doc.line(this.firstLine + 1).from;
     const ranges: Array<{ id: string; range: Range; key: string }> = [];
+    const markRanges: Array<{ id: string; range: Range; key: string }> = [];
     const located = widgetCommentRanges.get(view) ?? new Map<string, Range>();
     widgetCommentRanges.set(view, located);
     for (const mark of this.marks) {
@@ -152,10 +157,21 @@ class TableWidget extends WidgetType {
         CSS.highlights.set(key, group);
       }
     }
+    for (const mark of this.highlights) {
+      const range = domRangeOf(points, Math.max(0, mark.from - base), Math.min(this.markdown.length, mark.to - base));
+      if (!range) continue;
+      const key = mark.id === this.activeMarkId ? "ds-comment-active" : `ds-mark-${mark.kind}`;
+      markRanges.push({ id: mark.id, range, key });
+      if (typeof Highlight !== "undefined" && CSS.highlights) {
+        const group = CSS.highlights.get(key) ?? new Highlight();
+        group.add(range);
+        CSS.highlights.set(key, group);
+      }
+    }
     tableHighlightCleanup.set(wrap, () => {
       for (const { id, range } of ranges) if (located.get(id) === range) located.delete(id);
       if (typeof Highlight === "undefined" || !CSS.highlights) return;
-      for (const { range, key } of ranges) {
+      for (const { range, key } of [...ranges, ...markRanges]) {
         const group = CSS.highlights.get(key);
         group?.delete(range);
         if (group?.size === 0) CSS.highlights.delete(key);
@@ -174,6 +190,9 @@ class TableWidget extends WidgetType {
         const hit = ranges.find(({ range }) => Array.from(range.getClientRects()).some(rect =>
           event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom));
         if (hit) { view.state.facet(commentsHandlers).onSelect?.(hit.id); return; }
+        const markHit = markRanges.find(({ range }) => Array.from(range.getClientRects()).some(rect =>
+          event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom));
+        if (markHit) { view.state.facet(marksHandlers).onOpenMark?.(markHit.id); return; }
         const row = (event.target as Element | null)?.closest("tr");
         if (!row) return;
         const line = view.state.doc.line(this.firstLine + 1 + row.rowIndex + (row.rowIndex > 0 ? 1 : 0));
@@ -258,7 +277,9 @@ export function buildLivePreview(state: EditorState): DecorationSet {
           // a RANGE replacement (point widgets may not have a non-empty range)
           const comments = state.field(commentsField, false);
           const marks = comments?.entries.filter(mark => mark.from < lastLine.to && mark.to > firstLine.from) ?? [];
-          builder.add(firstLine.from, lastLine.to, Decoration.replace({ widget: new TableWidget(markdown, firstLine.number - 1, marks, comments?.active ?? null), block: true }));
+          const markState = state.field(marksField, false);
+          const highlights = markState?.visible ? markState.entries.filter(mark => mark.to > mark.from && mark.from < lastLine.to && mark.to > firstLine.from) : [];
+          builder.add(firstLine.from, lastLine.to, Decoration.replace({ widget: new TableWidget(markdown, firstLine.number - 1, marks, comments?.active ?? null, highlights, markState?.active ?? null), block: true }));
         }
         return false;
       }
@@ -292,7 +313,7 @@ export function buildLivePreview(state: EditorState): DecorationSet {
 export const livePreviewField = StateField.define<DecorationSet>({
   create: (state) => buildLivePreview(state),
   update(value, tr) {
-    if (tr.docChanged || tr.selection || tr.effects.some(e => e.is(setCommentsEffect) || e.is(setActiveCommentEffect))) return buildLivePreview(tr.state);
+    if (tr.docChanged || tr.selection || syntaxTree(tr.startState) !== syntaxTree(tr.state) || tr.effects.some(e => e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setActiveMarkEffect))) return buildLivePreview(tr.state);
     return value;
   },
   provide: (field) => EditorView.decorations.from(field),

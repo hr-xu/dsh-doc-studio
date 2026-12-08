@@ -114,13 +114,14 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers twenty exact routes, four flat tools and the bundled skill", () => {
+  it("registers twenty-four exact routes, five flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/comments",
       "GET /api/doc-studio/doc",
       "GET /api/doc-studio/events",
       "GET /api/doc-studio/files",
       "GET /api/doc-studio/inline-models",
+      "GET /api/doc-studio/marks",
       "POST /api/doc-studio/comments/add",
       "POST /api/doc-studio/comments/delete",
       "POST /api/doc-studio/comments/delete-message",
@@ -134,6 +135,9 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "POST /api/doc-studio/comments/storage-mode",
       "POST /api/doc-studio/doc/save",
       "POST /api/doc-studio/inline-edit",
+      "POST /api/doc-studio/marks/import",
+      "POST /api/doc-studio/marks/remove",
+      "POST /api/doc-studio/marks/set",
       "POST /api/doc-studio/sync/resolve",
       "POST /api/doc-studio/sync/watch",
     ].sort());
@@ -141,7 +145,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       expect(route.requestBody).toBe("buffered");
       expect(["GET", "HEAD", "POST"]).toContain(route.methods[0]);
     }
-    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "comments_reply", "comments_resolve", "comments_add"]);
+    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add"]);
     for (const tool of fake.tools) {
       expect(JSON.stringify(tool.parameters)).not.toMatch(/\$ref|anyOf|oneOf/);
       expect(typeof tool.output.render).toBe("function");
@@ -204,8 +208,46 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     expect(badJson.status).toBe(400);
   });
 
+  it("marks: set → list → update → remove through the routes, document untouched, marks_list for agents", async () => {
+    const tool = (name: string) => fake.tools.find((t) => t.name === name)!;
+    // a document of its own: earlier cases may have left paper.md in inline mode or rewritten
+    await writeFile(join(root, "marked.md"), doc);
+    const file = "marked.md";
+    const added = await call("POST", "/api/doc-studio/marks/set", { file, quote: "quick brown fox", kind: "keep", note: "this is the voice" });
+    expect(added.status).toBe(200);
+    expect(added.json.mark).toMatchObject({ kind: "keep", note: "this is the voice" });
+    expect(added.json.mark.resolvedRange).toMatchObject({ startLine: 3, endLine: 3 });
+    const id = added.json.mark.id as string;
+
+    // a thread mutation must not drop the mark, and the document bytes never change
+    await call("POST", "/api/doc-studio/comments/add", { file, quote: "lazy dog", body: "note" });
+    const loaded = await call("GET", `/api/doc-studio/doc?file=${file}`);
+    expect(loaded.json.marks).toHaveLength(1);
+    expect(loaded.json.content).toBe(doc);
+    expect(await readFile(join(root, file), "utf8")).toBe(doc);
+
+    const listed = await call("GET", `/api/doc-studio/marks?file=${file}`);
+    expect(listed.json.marks[0]).toMatchObject({ id, currentStartLine: 3, orphaned: false });
+
+    const updated = await call("POST", "/api/doc-studio/marks/set", { file, id, kind: "like", note: null });
+    expect(updated.json.mark).toMatchObject({ kind: "like" });
+    expect(updated.json.mark.note).toBeUndefined();
+
+    const viaTool = (await tool("marks_list").execute({ file }, { signal: new AbortController().signal })) as { files: Array<{ marks: Array<Record<string, unknown>> }> };
+    expect(viaTool.files[0]!.marks[0]).toMatchObject({ id, kind: "like", exact: "quick brown fox", meaning: expect.any(String), currentStartLine: 3 });
+
+    expect((await call("POST", "/api/doc-studio/marks/set", { file, quote: "lazy dog", kind: "sparkle" })).status).toBe(400);
+    const removed = await call("POST", "/api/doc-studio/marks/remove", { file, id });
+    expect(removed.json.marks).toHaveLength(0);
+    expect(removed.json.removed.id).toBe(id);
+    expect((await call("POST", "/api/doc-studio/marks/remove", { file, id })).status).toBe(404);
+    await rm(join(root, file));
+    await rm(join(root, ".ds-comments", "marked.md.json"), { force: true });
+  });
+
   it("tools run through the DSH tool shape and default to the agent cwd", async () => {
-    const [list, , , add] = fake.tools;
+    const tool = (name: string) => fake.tools.find((t) => t.name === name)!;
+    const list = tool("comments_list"), add = tool("comments_add");
     const render = add.output.render({}, { a: 1 });
     expect(render).toEqual([{ type: "text", text: JSON.stringify({ a: 1 }, null, 2) }]);
     const added = await add.execute({ file: "paper.md", quote: "Edited.", body: "why edited?" }, { signal: new AbortController().signal, agent: { cwd: root } });

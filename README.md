@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特性（Step 0 → M3 已全量落地）
+## 核心特性（Step 0 → M3 已全量落地，M4 荧光笔标记为预览功能）
 
 1. **单核 CodeMirror 6 双格式编辑与阅读（`packages/editor`）**
    - `.md` 支持 **Live Preview / Source / Read（只读精排版）** 三态 `Compartment` 无闪烁切换，内置 KaTeX 公式与 Mermaid 图表渲染。
@@ -25,6 +25,13 @@
      - **`Ask`**：气泡内实时渲染 Markdown + KaTeX 回答，支持复制、插入选区下方或存为批注，零正文与会话污染。
    - 批注栏的「与 AI 讨论」把选定的讨论加入当前聊天输入框，发送后由当前对话的助手处理。气泡图标开关批注栏，数字是未解决讨论数。「整篇批注」记录针对整份文档的意见，无需划词。
    - 默认复用宿主 `ctx.llm.stream`（含首包瞬态错误自动重试），无宿主模型时自动回退 Host 侧 BYOK OpenAI-Compatible 流式客户端（支持环境变量 `DSH_SECRET_DOC_STUDIO_API_KEY` / `DSH_DOC_STUDIO_API_KEY`）。
+5. **荧光笔标记（marks）：给 AI 的偏好与保护信号**
+   - 选中文字后点胶囊里的「标记」，或直接按 `⌘⇧1 / 2 / 3`：**保留**（实线下划线，原文一字不改）、**佳作**（荧光底色，喜欢的写法，新内容照此风格）、**留意**（虚线下划线，在意的细节，保持准确）。每个标记可附一句理由，这是给 AI 最有价值的提示。
+   - 标记是文本的属性，不是待办：不进批注栏、没有"已解决"，工具栏上的图例显示各类数量，点图例可隐藏/显示。
+   - 存储在同一 sidecar 文件的 `marks` 字段（Inline 批注模式下也存 sidecar，正文依旧零侵入），锚点与批注共用模糊重定位引擎，改稿后自动跟随，找不到的进入"失联"而不丢失。
+   - 改稿后，唯一匹配的原句会自动跟随。近似匹配或重复出现会列入「待定位」，可对照候选文字确认关联，也可以手动重选。最初标记的引文会保留。另存为新文件后，可在「更多」里选择「从上一版带入荧光笔标记」。
+   - **AI 能看到标记**的三条通道：`Cmd+K` 改写/提问自动附带窗口内的标记及对应规则；「与 AI 讨论」的指针里按类别列出标记；外部 Agent（Codex / Claude Code）通过 `marks_list` 工具读取，`doc-review` 技能里写明了 `keep` 要求原样保留。试用版通过提示词传递这一要求，写入前由用户审阅候选修改。
+
 
 ---
 
@@ -73,11 +80,11 @@ pnpm build       # 构建 packages + dist/host/index.js + client.js (__ModuleLoa
 }
 ```
 
-暴露 4 个严格扁平 JSON Schema 工具：`comments_list`、`comments_reply`、`comments_resolve`、`comments_add`（配套审稿行为规范见 `skills/doc-review/SKILL.md`）。
+暴露 5 个严格扁平 JSON Schema 工具：`comments_list`、`comments_reply`、`comments_resolve`、`comments_add`、`marks_list`（配套审稿行为规范见 `skills/doc-review/SKILL.md`）。
 
 ### 4. 安装到 DS Harness
 
-运行 `pnpm build` 后，在 DSH 的「Plugins → 安装插件」中选择仓库内的 `release/dsh-doc-studio-0.1.6.tgz`，或选择解包目录 `release/dsh-doc-studio/`。
+运行 `pnpm build` 后，在 DSH 的「Plugins → 安装插件」中选择仓库内的 `release/dsh-doc-studio-0.1.7-marks.1.tgz`，或选择解包目录 `release/dsh-doc-studio/`。
 
 点击 Markdown 文件使用宿主的预览。需要审阅时，在文件菜单中选择 **「用 Doc Studio 审阅」**，该文档会在独立的编辑标签中打开。
 

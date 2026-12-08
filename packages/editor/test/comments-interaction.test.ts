@@ -10,7 +10,7 @@
  *  - the draft flow never sends an empty comment: open → type → Enter
  */
 import { beforeAll, describe, expect, it } from "vitest";
-import { EditorState } from "@codemirror/state";
+import { EditorState, StateEffect } from "@codemirror/state";
 import { EditorView, showTooltip, type DecorationSet } from "@codemirror/view";
 import {
   CAPSULE_BUTTONS,
@@ -23,6 +23,7 @@ import {
   selectionTooltipField,
 } from "../src/extensions/comments.js";
 import { CommentDraftController } from "../src/comment-draft.js";
+import { marksHandlers } from "../src/extensions/marks.js";
 import type { ResolvedRange, TextQuoteAnchor } from "../src/types.js";
 
 // ---------------- fake DOM ----------------
@@ -162,8 +163,8 @@ describe("selection capsule", () => {
     const view = makeView(state);
     const tooltip = state.facet(showTooltip)[0]!;
     const dom = tooltip.create(view as never).dom as unknown as FakeElement;
-    expect(CAPSULE_BUTTONS.map((b) => b.label)).toEqual(["批注", "改写 ⌘K", "提问"]);
-    expect(dom.children.map((c) => c.textContent)).toEqual(["批注", "改写 ⌘K", "提问"]);
+    expect(CAPSULE_BUTTONS.map((b) => b.label)).toEqual(["批注", "标记", "改写 ⌘K", "提问"]);
+    expect(dom.children.map((c) => c.textContent)).toEqual(["批注", "标记", "改写 ⌘K", "提问"]);
     // 批注 → local draft with the anchor of "second" (no persistence here)
     click(dom.children[0]!);
     expect(drafts).toHaveLength(1);
@@ -173,10 +174,17 @@ describe("selection capsule", () => {
     expect(marked.sliceDoc(11, 16)).toBe("secon");
     // 提问 → Cmd+K in ask mode over the same range
     view.state = state;
-    click(dom.children[2]!);
+    click(dom.children[3]!);
     expect(calls).toEqual([[11, 16, "ask"]]);
-    click(dom.children[1]!);
+    click(dom.children[2]!);
     expect(calls.at(-1)).toEqual([11, 16, "edit"]);
+    // 标记 → asks the host to pick a kind for the same range (nothing is persisted by the capsule)
+    const picks: unknown[] = [];
+    const withMarks = state.update({ effects: StateEffect.appendConfig.of(marksHandlers.of({ onPickMark: (target, kind) => picks.push([target.anchor.exact, kind]) })) }).state;
+    const markView = makeView(withMarks);
+    const markDom = tooltip.create(markView as never).dom as unknown as FakeElement;
+    click(markDom.children[1]!);
+    expect(picks).toEqual([["secon", undefined]]);
   });
 
   it("highlights the draft range while a comment is being written", () => {

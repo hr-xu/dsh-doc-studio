@@ -49,6 +49,44 @@ export const CommentThreadSchema = z.object({
 });
 export type CommentThread = z.infer<typeof CommentThreadSchema>;
 
+/**
+ * Highlighter mark: an attribute of the text (no lifecycle, nothing to "resolve").
+ * Unlike a comment thread it is not a conversation but a signal for whoever edits the document next.
+ *  - `keep`: hard constraint — the wording must survive verbatim.
+ *  - `like`: style preference — keep it and write new text in this voice.
+ *  - `note`: attention — keep the detail accurate; mention it when a change touches it.
+ */
+export const MarkKindSchema = z.enum(["keep", "like", "note"]);
+export type MarkKind = z.infer<typeof MarkKindSchema>;
+export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
+export const MARK_LABELS: Record<MarkKind, string> = { keep: "保留", like: "佳作", note: "留意" };
+/** Short machine-facing gloss of each kind, used in prompts and tool output. */
+export const MARK_MEANINGS: Record<MarkKind, string> = {
+  keep: "must stay verbatim; never reword, shorten or move it unless the human explicitly asks",
+  like: "a style the human likes; keep it and match its voice when writing nearby text",
+  note: "a detail the human cares about; keep it accurate and say so when a change touches it",
+};
+export const MarkNoteMaxLength = 500;
+
+export const MarkSchema = z.object({
+  id: z.string().min(1),
+  /** Workspace-relative path. */
+  file: z.string().min(1),
+  kind: MarkKindSchema,
+  anchor: TextQuoteAnchorSchema,
+  originalQuote: z.string().min(1).optional(),
+  candidate: z.object({ quote: z.string(), range: ResolvedRangeSchema }).optional(),
+  /** Optional one-line reason from the human; the most valuable part for a model. */
+  note: z.string().max(MarkNoteMaxLength).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  /** Runtime only: fuzzy anchoring failed. */
+  orphaned: z.boolean().optional(),
+  /** Runtime only: latest resolved span in the current document text. */
+  resolvedRange: ResolvedRangeSchema.optional(),
+});
+export type Mark = z.infer<typeof MarkSchema>;
+
 export type StorageMode = "sidecar" | "inline";
 export const StorageModeSchema = z.enum(["sidecar", "inline"]);
 export const ThreadStatusSchema = z.enum(["open", "resolved"]);
@@ -72,6 +110,8 @@ export const SidecarFileSchema = z.object({
   version: z.literal(1),
   file: z.string(),
   threads: z.array(CommentThreadSchema),
+  /** Highlighter marks. Absent in files written before marks existed; optional so those still parse. */
+  marks: z.array(MarkSchema).optional(),
 });
 export type SidecarFile = z.infer<typeof SidecarFileSchema>;
 

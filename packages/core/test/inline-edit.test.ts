@@ -146,3 +146,31 @@ describe("createByokClient", () => {
     expect(isByokConfigured({ byok: { baseURL: "http://x", model: "m" } })).toBe(false);
   });
 });
+
+describe("highlighter marks in the Cmd+K prompt", () => {
+  const marks = [
+    { kind: "note" as const, quote: "40 requests", startLine: 6, endLine: 6, insideSelection: false, note: "sample size matters" },
+    { kind: "keep" as const, quote: "We suggest rolling out now.", startLine: 3, endLine: 3, insideSelection: true },
+  ];
+
+  it("edit: lists marks strongest kind first with the strict rules, inside the user turn", () => {
+    const [system, user] = buildInlineEditMessages({ ...base, fileKind: "md", marks }) as [InlineMessage, InlineMessage];
+    expect(system.content).toContain("Human highlighter marks (strict)");
+    expect(system.content).toMatch(/"keep" passages are protected/);
+    expect(user.content).toContain("<doc_studio_marks>");
+    const block = user.content.slice(user.content.indexOf("<doc_studio_marks>"));
+    expect(block.indexOf("[keep] L3 (inside the selection)")).toBeLessThan(block.indexOf("[note] L6"));
+    expect(block).toContain("note: sample size matters");
+    expect(block.indexOf("</doc_studio_marks>")).toBeLessThan(user.content.indexOf("<instruction>"));
+  });
+
+  it("ask: carries the marks read-only; without marks nothing is added", () => {
+    const [system, user] = buildInlineEditMessages({ ...base, mode: "ask", marks }) as [InlineMessage, InlineMessage];
+    expect(system.content).toContain("do NOT emit <replacement>");
+    expect(system.content).toContain("Human highlighter marks (strict)");
+    expect(user.content).toContain("<doc_studio_marks>");
+    const plain = buildInlineEditMessages(base) as [InlineMessage, InlineMessage];
+    expect(plain[0].content).not.toContain("highlighter");
+    expect(plain[1].content).not.toContain("doc_studio_marks");
+  });
+});

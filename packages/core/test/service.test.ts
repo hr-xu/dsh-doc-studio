@@ -182,16 +182,124 @@ describe("CommentService · sidecar ↔ inline migration", () => {
   });
 });
 
+describe("CommentService · highlighter marks", () => {
+  it("add → list → update → remove, stored in the sidecar next to the threads, document bytes intact", async () => {
+    const service = new CommentService({ defaultWorkdir: root });
+    const before = await readFile(join(root, "paper.md"), "utf8");
+    const { mark, marks } = await service.setMark({ file: "paper.md", quote: "quick brown fox", kind: "keep", note: "this is the voice" });
+    expect(mark).toMatchObject({ id: expect.stringMatching(/^k_/), kind: "keep", note: "this is the voice" });
+    expect(mark.resolvedRange).toMatchObject({ startLine: 3, endLine: 3 });
+    expect(marks).toHaveLength(1);
+
+    // persisted with the threads in one sidecar file
+    const sidecar = JSON.parse(await readFile(join(root, ".ds-comments", "paper.md.json"), "utf8"));
+    expect(sidecar.marks[0]).toMatchObject({ id: mark.id, kind: "keep", note: "this is the voice" });
+    expect(sidecar.marks[0].resolvedRange).toBeUndefined();
+
+    // a thread-only write keeps the mark
+    await service.addThread({ file: "paper.md", quote: "lazy dog", body: "a note" });
+    expect((await service.loadDoc(undefined, "paper.md")).marks.map((m) => m.id)).toEqual([mark.id]);
+
+    const listed = await service.listMarks(undefined, "paper.md");
+    expect(listed[0]).toMatchObject({ id: mark.id, currentStartLine: 3, orphaned: false });
+
+    const updated = await service.setMark({ file: "paper.md", id: mark.id, kind: "like", note: null });
+    expect(updated.mark).toMatchObject({ kind: "like", createdAt: mark.createdAt });
+    expect(updated.mark.note).toBeUndefined();
+    // an update without `note` keeps the current note
+    await service.setMark({ file: "paper.md", id: mark.id, note: "reasoned" });
+    expect((await service.setMark({ file: "paper.md", id: mark.id, kind: "note" })).mark.note).toBe("reasoned");
+
+    // the grouped tool view carries meaning + current lines
+    const grouped = await service.groupedMarks(root, "paper.md");
+    expect(grouped).toMatchObject({ total: 1, files: [{ file: "paper.md", marks: [{ kind: "note", note: "reasoned", currentStartLine: 3 }] }] });
+
+    await expect(service.setMark({ file: "paper.md", quote: "lazy dog", kind: "sparkle" as never })).rejects.toMatchObject({ status: 400 });
+    await expect(service.setMark({ file: "paper.md", quote: "not in the doc", kind: "keep" })).rejects.toMatchObject({ status: 400, code: "QUOTE_NOT_FOUND" });
+    await expect(service.setMark({ file: "paper.md", kind: "keep" })).rejects.toMatchObject({ status: 400, code: "ANCHOR_REQUIRED" });
+    await expect(service.setMark({ file: "paper.md", id: "k_missing", kind: "keep" })).rejects.toMatchObject({ status: 404 });
+
+    const removed = await service.removeMark({ file: "paper.md", id: mark.id });
+    expect(removed.marks).toEqual([]);
+    expect(removed.removed.id).toBe(mark.id);
+    await expect(service.removeMark({ file: "paper.md", id: mark.id })).rejects.toMatchObject({ status: 404 });
+    expect(await readFile(join(root, "paper.md"), "utf8")).toBe(before);
+  });
+
+  it("follows an exact move and requires confirmation for a rewritten quote", async () => {
+    const service = new CommentService({ defaultWorkdir: root });
+    const { mark } = await service.setMark({ file: "paper.md", quote: "train for 10 epochs", kind: "keep" });
+    const path = join(root, "paper.md");
+    await writeFile(path, "# Paper\n\nIntro added.\n\nWe train for 10 epochs.\n");
+    const moved = await service.loadDoc(undefined, "paper.md");
+    expect(moved.marks[0]).toMatchObject({ orphaned: false, resolvedRange: { startLine: 5 } });
+
+    await writeFile(path, "# Paper\n\nIntro added.\n\nWe train for 12 epochs.\n");
+    const revised = await service.loadDoc(undefined, "paper.md");
+    expect(revised.marks[0]).toMatchObject({ orphaned: true, candidate: { quote: "train for 12 epochs", range: { startLine: 5 } } });
+    expect(revised.marks[0]?.resolvedRange).toBeUndefined();
+    await expect(service.setMark({ file: "paper.md", id: mark.id, quote: "train for 12 epochs", expectedHash: moved.baselineHash })).rejects.toMatchObject({ status: 409 });
+    const linked = await service.setMark({ file: "paper.md", id: mark.id, quote: "train for 12 epochs", expectedHash: revised.baselineHash });
+    expect(linked.mark).toMatchObject({ id: mark.id, originalQuote: "train for 10 epochs", anchor: { exact: "train for 12 epochs" }, orphaned: false });
+    await writeFile(path, "# Paper\n\nNothing left.\n");
+    expect((await service.loadDoc(undefined, "paper.md")).marks[0]).toMatchObject({ id: mark.id, orphaned: true });
+  });
+
+  it("imports earlier marks once and leaves ambiguous repeats for confirmation", async () => {
+    const service = new CommentService({ defaultWorkdir: root });
+    const { mark } = await service.setMark({ file: "paper.md", quote: "quick brown fox", kind: "like", note: "Keep the rhythm" });
+    const revised = "# New\n\nA quick brown fox.\nB quick brown fox.\n";
+    await writeFile(join(root, "revised.md"), revised);
+    expect((await service.loadDoc(undefined, "revised.md")).marks).toEqual([]);
+    const imported = await service.importMarks(undefined, "revised.md", "paper.md");
+    expect(imported).toMatchObject({ added: 1, marks: [{ id: mark.id, file: "revised.md", orphaned: true, candidate: { quote: "quick brown fox" }, note: "Keep the rhythm" }] });
+    expect((await service.importMarks(undefined, "revised.md", "paper.md")).added).toBe(0);
+    await service.removeMark({ file: "revised.md", id: mark.id });
+    expect((await service.loadDoc(undefined, "paper.md")).marks).toHaveLength(1);
+    expect(await readFile(join(root, "revised.md"), "utf8")).toBe(revised);
+  });
+
+  it("stays in the sidecar in inline storage mode without flipping the mode or touching the body", async () => {
+    const service = new CommentService({ defaultWorkdir: root });
+    const inline = await service.setStorageMode(undefined, "thesis.tex", "inline");
+    expect(inline.storageMode).toBe("inline");
+    const { mark } = await service.setMark({ file: "thesis.tex", quote: "is minimised", kind: "keep" });
+    const doc = await service.loadDoc(undefined, "thesis.tex");
+    expect(doc.storageMode).toBe("inline");
+    expect(doc.marks.map((m) => m.id)).toEqual([mark.id]);
+    expect(doc.content).toMatch(/is minimised/);
+    expect(doc.content).not.toMatch(/@ds-comment:start/);
+    // migrating back to sidecar keeps the mark and the threads
+    const back = await service.setStorageMode(undefined, "thesis.tex", "sidecar");
+    expect(back.marks.map((m) => m.id)).toEqual([mark.id]);
+    await service.addThread({ file: "thesis.tex", quote: "is minimised", body: "check the derivation" });
+    await service.setStorageMode(undefined, "thesis.tex", "inline");
+    const reloaded = await service.loadDoc(undefined, "thesis.tex");
+    expect(reloaded.storageMode).toBe("inline");
+    expect(reloaded.marks.map((item) => item.id)).toEqual([mark.id]);
+    expect(reloaded.threads).toHaveLength(1);
+  });
+
+  it("an old sidecar file without marks still loads", async () => {
+    const service = new CommentService({ defaultWorkdir: root });
+    await mkdir(join(root, ".ds-comments"), { recursive: true });
+    await writeFile(join(root, ".ds-comments", "notes-md.json"), JSON.stringify({ version: 1, file: "paper.md", threads: [] }));
+    await writeFile(join(root, ".ds-comments", "paper.md.json"), JSON.stringify({ version: 1, file: "paper.md", threads: [] }));
+    expect((await service.loadDoc(undefined, "paper.md")).marks).toEqual([]);
+  });
+});
+
 describe("tools", () => {
   it("four flat tools run the list → add → reply → resolve loop", async () => {
     const service = new CommentService({ defaultWorkdir: root });
     const tools = createCommentTools(service);
     validateTools(tools);
-    expect(tools.map((t) => t.name)).toEqual(["comments_list", "comments_reply", "comments_resolve", "comments_add"]);
+    expect(tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add"]);
     expect(() => assertFlatSchema({ type: "object", properties: { a: { anyOf: [] } } })).toThrow(/anyOf/);
     for (const tool of tools) expect(() => assertFlatSchema(toDshTool(tool).output.schema)).not.toThrow();
 
-    const [list, reply, resolve, add] = tools;
+    const by = (name: string) => tools.find((t) => t.name === name);
+    const list = by("comments_list"), reply = by("comments_reply"), resolve = by("comments_resolve"), add = by("comments_add");
     await add!.execute({ file: "paper.md", quote: "quick brown fox", body: "typo?", author: "codex" });
     const listed = (await list!.execute({ includeContext: true })) as { files: Array<{ threads: Array<Record<string, unknown>> }>; total: number };
     expect(listed.total).toBe(1);

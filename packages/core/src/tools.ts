@@ -1,10 +1,11 @@
 /**
- * The four flat-schema atomic comment tools. One definition feeds both the DSH
+ * The flat-schema atomic comment tools (four comment tools + `marks_list`). One definition feeds both the DSH
  * `ctx.tools` registry and the stdio MCP `tools/list`, so the two surfaces can never drift.
  * JSON Schema here is strictly flat: no `$ref` / `anyOf` / `oneOf` (asserted at build time).
  */
 import { z } from "zod";
 import type { CommentService } from "./comments/service.js";
+import { MARK_MEANINGS } from "./comments/schema.js";
 
 export interface DocTool {
   name: string;
@@ -152,6 +153,48 @@ function threadView(thread: Record<string, unknown>, includeContext: boolean) {
   };
 }
 
+const MarksArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().optional(),
+});
+
+const marksOutput = object(
+  {
+    files: {
+      type: "array",
+      description: "Marks grouped by file.",
+      items: object(
+        {
+          file: str("Workspace-relative path."),
+          marks: {
+            type: "array",
+            items: object(
+              {
+                id: str("Stable mark id."),
+                kind: optEnum(["keep", "like", "note"], "keep = must stay verbatim; like = a style the human prefers; note = a detail the human cares about."),
+                meaning: str("What the kind asks of you."),
+                orphaned: { type: "boolean", description: "True when the marked text could not be found again; ask the human instead of guessing." },
+                currentStartLine: optInt("1-based start line in the current text."),
+                currentEndLine: optInt("1-based end line in the current text."),
+                exact: str("The most recently confirmed quote."),
+                originalQuote: optStr("The first quote, when the human has since reattached the mark."),
+                note: optStr("The human's reason, when given."),
+              },
+              ["id", "kind", "meaning", "orphaned", "exact"],
+              "One highlighter mark.",
+            ),
+          },
+        },
+        ["file", "marks"],
+        "Marks of one file.",
+      ),
+    },
+    total: optInt("Number of marks returned."),
+  },
+  ["files", "total"],
+  "Mark listing.",
+);
+
 export function createCommentTools(service: CommentService): DocTool[] {
   return [
     {
@@ -176,6 +219,41 @@ export function createCommentTools(service: CommentService): DocTool[] {
           files: grouped.files.map((group) => ({
             file: group.file,
             threads: group.threads.map((t) => threadView(t as unknown as Record<string, unknown>, a.includeContext)),
+          })),
+          total: grouped.total,
+        };
+      },
+    },
+    {
+      name: "marks_list",
+      description:
+        "List the human's highlighter marks on a document (or every marked document) before you rewrite, summarise or translate it. keep = the passage must stay verbatim; like = a style the human prefers, match it in new text; note = a detail to keep accurate. Marks are signals, not tasks: never reply to or resolve them, just respect them.",
+      parameters: object(
+        {
+          file: optStr("Workspace-relative path of one document; omit to scan every marked document."),
+          workdir: workdir(),
+        },
+        [],
+        "List highlighter marks.",
+      ),
+      outputSchema: marksOutput,
+      async execute(args) {
+        const a = parse(MarksArgs, args);
+        const grouped = await service.groupedMarks(a.workdir, a.file);
+        return {
+          files: grouped.files.map((group) => ({
+            file: group.file,
+            marks: group.marks.map((m) => ({
+              id: m.id,
+              kind: m.kind,
+              meaning: MARK_MEANINGS[m.kind],
+              orphaned: m.orphaned === true,
+              ...(m.currentStartLine !== undefined ? { currentStartLine: m.currentStartLine } : {}),
+              ...(m.currentEndLine !== undefined ? { currentEndLine: m.currentEndLine } : {}),
+              exact: m.anchor.exact,
+              ...(m.originalQuote ? { originalQuote: m.originalQuote } : {}),
+              ...(m.note ? { note: m.note } : {}),
+            })),
           })),
           total: grouped.total,
         };

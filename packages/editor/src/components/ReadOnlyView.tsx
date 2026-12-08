@@ -19,12 +19,13 @@ import { buildDomSourceMap, pointAtRaw, domRangeOf, sourceRangeForSelection, typ
 export { buildDomSourceMap, pointAtRaw, sourceRangeForSelection } from "../dom-source-map.js";
 import MarkdownIt from "markdown-it";
 import katex from "katex";
-import { fileKind, type CommentThread, type ResolvedRange, type TextQuoteAnchor } from "../types.js";
+import { fileKind, type CommentThread, type Mark, type ResolvedRange, type TextQuoteAnchor } from "../types.js";
 import { buildAnchor, resolveAnchor } from "../anchor.js";
 import { lineStartsOf, resolveRenderedSelectionToSource, visibleMap, type RawRange, type VisibleChar } from "../markdown-source-map.js";
 import { renderMermaid } from "../extensions/md-live-preview.js";
 import { showFloatingMenu, type FloatingMenuItem } from "../extensions/comments.js";
 import type { AnchorY } from "../extensions/comments.js";
+import type { MarkTarget } from "../extensions/marks.js";
 import type { ReviewUnit } from "../review-model.js";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false, typographer: false });
@@ -208,6 +209,11 @@ export interface ReadOnlyViewProps {
   threads?: readonly CommentThread[];
   activeId?: string | null;
   onSelectThread?(id: string): void;
+  /** Highlighter marks drawn on the preview (keep = solid underline, like = highlighter, note = dotted underline). */
+  marks?: readonly Mark[];
+  onOpenMark?(id: string): void;
+  /** User chose「标记」for a selection in the preview; `panelTop` anchors the kind picker. */
+  onPickMark?(target: MarkTarget, panelTop: number): void;
   /** Reports highlight y positions (relative to the scroll content) after each layout. */
   onMeasureAnchors?(anchors: AnchorY[]): void;
   onHeight?(height: number): void;
@@ -286,6 +292,9 @@ export function ReadOnlyView({
   threads = [],
   activeId = null,
   onSelectThread,
+  marks = [],
+  onOpenMark,
+  onPickMark,
   onMeasureAnchors,
   onHeight,
   review,
@@ -303,10 +312,11 @@ export function ReadOnlyView({
   useEffect(() => setCapsule(null), [content, html]);
 
   const measurable = useMemo(() => threads.filter((t) => t.scope === "selection" && !t.orphaned && t.resolvedRange), [threads]);
+  const markables = useMemo(() => marks.filter((m) => !m.orphaned && m.resolvedRange && m.resolvedRange.to > m.resolvedRange.from), [marks]);
   /** Identity of what is highlighted: only a real change rebuilds the DOM↔source map. */
   const highlightKey = useMemo(
-    () => `${measurable.map((t) => `${t.id}:${t.resolvedRange!.from}-${t.resolvedRange!.to}:${t.status}`).join(",")}|${activeId ?? ""}|${draftRange ? `${draftRange.from}-${draftRange.to}` : ""}`,
-    [measurable, activeId, draftRange],
+    () => `${measurable.map((t) => `${t.id}:${t.resolvedRange!.from}-${t.resolvedRange!.to}:${t.status}`).join(",")}|${activeId ?? ""}|${draftRange ? `${draftRange.from}-${draftRange.to}` : ""}|${markables.map((m) => `${m.id}:${m.resolvedRange!.from}-${m.resolvedRange!.to}:${m.kind}`).join(",")}`,
+    [measurable, markables, activeId, draftRange],
   );
   const reviewKey = review ? `${review.units.map((u) => u.id).join(",")}|${[...review.accepted].join(",")}|${[...review.rejected].join(",")}|${review.focusId ?? ""}|${review.external}` : "";
   const measureRef = useRef({ onMeasureAnchors, onHeight });
@@ -323,8 +333,8 @@ export function ReadOnlyView({
     const api = typeof CSS !== "undefined" ? (CSS as unknown as { highlights?: Map<string, Highlight> }) : undefined;
     const highlights = api?.highlights;
     if (highlights) {
-      // `::highlight(name)` cannot be wildcarded: aggregate into four FIXED names
-      const groups = { open: [] as Range[], active: [] as Range[], resolved: [] as Range[], draft: [] as Range[] };
+      // `::highlight(name)` cannot be wildcarded: aggregate into FIXED names
+      const groups = { open: [] as Range[], active: [] as Range[], resolved: [] as Range[], draft: [] as Range[], "mark-keep": [] as Range[], "mark-like": [] as Range[], "mark-note": [] as Range[] };
       for (const t of measurable) {
         const range = domRangeOf(pointsRef.current, t.resolvedRange!.from, t.resolvedRange!.to);
         if (!range) continue;
@@ -336,17 +346,21 @@ export function ReadOnlyView({
         const range = domRangeOf(pointsRef.current, draftRange.from, draftRange.to);
         if (range) groups.draft.push(range);
       }
+      for (const m of markables) {
+        const range = domRangeOf(pointsRef.current, m.resolvedRange!.from, m.resolvedRange!.to);
+        if (range) groups[`mark-${m.kind}`].push(range);
+      }
       // The registry belongs to the page. A second open tab owns other ranges.
       for (const [state, ranges] of Object.entries(groups)) {
         if (!ranges.length) continue;
-        const name = state === "draft" ? DRAFT_HIGHLIGHT : `${HIGHLIGHT_NS}-${state}`;
+        const name = state === "draft" ? DRAFT_HIGHLIGHT : state.startsWith("mark-") ? `ds-${state}` : `${HIGHLIGHT_NS}-${state}`;
         const group = highlights.get(name) ?? new Highlight();
         for (const range of ranges) group.add(range);
         highlights.set(name, group);
       }
       return () => {
         for (const [state, ranges] of Object.entries(groups)) {
-          const name = state === "draft" ? DRAFT_HIGHLIGHT : `${HIGHLIGHT_NS}-${state}`;
+          const name = state === "draft" ? DRAFT_HIGHLIGHT : state.startsWith("mark-") ? `ds-${state}` : `${HIGHLIGHT_NS}-${state}`;
           const group = highlights.get(name);
           if (!group) continue;
           for (const range of ranges) group.delete(range);
@@ -467,7 +481,7 @@ export function ReadOnlyView({
 
   const onMouseUp = (event: React.MouseEvent) => {
     if ((event.target as HTMLElement).closest?.(".ds-capsule")) return;
-    const next = onStartDraft || onCmdK ? resolveSelection() : null;
+    const next = onStartDraft || onCmdK || onPickMark ? resolveSelection() : null;
     setCapsule(next);
   };
 
@@ -481,6 +495,7 @@ export function ReadOnlyView({
     const to = resolved.to;
     const items: FloatingMenuItem[] = [];
     if (onStartDraft) items.push({ id: "comment", label: "添加批注", run: () => onStartDraft(buildAnchor(content, from, to).anchor, { from, to, startLine: 0, endLine: 0 }) });
+    if (onPickMark) items.push({ id: "mark", label: "荧光笔标记…", run: () => onPickMark({ anchor: buildAnchor(content, from, to).anchor, range: { from, to, startLine: 0, endLine: 0 } }, resolved.panelTop) });
     if (onCmdK) {
       items.push({ id: "edit", label: "改写选区 (⌘K)", run: () => onCmdK(from, to, "edit", resolved.panelTop) });
       items.push({ id: "ask", label: "针对选区提问", run: () => onCmdK(from, to, "ask", resolved.panelTop) });
@@ -491,7 +506,7 @@ export function ReadOnlyView({
   };
 
   const onClick = (event: React.MouseEvent) => {
-    if (!onSelectThread || !pointsRef.current.length) return;
+    if ((!onSelectThread && !onOpenMark) || !pointsRef.current.length) return;
     const target = event.target as HTMLElement;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
@@ -504,8 +519,13 @@ export function ReadOnlyView({
     const node = range.startContainer;
     const hit = points.find((p) => p.node === node && p.offset === range.startOffset) ?? points.find((p) => p.node === node);
     if (!hit) return;
+    const mark = markables.find((m) => m.resolvedRange!.from <= hit.raw && hit.raw < m.resolvedRange!.to);
+    if (mark && onOpenMark) {
+      onOpenMark(mark.id);
+      return;
+    }
     const thread = measurable.find((t) => t.resolvedRange!.from <= hit.raw && hit.raw < t.resolvedRange!.to);
-    if (thread) onSelectThread(thread.id);
+    if (thread) onSelectThread?.(thread.id);
   };
 
   if (kind === "tex") {
@@ -532,6 +552,11 @@ export function ReadOnlyView({
           >
             批注
           </button>
+          {onPickMark && (
+            <button type="button" className="ds-capsule-btn ds-capsule-mark" onMouseDown={(e) => e.preventDefault()} onClick={() => { onPickMark({ anchor: buildAnchor(content, capsule.from, capsule.to).anchor, range: { from: capsule.from, to: capsule.to, startLine: 0, endLine: 0 } }, capsule.panelTop); window.getSelection()?.removeAllRanges(); setCapsule(null); }}>
+              标记
+            </button>
+          )}
           <button type="button" className="ds-capsule-btn ds-capsule-edit" onMouseDown={(e) => e.preventDefault()} onClick={() => { onCmdK?.(capsule.from, capsule.to, "edit", capsule.panelTop); setCapsule(null); }}>
             改写 ⌘K
           </button>

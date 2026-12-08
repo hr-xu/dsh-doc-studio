@@ -155,3 +155,18 @@ export function resolveThreads(
   });
   return out;
 }
+
+/** Only an unambiguous exact match can become an active highlighter mark. */
+export function resolveMark(doc: string, anchor: TextQuoteAnchor) {
+  const range = resolveAnchor(doc, anchor);
+  if (!range) return { orphaned: true };
+  const unique = (text: string) => {
+    const first = doc.indexOf(text);
+    return first >= 0 && doc.indexOf(text, first + 1) < 0;
+  };
+  if (doc.slice(range.from, range.to) === anchor.exact &&
+      (unique(anchor.exact) || unique(anchor.prefix + anchor.exact + anchor.suffix))) {
+    return { orphaned: false, resolvedRange: range };
+  }
+  return { orphaned: true, candidate: { quote: doc.slice(range.from, range.to), range } };
+}

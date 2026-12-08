@@ -31,6 +31,30 @@ always work from fresh line numbers.
    anchored to a verbatim quote (or `scope: "file"` for a whole-document note). Use it only when
    asked to review/critique a document.
 
+## Highlighter marks (`marks_list`)
+
+The human may also have highlighted passages with three kinds of marks. A mark is a **signal, not a task**:
+never reply to it, resolve it or ask about it — just respect it whenever you rewrite, summarise, translate,
+polish or restructure the document.
+
+- Call `marks_list({ file })` before any editing pass that goes beyond the commented passages.
+- `keep` — the passage must survive **verbatim**: do not reword, shorten, split, merge or move it. When an
+  instruction seems to require changing a `keep` passage, leave it untouched and say so in your reply
+  (or on the related thread) instead of silently changing it.
+- `like` — a style the human prefers. Keep the passage and match its voice, rhythm and register in any
+  new text you write nearby.
+- `note` — a detail the human cares about. Keep it accurate; if a change touches it, mention that in your reply.
+- A `note` field on a mark is the human's own reason and is the best style hint you have — follow it.
+- When `orphaned: true`, the highlighted text needs human confirmation. Use the last confirmed quote as historical context and ask before applying a mark to another passage. `originalQuote`, when present, records the initial selection.
+
+Example:
+
+```
+marks_list({ file: "paper.md" })
+→ keep the two `keep` passages byte-for-byte, match the `like` voice in the new paragraph
+→ comments_reply({ file: "paper.md", threadId: "c_…", body: "Added the paragraph; kept both protected sentences unchanged." })
+```
+
 ## Suggestions from chat
 
 For a Markdown suggestion, use `comments_reply` on the corresponding thread. Explain the reason and append one fenced `doc-studio-suggestion` block containing a JSON object with string fields `original` and `replacement`. Copy `original` verbatim from a unique span inside the thread's selected source text. For a file-level note use a unique passage in the document. An empty `replacement` proposes deletion. The human opens the suggestion from the thread and chooses which changes to apply.

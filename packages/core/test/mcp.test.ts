@@ -80,7 +80,7 @@ describe("stdio MCP server (bin/dsh-doc-studio-mcp.mjs)", () => {
     expect(responses[0]!.result.serverInfo).toEqual({ name: "dsh-doc-studio", version: "0.1.0" });
 
     const tools = responses[1]!.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
-    expect(tools.map((t) => t.name)).toEqual(["comments_list", "comments_reply", "comments_resolve", "comments_add"]);
+    expect(tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add"]);
     const serialized = JSON.stringify(tools);
     for (const keyword of ["$ref", "anyOf", "oneOf"]) expect(serialized).not.toContain(keyword);
     for (const tool of tools) {

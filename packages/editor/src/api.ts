@@ -4,6 +4,7 @@
  */
 import { createMockStore, SAMPLE_FILES, type MockStore } from "./samples.js";
 import { merge3 } from "./merge3.js";
+import { resolveMark } from "./anchor.js";
 import { subscribeSse } from "./sse.js";
 import type {
   AddCommentInput,
@@ -23,6 +24,9 @@ import type {
   InlineEditInput,
   InlineEditCallbacks,
   InlineModelsResult,
+  Mark,
+  RemoveMarkInput,
+  SetMarkInput,
 } from "./types.js";
 import { parseSseFrames } from "./sse.js";
 
@@ -98,6 +102,9 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     restoreMessage: (input) => post("comments/restore-message", input),
     applyRevision: (input) => post("doc/apply-revision", input),
     setStorageMode: (workdir, file, targetMode: StorageMode) => post("comments/storage-mode", { workdir, file, targetMode }),
+    setMark: (input: SetMarkInput) => post("marks/set", input),
+    removeMark: (input: RemoveMarkInput) => post("marks/remove", input),
+    importMarks: (workdir, file, sourceFile) => post("marks/import", { workdir, file, sourceFile }),
     watchSync: (input: SyncWatchInput) => post("sync/watch", input),
     resolveSync: (input: SyncResolveInput) => post("sync/resolve", input),
     async listInlineModels() {
@@ -182,13 +189,13 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
               const { seq: _s, workdir: _w, ...state } = data as SyncState & { seq?: number; workdir?: string };
               onEvent({ type: "sync", seq, workdir: (_w as string) ?? workdir, state: state as SyncState });
             } else {
-              const payload = data as { seq?: number; file?: string; storageMode?: StorageMode; threads?: DocPayload["threads"] };
+              const payload = data as { seq?: number; file?: string; storageMode?: StorageMode; threads?: DocPayload["threads"]; marks?: Mark[] };
               if (payload.file && Array.isArray(payload.threads) && payload.storageMode) {
-                onEvent({ type: "comments", seq, workdir, file: payload.file, storageMode: payload.storageMode, threads: payload.threads });
+                onEvent({ type: "comments", seq, workdir, file: payload.file, storageMode: payload.storageMode, threads: payload.threads, ...(payload.marks ? { marks: payload.marks } : {}) });
               } else if (payload.file) {
                 const targetFile = payload.file;
                 void get<DocPayload>(`doc?${q({ workdir, file: targetFile })}`)
-                  .then((doc) => onEvent({ type: "comments", seq, workdir, file: targetFile, storageMode: doc.storageMode, threads: doc.threads }))
+                  .then((doc) => onEvent({ type: "comments", seq, workdir, file: targetFile, storageMode: doc.storageMode, threads: doc.threads, marks: doc.marks }))
                   .catch(() => {});
               }
             }
@@ -234,6 +241,9 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
     return entry;
   };
   const threadsOf = (file: string) => store.threads.filter((thread) => thread.file === file);
+  const marksOf = (file: string) => (store.marks ??= []).filter((mark) => mark.file === file);
+  const resolveMarks = (file: string, text: string): Mark[] => marksOf(file).map((mark) => ({ ...mark, ...resolveMark(text, mark.anchor) }));
+  const emitMarks = (file: string) => emit({ type: "comments", seq: 0, workdir: "mock", file, storageMode: doc(file).storageMode, threads: structuredClone(threadsOf(file)), marks: structuredClone(resolveMarks(file, sync.get(file)?.disk ?? doc(file).content)) });
   const hashOf = (content: string) => {
     let h = 0x811c9dc5;
     for (let i = 0; i < content.length; i++) {
@@ -340,7 +350,7 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
         s.baseline = entry.content;
         s.disk = entry.content;
       }
-      return { file, content: s.disk, storageMode: entry.storageMode, threads: structuredClone(threadsOf(file)), baselineHash: hashOf(s.baseline) };
+      return { file, content: s.disk, storageMode: entry.storageMode, threads: structuredClone(threadsOf(file)), marks: structuredClone(resolveMarks(file, s.disk)), baselineHash: hashOf(s.baseline) };
     },
     async saveDoc(workdir, file, content) {
       await wait();
@@ -471,6 +481,47 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       entry.storageMode = targetMode;
       emit({ type: "comments", seq: 0, workdir, file, storageMode: targetMode, threads: structuredClone(threadsOf(file)) });
       return { storageMode: targetMode, threads: structuredClone(threadsOf(file)) };
+    },
+    async setMark(input) {
+      await wait();
+      const file = input.file;
+      doc(file);
+      const previous = input.id !== undefined ? marksOf(file).find((m) => m.id === input.id) : undefined;
+      if (input.id !== undefined && !previous) throw new HttpError(404, "mark not found", "MARK_NOT_FOUND");
+      const timestamp = now();
+      const next: Mark = {
+        id: previous?.id ?? nextId("k"),
+        file,
+        kind: input.kind ?? previous!.kind,
+        anchor: input.anchor ?? previous!.anchor,
+        originalQuote: previous?.originalQuote ?? (input.anchor ? previous?.anchor.exact : undefined),
+        ...(input.note === undefined ? (previous?.note ? { note: previous.note } : {}) : input.note ? { note: input.note } : {}),
+        createdAt: previous?.createdAt ?? timestamp,
+        updatedAt: timestamp,
+      };
+      store.marks = [...(store.marks ?? []).filter((m) => m.file !== file || m.id !== next.id), next];
+      const marks = structuredClone(resolveMarks(file, sync.get(file)?.disk ?? doc(file).content));
+      emitMarks(file);
+      return { marks };
+    },
+    async importMarks(_workdir, file, sourceFile) {
+      await wait();
+      doc(sourceFile);
+      const destination = doc(file);
+      if (sourceFile === file) throw new HttpError(400, "请选择另一份文件。", "BAD_REQUEST");
+      const existing = new Set(marksOf(file).map((mark) => mark.id));
+      const copied = marksOf(sourceFile).filter((mark) => !existing.has(mark.id)).map((mark) => ({ ...mark, file }));
+      store.marks = [...(store.marks ?? []), ...copied];
+      if (copied.length) emitMarks(file);
+      return { marks: structuredClone(resolveMarks(file, sync.get(file)?.disk ?? destination.content)), added: copied.length };
+    },
+    async removeMark(input) {
+      await wait();
+      const target = marksOf(input.file).find((m) => m.id === input.id);
+      if (!target) throw new HttpError(404, "mark not found", "MARK_NOT_FOUND");
+      store.marks = (store.marks ?? []).filter((m) => m.file !== input.file || m.id !== input.id);
+      emitMarks(input.file);
+      return { marks: structuredClone(resolveMarks(input.file, sync.get(input.file)?.disk ?? doc(input.file).content)), removed: target };
     },
     async watchSync(input) {
       await wait();

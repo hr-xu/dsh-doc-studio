@@ -12,6 +12,7 @@ import { syntaxHighlighting } from "@codemirror/language";
 import { markdownLivePreview, mdHighlightStyle } from "./md-live-preview.js";
 import { texMode } from "./tex-mode.js";
 import { commentsExtension, commentsHandlers, type CommentsHandlers } from "./comments.js";
+import { marksExtension, marksHandlers, type MarksHandlers } from "./marks.js";
 import { MergeDiffController, type MergeDiffOptions } from "./merge-diff.js";
 import { cmdKHandlers, cmdKKeymap } from "./cmd-k.js";
 
@@ -58,6 +59,8 @@ export interface DocStudioEditorOptions {
   mode: EditorMode;
   readOnly?: boolean;
   handlers?: DocStudioEditorHandlers;
+  /** Highlighter-mark reactions (kind picker, mark card). */
+  markHandlers?: MarksHandlers;
 }
 
 export interface DocStudioEditor {
@@ -96,6 +99,7 @@ export function createDocStudioEditor(parent: HTMLElement, options: DocStudioEdi
   let kind = options.kind;
   let mode = options.mode;
   const handlers = (): DocStudioEditorHandlers => options.handlers ?? {};
+  const markHandlers = (): MarksHandlers => options.markHandlers ?? {};
   const state = EditorState.create({
     doc: options.doc,
     extensions: [
@@ -112,6 +116,8 @@ export function createDocStudioEditor(parent: HTMLElement, options: DocStudioEdi
       ]),
       commentsHandlers.computeN([], () => [handlers()]),
       commentsExtension(),
+      marksHandlers.computeN([], () => [markHandlers()]),
+      marksExtension(),
       cmdKKeymap(),
       cmdKHandlers.computeN([], () => [
         {

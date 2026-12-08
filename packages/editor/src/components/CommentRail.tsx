@@ -14,11 +14,13 @@ import type { AnchorY } from "../extensions/comments.js";
 import { readSuggestion, type ThreadSuggestion } from "../thread-suggestion.js";
 import { buildPointer } from "../pointer.js";
 import { CommentDraftController, type PendingDraft } from "../comment-draft.js";
-import type { CommentMessage, CommentThread, ComposerPointer } from "../types.js";
+import type { CommentMessage, CommentThread, ComposerPointer, Mark } from "../types.js";
 import { layoutRail } from "./rail-layout.js";
 
 export interface CommentRailProps {
   threads: CommentThread[];
+  /** Highlighter marks, appended to the「与 AI 讨论」pointer as style/protect signals. */
+  marks?: readonly Mark[];
   anchors: ReadonlyMap<string, AnchorY>;
   activeId: string | null;
   /** Lines of the active thread, for the connector. */
@@ -245,7 +247,7 @@ export function CommentRail(props: CommentRailProps) {
   };
   const compose = (intent: "discuss" | "suggest" = "discuss") => {
     if (target.length === 0) return;
-    const pointer = buildPointer({ workdir: props.workdir, file: props.file, threads: target, intent, revision: props.revision });
+    const pointer = buildPointer({ workdir: props.workdir, file: props.file, threads: target, marks: props.marks, intent, revision: props.revision });
     if (intent === "suggest" && props.onSuggest) props.onSuggest(pointer);
     else props.onCompose(pointer);
     setChecked(new Set());

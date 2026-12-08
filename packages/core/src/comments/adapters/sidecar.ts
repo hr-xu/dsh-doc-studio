@@ -11,6 +11,7 @@ import {
   type CommentSaveResult,
   type CommentStorageAdapter,
   type CommentThread,
+  type Mark,
   SIDECAR_DIR,
 } from "../schema.js";
 import { toPosix } from "../../paths.js";
@@ -54,15 +55,51 @@ export class SidecarJsonAdapter implements CommentStorageAdapter {
     }
   }
 
-  async save(relFile: string, _docText: string, threads: CommentThread[]): Promise<CommentSaveResult> {
+  /** Raw sidecar body (threads + marks) or undefined when there is no file / it is malformed. */
+  async read(relFile: string): Promise<SidecarFile | undefined> {
+    let raw: string;
+    try {
+      raw = await readFile(this.pathFor(relFile), "utf8");
+    } catch {
+      return undefined;
+    }
+    try {
+      const parsed = SidecarFileSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Marks of a document; never embedded in the document body, whatever the storage mode. */
+  async loadMarks(relFile: string): Promise<Mark[]> {
+    return (await this.read(relFile))?.marks ?? [];
+  }
+
+  /** Write the marks of a document, keeping its threads as they are. */
+  async saveMarks(relFile: string, marks: Mark[]): Promise<void> {
+    const existing = await this.read(relFile);
+    await this.write(relFile, existing?.threads ?? [], marks);
+  }
+
+  /**
+   * Save threads. `marks` omitted keeps the marks already in the file, so a thread-only
+   * caller can never drop them.
+   */
+  async save(relFile: string, _docText: string, threads: CommentThread[], marks?: Mark[]): Promise<CommentSaveResult> {
+    const kept = marks ?? (await this.loadMarks(relFile));
+    await this.write(relFile, threads, kept);
+    return {};
+  }
+
+  private async write(relFile: string, threads: CommentThread[], marks: Mark[]): Promise<void> {
     const target = this.pathFor(relFile);
-    const file: SidecarFile = { version: 1, file: toPosix(relFile), threads };
+    const file: SidecarFile = { version: 1, file: toPosix(relFile), threads, ...(marks.length > 0 ? { marks } : {}) };
     const body = `${JSON.stringify(file, null, 2)}\n`;
     await mkdir(dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
     await writeFile(tmp, body, "utf8");
     await rename(tmp, target);
-    return {};
   }
 
   async remove(relFile: string): Promise<boolean> {

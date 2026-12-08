@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { FuzzyAnchorEngine, anchorFromQuote, contextLines, endLineOf, lineOf, lineStartOffsets, type AnchorResolution } from "./anchor.js";
+import { FuzzyAnchorEngine, anchorFromQuote, createTextQuoteAnchor, contextLines, endLineOf, lineOf, lineStartOffsets, type AnchorResolution } from "./anchor.js";
 import { InlineBlockCommentAdapter } from "./adapters/inline.js";
 import { atomicWrite } from "../sync/engine.js";
 import { serialize, withFileLock } from "./lock.js";
@@ -18,9 +18,15 @@ import {
   type CommentThread,
   CommentThreadSchema,
   ListStatusSchema,
+  MARK_KINDS,
+  type Mark,
+  type MarkKind,
+  MarkNoteMaxLength,
+  MarkSchema,
   type StorageMode,
   SUPPORTED_EXTENSIONS,
   type TextQuoteAnchor,
+  TextQuoteAnchorSchema,
 } from "./schema.js";
 import { PathError, resolveDocPath, resolveWorkdir, shortId, toPosix } from "../paths.js";
 import { type DocStudioEvent, type DocSyncEngine, formatSse, type ResolveOptions, type SyncSnapshot } from "../sync/engine.js";
@@ -45,6 +51,8 @@ export interface LoadedDoc {
   content: string;
   storageMode: StorageMode;
   threads: CommentThread[];
+  /** Highlighter marks resolved against `content` (always stored in the sidecar). */
+  marks: Mark[];
   /** SHA-256 of `content`; the client's approved baseline. */
   baselineHash: string;
 }
@@ -79,7 +87,7 @@ export class CommentService {
     // re-anchored threads so clients apply one self-contained, ordered event.
     engine?.setSidecarHandler((workdir, rel) => {
       void this.loadDoc(workdir, rel)
-        .then((doc) => engine.publishComments(workdir, rel, "sidecar", { threads: doc.threads, storageMode: doc.storageMode }))
+        .then((doc) => engine.publishComments(workdir, rel, "sidecar", { threads: doc.threads, storageMode: doc.storageMode, marks: doc.marks }))
         .catch(() => engine.publishComments(workdir, rel, "sidecar"));
     });
   }
@@ -124,11 +132,15 @@ export class CommentService {
     return out;
   }
 
-  /** Storage mode in force for a document: sidecar file wins, then an explicit inline marker, then inline blocks, then the default. */
+  /**
+   * Storage mode in force for a document: an explicit inline marker wins (a sidecar file may
+   * exist beside it for the marks, which are never embedded), then the sidecar file, then
+   * inline blocks, then the default.
+   */
   async detectMode(root: string, rel: string, content: string): Promise<StorageMode> {
     const adapters = this.adaptersFor(root);
-    if (await adapters.sidecar.exists(rel)) return "sidecar";
     if ((await adapters.sidecar.readModeMarker(rel)) === "inline") return "inline";
+    if (await adapters.sidecar.exists(rel)) return "sidecar";
     if (content.includes("@ds-comment:start")) return "inline";
     return "sidecar";
   }
@@ -146,11 +158,12 @@ export class CommentService {
     const storageMode = await this.detectMode(root, rel, content);
     const raw = await this.adaptersFor(root)[storageMode].load(rel, content);
     const threads = await this.resolveThreads(root, rel, content, raw, storageMode);
+    const marks = await this.marksOf(root, rel, content, storageMode);
     if (this.sync) {
       await this.sync.align(root, rel, content);
       await this.sync.watchComments(root).catch(() => {});
     }
-    return { file: rel, content, storageMode, threads, baselineHash: sha256(content) };
+    return { file: rel, content, storageMode, threads, marks, baselineHash: sha256(content) };
   }
 
   /**
@@ -532,20 +545,24 @@ export class CommentService {
       if (finalText !== options.content) updatedDocText = finalText;
     }
     const snap = await sync.resolve(root, rel, { ...options, content: finalText });
-    sync.publishComments(root, rel, "mutation");
+    sync.publishComments(root, rel, "mutation", {
+      threads: await this.resolveThreads(root, rel, finalText, await adapters[mode].load(rel, finalText), mode),
+      storageMode: mode,
+      marks: await this.marksOf(root, rel, finalText, mode),
+    });
     return { baselineHash: snap.baselineHash, diskHash: snap.diskHash, hasExternalDiff: snap.hasExternalDiff, ...(updatedDocText ? { updatedDocText } : {}) };
     });
   }
 
   /** Sidecar ↔ Inline migration without loss; both directions leave exactly one store behind. */
-  async setStorageMode(workdir: string | undefined, file: string, targetMode: StorageMode): Promise<{ storageMode: StorageMode; threads: CommentThread[]; updatedDocText?: string }> {
+  async setStorageMode(workdir: string | undefined, file: string, targetMode: StorageMode): Promise<{ storageMode: StorageMode; threads: CommentThread[]; marks: Mark[]; updatedDocText?: string }> {
     return this.exclusive(workdir, file, async () => {
     const root = await this.workdir(workdir);
     const doc = await this.loadDoc(root, file);
     const adapters = this.adaptersFor(root);
     if (doc.storageMode === targetMode && (targetMode === "sidecar" ? await adapters.sidecar.exists(doc.file) : true)) {
       if (targetMode === "inline") await adapters.sidecar.writeModeMarker(doc.file);
-      return { storageMode: doc.storageMode, threads: doc.threads };
+      return { storageMode: doc.storageMode, threads: doc.threads, marks: doc.marks };
     }
     const threads = doc.threads.map(({ orphaned: _orphaned, resolvedRange: _range, ...rest }) => rest);
     let content = doc.content;
@@ -555,9 +572,9 @@ export class CommentService {
       updatedDocText = content === doc.content ? undefined : content;
       this.sync?.recordSelfWrite(root, doc.file, content);
       await writeFile(join(root, doc.file), content, "utf8");
-      await adapters.sidecar.remove(doc.file);
       await adapters.sidecar.writeModeMarker(doc.file);
-      this.sync?.publishComments(root, doc.file, "mutation", { threads: doc.threads, storageMode: "inline" });
+      if (doc.marks.length) await adapters.sidecar.save(doc.file, content, []);
+      else await adapters.sidecar.remove(doc.file);
     } else {
       content = adapters.inline.strip(content);
       updatedDocText = content === doc.content ? undefined : content;
@@ -567,9 +584,123 @@ export class CommentService {
       if (updatedDocText !== undefined) await writeFile(join(root, doc.file), content, "utf8");
     }
     const resolved = await this.resolveThreads(root, doc.file, content, threads, targetMode);
-    if (targetMode === "sidecar") this.sync?.publishComments(root, doc.file, "mutation", { threads: resolved, storageMode: "sidecar" });
-    return { storageMode: targetMode, threads: resolved, ...(updatedDocText ? { updatedDocText } : {}) };
+    const marks = await this.marksOf(root, doc.file, content, targetMode);
+    this.sync?.publishComments(root, doc.file, "mutation", { threads: resolved, storageMode: targetMode, marks });
+    return { storageMode: targetMode, threads: resolved, marks, ...(updatedDocText ? { updatedDocText } : {}) };
     });
+  }
+
+  /**
+   * Add a mark, or update the one with `id` (kind, note and — when an anchor/quote is given — position).
+   * Marks live in the sidecar in every storage mode and are never written into the document.
+   */
+  async setMark(input: {
+    workdir?: string;
+    file: string;
+    id?: string;
+    /** Omitted on an update: keeps the mark's kind. */
+    kind?: MarkKind;
+    anchor?: TextQuoteAnchor;
+    quote?: string;
+    hintLine?: number;
+    expectedHash?: string;
+    /** Pass `null` to clear the note; omit it to keep the current one. */
+    note?: string | null;
+  }): Promise<{ mark: Mark; marks: Mark[] }> {
+    return this.exclusive(input.workdir, input.file, async () => {
+      const doc = await this.loadDoc(input.workdir, input.file);
+      const existing = doc.marks.find((mark) => mark.id === input.id);
+      if (input.id !== undefined && !existing) throw new ServiceError(`mark ${input.id} not found in ${doc.file}`, 404, "MARK_NOT_FOUND");
+      if (input.expectedHash !== undefined && input.expectedHash !== doc.baselineHash) {
+        throw new ServiceError("文档已变化，请重新选择要关联的文字。", 409, "VERSION_CONFLICT");
+      }
+      const kind = input.kind ?? existing?.kind;
+      if (!kind || !MARK_KINDS.includes(kind)) throw new ServiceError(`unknown mark kind: ${String(input.kind)}`, 400, "BAD_REQUEST");
+      const note = input.note === null || input.note === undefined ? undefined : input.note.trim() || undefined;
+      if (note !== undefined && note.length > MarkNoteMaxLength) throw new ServiceError(`note must not exceed ${MarkNoteMaxLength} characters`, 400, "BAD_REQUEST");
+      let anchor = input.anchor;
+      if (!anchor && input.quote) {
+        anchor = anchorFromQuote(doc.content, input.quote, input.hintLine) ?? undefined;
+        if (!anchor) throw new ServiceError(`quote not found in ${doc.file}: ${JSON.stringify(input.quote.slice(0, 60))}`, 400, "QUOTE_NOT_FOUND");
+      }
+      if (!anchor && !existing) throw new ServiceError("a new mark needs an anchor or a quote", 400, "ANCHOR_REQUIRED");
+      if (existing && anchor) {
+        const supplied = TextQuoteAnchorSchema.safeParse(anchor);
+        const from = supplied.success ? supplied.data.hintStartOffset : undefined;
+        if (from === undefined || !supplied.success || doc.content.slice(from, from + supplied.data.exact.length) !== supplied.data.exact) {
+          throw new ServiceError("所选文字已变化，请保存文档后重新选择。", 409, "VERSION_CONFLICT");
+        }
+        anchor = createTextQuoteAnchor(doc.content, from, from + supplied.data.exact.length);
+      }
+      const originalQuote = existing?.originalQuote ?? (existing && anchor ? existing.anchor.exact : undefined);
+      anchor ??= existing!.anchor;
+      const now = new Date().toISOString();
+      const { orphaned: _o, resolvedRange: _r, candidate: _c, note: _previousNote, ...clean } = existing ?? { id: shortId("k"), file: doc.file, createdAt: now };
+      const parsed = MarkSchema.safeParse({
+        ...clean,
+        file: doc.file,
+        kind,
+        anchor,
+        originalQuote,
+        ...(input.note === undefined ? (existing?.note !== undefined ? { note: existing.note } : {}) : note !== undefined ? { note } : {}),
+        updatedAt: now,
+      });
+      if (!parsed.success) throw new ServiceError(`invalid mark: ${parsed.error.issues.map((i) => i.message).join("; ")}`, 400, "BAD_REQUEST");
+      const mark = parsed.data;
+      const marks = doc.marks.some((m) => m.id === mark.id) ? doc.marks.map((m) => (m.id === mark.id ? mark : m)) : [...doc.marks, mark];
+      const result = await this.persistMarks(input.workdir, doc.file, doc.content, marks, doc.storageMode);
+      return { ...result, mark: result.marks.find((m) => m.id === mark.id)! };
+    });
+  }
+
+  /** Copy highlights once into the destination. Their anchors are resolved against its text. */
+  async importMarks(workdir: string | undefined, file: string, sourceFile: string): Promise<{ marks: Mark[]; added: number }> {
+    return this.exclusive(workdir, file, async () => {
+      const root = await this.workdir(workdir);
+      const doc = await this.loadDoc(root, file);
+      const { rel: source } = await resolveDocPath(root, sourceFile);
+      if (source === doc.file) throw new ServiceError("请选择另一份文件。", 400, "BAD_REQUEST");
+      const sourceMarks = await this.adaptersFor(root).sidecar.loadMarks(source);
+      const existing = new Set(doc.marks.map((mark) => mark.id));
+      const copied = sourceMarks.filter((mark) => !existing.has(mark.id)).map((mark) => ({ ...mark, file: doc.file }));
+      if (!copied.length) return { marks: doc.marks, added: 0 };
+      const result = await this.persistMarks(root, doc.file, doc.content, [...doc.marks, ...copied], doc.storageMode);
+      return { ...result, added: copied.length };
+    });
+  }
+
+  /** Remove a mark; the returned snapshot is what an undo would re-add. */
+  async removeMark(input: { workdir?: string; file: string; id: string }): Promise<{ marks: Mark[]; removed: Mark }> {
+    return this.exclusive(input.workdir, input.file, async () => {
+      const doc = await this.loadDoc(input.workdir, input.file);
+      const target = doc.marks.find((m) => m.id === input.id);
+      if (!target) throw new ServiceError(`mark ${input.id} not found in ${doc.file}`, 404, "MARK_NOT_FOUND");
+      const result = await this.persistMarks(input.workdir, doc.file, doc.content, doc.marks.filter((m) => m.id !== target.id), doc.storageMode);
+      return { ...result, removed: target };
+    });
+  }
+
+  /** Marks of one document, or of every document that has any, with their current line numbers. */
+  async listMarks(workdir: string | undefined, file: string | undefined): Promise<Array<Mark & { currentStartLine?: number; currentEndLine?: number }>> {
+    const root = await this.workdir(workdir);
+    const files = file !== undefined ? [(await resolveDocPath(root, file)).rel] : await this.filesWithComments(root);
+    const out: Array<Mark & { currentStartLine?: number; currentEndLine?: number }> = [];
+    for (const rel of files) {
+      const doc = await this.loadDoc(root, rel);
+      for (const mark of doc.marks) {
+        const range = mark.resolvedRange;
+        out.push({ ...mark, ...(range ? { currentStartLine: range.startLine, currentEndLine: range.endLine } : {}) });
+      }
+    }
+    return out;
+  }
+
+  /** Group marks per file for the agent-facing tool output. */
+  async groupedMarks(workdir: string | undefined, file: string | undefined) {
+    const marks = await this.listMarks(workdir, file);
+    const byFile = new Map<string, typeof marks>();
+    for (const mark of marks) byFile.set(mark.file, [...(byFile.get(mark.file) ?? []), mark]);
+    return { files: [...byFile].map(([path, items]) => ({ file: path, marks: items })), total: marks.length };
   }
 
   /** Group open threads per file for the agent-facing tool output. */
@@ -617,6 +748,53 @@ export class CommentService {
     });
   }
 
+  /** Persisted marks with runtime fields stripped. */
+  private runtimeless(marks: Mark[]): Mark[] {
+    return marks.map(({ orphaned: _o, resolvedRange: _r, candidate: _c, ...rest }) => rest);
+  }
+
+  /** Resolve every mark's anchor against the text the editor shows (inline blocks mapped back). */
+  private async marksOf(root: string, file: string, content: string, mode: StorageMode): Promise<Mark[]> {
+    const adapters = this.adaptersFor(root);
+    const raw = await adapters.sidecar.loadMarks(file);
+    if (raw.length === 0) return [];
+    let text = content;
+    let map = (offset: number) => offset;
+    const starts = lineStartOffsets(content);
+    if (mode === "inline") {
+      text = adapters.inline.strip(content);
+      map = adapters.inline.offsetMapper(content);
+    }
+    return raw.map((mark) => {
+      const resolution = this.engine.resolve(mark.anchor, text);
+      const from = map(resolution.from);
+      const to = Math.max(from, map(resolution.to));
+      const range = { from, to, startLine: lineOf(starts, from), endLine: endLineOf(starts, from, to) };
+      if (resolution.quality === "exact" && resolution.score >= 0.95) {
+        return { ...mark, orphaned: false, resolvedRange: range };
+      }
+      return {
+        ...mark, orphaned: true,
+        candidate: resolution.orphaned ? undefined : { quote: content.slice(from, to), range },
+      };
+    });
+  }
+
+  /** Write marks to the sidecar and broadcast the re-anchored set; the document is never touched. */
+  private async persistMarks(workdir: string | undefined, file: string, content: string, marks: Mark[], mode: StorageMode): Promise<{ marks: Mark[] }> {
+    const root = await this.workdir(workdir);
+    const rel = (await resolveDocPath(root, file)).rel;
+    const adapters = this.adaptersFor(root);
+    await adapters.sidecar.saveMarks(rel, this.runtimeless(marks));
+    const resolved = await this.marksOf(root, rel, content, mode);
+    this.sync?.publishComments(root, rel, "mutation", {
+      threads: await this.resolveThreads(root, rel, content, await adapters[mode].load(rel, content), mode),
+      storageMode: mode,
+      marks: resolved,
+    });
+    return { marks: resolved };
+  }
+
   /** Threads with ranges resolved on the clean (stripped) text, for inline insertion. */
   private withRanges(_file: string, content: string, threads: CommentThread[]): CommentThread[] {
     const stripped = new InlineBlockCommentAdapter().strip(content);
@@ -624,7 +802,7 @@ export class CommentService {
   }
 
   /** Persist threads through the active driver; writes the document only when inline rewrote it. */
-  private async persist(workdir: string | undefined, file: string, content: string, threads: CommentThread[], mode: StorageMode, options: { notify?: boolean } = {}): Promise<{ threads: CommentThread[]; content: string; updatedDocText?: string }> {
+  private async persist(workdir: string | undefined, file: string, content: string, threads: CommentThread[], mode: StorageMode, options: { notify?: boolean } = {}): Promise<{ threads: CommentThread[]; marks: Mark[]; content: string; updatedDocText?: string }> {
     const root = await this.workdir(workdir);
     const rel = (await resolveDocPath(root, file)).rel;
     const adapters = this.adaptersFor(root);
@@ -655,8 +833,9 @@ export class CommentService {
       await adapters.sidecar.save(rel, content, threads);
     }
     const resolved = await this.resolveThreads(root, rel, finalContent, threads, mode);
-    if (options.notify !== false) this.sync?.publishComments(root, rel, "mutation", { threads: resolved, storageMode: mode });
-    return { threads: resolved, content: finalContent, ...(updatedDocText ? { updatedDocText } : {}) };
+    const marks = await this.marksOf(root, rel, finalContent, mode);
+    if (options.notify !== false) this.sync?.publishComments(root, rel, "mutation", { threads: resolved, storageMode: mode, marks });
+    return { threads: resolved, marks, content: finalContent, ...(updatedDocText ? { updatedDocText } : {}) };
   }
 
   private adaptersFor(root: string) {

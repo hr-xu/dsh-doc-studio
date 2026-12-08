@@ -8,10 +8,11 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { buildAnchor, resolveThreads } from "../anchor.js";
+import { buildAnchor, resolveMark, resolveThreads } from "../anchor.js";
 import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
 import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
 import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
+import { setActiveMarkEffect, setMarksEffect, setMarksVisibleEffect, type MarkEntry, type MarkTarget } from "../extensions/marks.js";
 import { CommentDraftController, type DraftSnapshot, type PendingDraft } from "../comment-draft.js";
 import { proposedDocument } from "../thread-suggestion.js";
 import { buildPointer } from "../pointer.js";
@@ -20,7 +21,7 @@ import type { InlineModelsResult } from "../types.js";
 import { applyReview, buildReview, reviewMarkdown, type ReviewUnit } from "../review-model.js";
 import type { ResolveProgress } from "../extensions/merge-diff.js";
 import type { TextQuoteAnchor, ResolvedRange, CommentThread, ComposerPointer, DocStudioAdapter, StorageMode, StudioEvent, SyncState } from "../types.js";
-import { fileKind, isSupportedFile } from "../types.js";
+import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type Mark, type MarkKind } from "../types.js";
 import { CommentRail } from "./CommentRail.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
@@ -154,6 +155,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const prevModeBeforeReview = useRef<ViewMode | null>(null);
   const [storageMode, setStorage] = useState<StorageMode>("sidecar");
   const [threads, setThreads] = useState<CommentThread[]>([]);
+  const [marks, setMarks] = useState<Mark[]>([]);
+  /** False hides every highlighter mark (the marks themselves stay). */
+  const [marksShown, setMarksShown] = useState(true);
+  /** The kind picker / mark card: `{ target }` creates a mark, `{ markId }` edits one. */
+  const [markPop, setMarkPop] = useState<{ target?: MarkTarget; markId?: string; top: number } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [anchors, setAnchors] = useState<Map<string, AnchorY>>(new Map());
   const [dirty, setDirty] = useState(false);
@@ -189,7 +195,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const editorHost = useRef<HTMLDivElement>(null);
   const editor = useRef<DocStudioEditor | null>(null);
   const fileRef = useRef<string | null>(null);
+  const reviewStateRef = useRef<ReviewState | null>(null);
   const threadsRef = useRef<CommentThread[]>([]);
+  const marksRef = useRef<Mark[]>([]);
   const dirtyRef = useRef(false);
   const stashedDraft = useRef<string | null>(null);
   const measureEditor = useRef<() => void>(() => {});
@@ -199,6 +207,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const anchorTopRef = useRef<(pos: number) => number>(() => 8);
   fileRef.current = file;
   threadsRef.current = threads;
+  marksRef.current = marks;
 
   const kind: DocKind = file ? fileKind(file) : "md";
 
@@ -259,14 +268,93 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     view.dispatch({ effects: setCommentsEffect.of(entries) });
   }, []);
 
+  const applyMarks = useCallback((list: Mark[], doc: string) => {
+    const next = list.map((mark) => {
+      const { resolvedRange: _range, candidate: _candidate, ...stored } = mark;
+      return { ...stored, ...resolveMark(doc, mark.anchor) };
+    });
+    marksRef.current = next;
+    setMarks(next);
+    const entries: MarkEntry[] = next.flatMap(({ id, kind, note, resolvedRange }) => resolvedRange
+      ? [{ id, kind, note, from: resolvedRange.from, to: resolvedRange.to }]
+      : []);
+    editor.current?.view.dispatch({ effects: setMarksEffect.of(entries) });
+  }, []);
+
   const applyThreads = useCallback(
-    (list: CommentThread[], doc: string) => {
+    (list: CommentThread[], doc: string, nextMarks?: Mark[]) => {
       const next = withRanges(list, doc);
       setThreads(next);
       pushEntries(next);
+      applyMarks(nextMarks ?? marksRef.current, doc);
     },
-    [pushEntries],
+    [pushEntries, applyMarks],
   );
+
+  const [markBusy, setMarkBusy] = useState(false);
+  const [markError, setMarkError] = useState<string | null>(null);
+  const [relinkId, setRelinkId] = useState<string | null>(null);
+  const relinkRef = useRef<string | null>(null);
+  relinkRef.current = relinkId;
+  const markActionsRef = useRef({
+    save: async (_input: { target: MarkTarget; kind: MarkKind; note?: string }) => {},
+    update: async (_id: string, _patch: { kind: MarkKind; note: string | null; anchor?: TextQuoteAnchor }) => {},
+    remove: async (_id: string) => {},
+  });
+  markActionsRef.current = {
+    save: async (input) => {
+      const path = fileRef.current;
+      if (!path) return;
+      setMarkBusy(true);
+      setMarkError(null);
+      try {
+        const res = await adapter.setMark({ workdir, file: path, kind: input.kind, anchor: input.target.anchor, ...(input.note !== undefined ? { note: input.note } : {}) });
+        if (fileRef.current !== path) return;
+        applyMarks(res.marks, getDoc());
+        setRelinkId(null);
+        setMarkPop(null);
+      } catch (e) {
+        setMarkError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setMarkBusy(false);
+      }
+    },
+    update: async (id, patch) => {
+      const path = fileRef.current;
+      if (!path) return;
+      setMarkBusy(true);
+      setMarkError(null);
+      try {
+        if (patch.anchor && dirtyRef.current) throw new Error("请先保存正文，再重新关联标记。");
+        const res = await adapter.setMark({ workdir, file: path, id, ...patch, ...(patch.anchor ? { expectedHash: baselineHash } : {}) });
+        if (fileRef.current !== path) return;
+        applyMarks(res.marks, getDoc());
+        setRelinkId(null);
+        setMarkPop(null);
+      } catch (e) {
+        setMarkError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setMarkBusy(false);
+      }
+    },
+    remove: async (id) => {
+      const path = fileRef.current;
+      if (!path) return;
+      setMarkBusy(true);
+      setMarkError(null);
+      try {
+        const res = await adapter.removeMark({ workdir, file: path, id });
+        if (fileRef.current !== path) return;
+        applyMarks(res.marks, getDoc());
+        setRelinkId(null);
+        setMarkPop(null);
+      } catch (e) {
+        setMarkError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setMarkBusy(false);
+      }
+    },
+  };
 
   const reanchor = useCallback(() => {
     applyThreads(threadsRef.current, getDoc());
@@ -357,7 +445,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setModeTracked("live");
         replaceDoc(payload.content);
         if (editor.current) editor.current.setKind(fileKind(path));
-        applyThreads(payload.threads, payload.content);
+        applyThreads(payload.threads, payload.content, payload.marks ?? []);
+        setMarkPop(null);
+        setRelinkId(null);
         if (payload.updatedDocText) replaceDoc(payload.updatedDocText);
         const state = await adapter.watchSync({ workdir, file: path, editorDirty: false });
         applySync(state);
@@ -380,6 +470,25 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       doc: "",
       kind: "md",
       mode: "live",
+      markHandlers: {
+        onPickMark: (target, kind) => {
+          const actions = markActionsRef.current;
+          if (!fileRef.current || reviewStateRef.current !== null) return;
+          const relinking = marksRef.current.find((mark) => mark.id === relinkRef.current);
+          if (relinking) {
+            setMarkPop({ target, markId: relinking.id, top: 8 });
+            return;
+          }
+          if (kind) void actions.save({ target, kind });
+          else { session.current?.dismiss(); setCmdk(CMDK_IDLE); setMarkPop({ target, top: Math.max(8, anchorTopRef.current(target.range.from)) }); }
+        },
+        onOpenMark: (id) => {
+          const mark = marksRef.current.find((m) => m.id === id);
+          if (!mark || !fileRef.current) return;
+          if (reviewStateRef.current !== null) return;
+          setMarkPop({ markId: id, top: Math.max(8, anchorTopRef.current(mark.resolvedRange?.from ?? 0)) });
+        },
+      },
       handlers: {
         onSave: () => void save(),
         onDocChanged: (doc) => {
@@ -439,6 +548,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     editor.current = instance;
     session.current = new InlineEditSession({
       view: () => editor.current?.view,
+      marks: () => editor.current?.view.state,
       mergeDiff: () => editor.current?.mergeDiff,
       adapter: () => adapter,
       setLocked: (locked) => instance.setLocked(locked),
@@ -562,7 +672,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           applySync(event.state);
         } else if (event.type === "comments") {
           if (event.file !== fileRef.current) return;
-          applyThreads(event.threads, getDoc());
+          applyThreads(event.threads, getDoc(), event.marks);
           setStorage(event.storageMode);
         }
       },
@@ -762,6 +872,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     }
   };
   const markedText = useMemo(() => reviewState ? reviewMarkdown(reviewState.original, reviewState.units, reviewState.accepted, reviewState.rejected) : null, [reviewState]);
+  const displayedMarks = markedText === null ? marks : undefined;
+
   const displayedThreads = useMemo(() => markedText === null ? threads : withRanges(threads, markedText), [threads, markedText]);
   const pendingUnits = reviewState ? reviewState.units.filter((u) => !reviewState.accepted.has(u.id) && !reviewState.rejected.has(u.id)) : [];
   const [reviewIndex, setReviewIndex] = useState(0);
@@ -852,6 +964,94 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const merge = editor.current?.mergeDiff;
   const activeThread = threads.find((t) => t.id === activeId);
+  reviewStateRef.current = reviewState;
+
+  // highlighter marks: follow the "shown" switch and the open card
+  useEffect(() => {
+    editor.current?.view.dispatch({ effects: setMarksVisibleEffect.of(marksShown) });
+  }, [marksShown, adapter, workdir]);
+  useEffect(() => {
+    editor.current?.view.dispatch({ effects: setActiveMarkEffect.of(markPop?.markId ?? null) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markPop?.markId]);
+  useEffect(() => {
+    if (!markPop) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMarkPop(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [markPop]);
+
+  const markCounts = useMemo(() => {
+    const counts: Record<MarkKind, number> = { keep: 0, like: 0, note: 0 };
+    let orphaned = 0;
+    for (const mark of marks) {
+      if (mark.orphaned || !mark.resolvedRange || mark.resolvedRange.to <= mark.resolvedRange.from) orphaned += 1;
+      else counts[mark.kind] += 1;
+    }
+    return { counts, orphaned };
+  }, [marks]);
+  const editingMark = markPop?.markId ? marks.find((m) => m.id === markPop.markId) ?? null : null;
+
+  const markCard = markPop && file && (editingMark || markPop.target) ? (
+    <MarkCard
+      key={markPop.markId ?? "new"}
+      top={markPop.top}
+      kind={editingMark?.kind ?? "like"}
+      note={editingMark?.note ?? ""}
+      excerpt={editingMark?.anchor.exact ?? markPop.target?.anchor.exact ?? ""}
+      existing={!!editingMark}
+      originalQuote={editingMark?.originalQuote}
+      pending={!!editingMark?.orphaned}
+      candidate={markPop.target?.anchor.exact ?? editingMark?.candidate?.quote}
+      onReselect={editingMark?.orphaned ? () => {
+        setMarkPop(null);
+        setMarkError(null);
+        setRelinkId(editingMark.id);
+      } : undefined}
+      onConfirmLocation={editingMark?.orphaned && (markPop.target || editingMark.candidate) ? (kind, note) => {
+        const candidate = editingMark.candidate;
+        const doc = getDoc();
+        const anchor = markPop.target?.anchor ?? (candidate && doc.slice(candidate.range.from, candidate.range.to) === candidate.quote
+          ? buildAnchor(doc, candidate.range.from, candidate.range.to).anchor : undefined);
+        if (!anchor) { setMarkError("候选文字已变化，请重新选择。"); return; }
+        void markActionsRef.current.update(editingMark.id, { kind, note: note || null, anchor });
+      } : undefined}
+      busy={markBusy}
+      error={markError}
+      onClose={() => { setMarkPop(null); setMarkError(null); setRelinkId(null); }}
+      onSave={(kind, note) => {
+        if (editingMark) void markActionsRef.current.update(editingMark.id, { kind, note: note || null });
+        else if (markPop.target) void markActionsRef.current.save({ target: markPop.target, kind, note: note || undefined });
+      }}
+      onRemove={editingMark ? () => void markActionsRef.current.remove(editingMark.id) : undefined}
+    />
+  ) : null;
+
+  const markLegend = (
+    <span className={`ds-mark-legend${marksShown ? "" : " ds-mark-legend-off"}`} role="group" aria-label="荧光笔标记">
+      {MARK_KINDS.map((k) => (
+        <button key={k} type="button" className={`ds-mark-chip ds-mark-${k}`} title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]}${k === "keep" ? " (⌘⇧1)" : k === "like" ? " (⌘⇧2)" : " (⌘⇧3)"}`} onClick={() => setMarksShown((v) => !v)} aria-pressed={marksShown}>
+          <span className="ds-mark-swatch" />
+          {MARK_LABELS[k]} {markCounts.counts[k]}
+        </button>
+      ))}
+      {markCounts.orphaned > 0 && (
+        <details className="ds-mark-orphans">
+          <summary>待定位 {markCounts.orphaned}</summary>
+          <div className="ds-mark-orphan-list">
+            {marks.filter((mark) => mark.orphaned).map((mark) => (
+              <button key={mark.id} type="button" className="ds-btn" title={mark.anchor.exact} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setMarkPop({ markId: mark.id, top: 8 }); }}>
+                {MARK_LABELS[mark.kind]} · {mark.anchor.exact.slice(0, 36)}
+              </button>
+            ))}
+          </div>
+        </details>
+      )}
+    </span>
+  );
+
   const activeLines = activeThread?.resolvedRange ? { from: activeThread.resolvedRange.startLine, to: activeThread.resolvedRange.endLine } : null;
 
   const openCount = threads.filter(t => t.status === "open").length;
@@ -859,6 +1059,38 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const railVisible = draftSnap.draft !== null || railPinned;
   const railOverlay = isRailOverlay(bodyWidth);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [importFiles, setImportFiles] = useState<string[] | null>(null);
+  const [importSource, setImportSource] = useState("");
+  const [importNotice, setImportNotice] = useState("");
+  const openImport = async () => {
+    const path = fileRef.current;
+    if (!path) return;
+    setImportNotice("");
+    setImportSource("");
+    try {
+      const result = await adapter.listFiles(workdir);
+      if (fileRef.current === path) setImportFiles(result.files.filter((name) => name !== path));
+    } catch (error) {
+      setImportNotice(String(error));
+    }
+  };
+  const importHighlights = async () => {
+    const path = fileRef.current;
+    if (!path || !importSource || markBusy) return;
+    setMarkBusy(true);
+    try {
+      const result = await adapter.importMarks(workdir, path, importSource);
+      if (fileRef.current !== path) return;
+      applyMarks(result.marks, getDoc());
+      setImportNotice(result.added ? `已带入 ${result.added} 条荧光笔标记。` : "没有新增的荧光笔标记。");
+      setImportFiles(null);
+    } catch (error) {
+      setImportNotice(String(error));
+    } finally {
+      setMarkBusy(false);
+    }
+  };
+  useEffect(() => { setImportFiles(null); setImportNotice(""); }, [file, workdir]);
   /** Model chosen for Cmd+K (null = follow the host default); persisted, so the choice sticks. */
   const [inlineModel, setInlineModel] = useState<InlineModelPreference>(() => loadInlineModelPreference());
   const inlineModelRef = useRef<InlineModelPreference>(inlineModel);
@@ -904,6 +1136,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         </span>
       )}
       <span className="ds-spacer" />
+      {relinkId && <button type="button" className="ds-btn" onClick={() => setRelinkId(null)}>选中文字后点「标记」 · 取消</button>}
+      {marks.length > 0 && markLegend}
       {dirty ? (
         <span className="ds-status ds-status-dirty">
           ● 未保存
@@ -940,6 +1174,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 源码模式{mode === "source" ? "（已开启）" : ""}
               </button>
             )}
+            <button type="button" role="menuitem" className="ds-btn" disabled={!file || dirty || !!reviewState} title={dirty ? "请先保存当前文档，再从上一版带入标记" : reviewState ? "请先完成修改审阅" : "从同目录下的上一版文档带入荧光笔标记"} onClick={() => void openImport()}>从上一版带入荧光笔标记</button>
+            {importFiles && (
+              <div className="ds-import-marks" role="group" aria-label="从上一版带入荧光笔标记">
+                <select aria-label="上一版文件" value={importSource} onChange={(event) => setImportSource(event.target.value)}>
+                  <option value="">{importFiles.length ? "选择上一版文件" : "没有其他文档"}</option>
+                  {importFiles.map((path) => <option key={path} value={path}>{path}</option>)}
+                </select>
+                <button type="button" className="ds-btn" disabled={!importSource || markBusy || dirty} onClick={() => void importHighlights()}>带入</button>
+              </div>
+            )}
+            {importNotice && <span className="ds-popover-label" role="status">{importNotice}</span>}
             <span className="ds-popover-label">批注存储</span>
             {(["sidecar", "inline"] as StorageMode[]).map((m) => (
               <button
@@ -1085,6 +1330,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         <div className="ds-editor-pane" style={{ display: mode === "read" || (reviewState !== null && !review) ? "none" : "flex" }} ref={editorPane}>
           <div ref={editorHost} className="ds-editor-mount" />
           {cmdk.open && file && mode !== "read" && cmdkPanel}
+          {mode !== "read" && !reviewState && markCard}
         </div>
         {(mode === "read" || (reviewState !== null && !review)) && file && (
           <div className="ds-editor-pane">
@@ -1092,7 +1338,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               file={file}
               content={markedText ?? getDoc()}
               threads={displayedThreads}
+              marks={marksShown ? displayedMarks : undefined}
               activeId={activeId}
+              onOpenMark={reviewState ? undefined : (id) => {
+                const mark = marks.find((m) => m.id === id);
+                if (mark) { setCmdk(CMDK_IDLE); setMarkPop({ markId: id, top: Math.max(8, mark.resolvedRange?.startLine ? anchorTopRef.current(mark.resolvedRange.from) : 8) }); }
+              }}
+              onPickMark={reviewState ? undefined : (target, top) => {
+                setCmdk(CMDK_IDLE);
+                setMarkPop({ target, markId: relinkRef.current ?? undefined, top: Math.max(8, top) });
+              }}
               review={
                 reviewState
                   ? {
@@ -1124,6 +1379,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               }}
             />
             {cmdk.open && cmdkPanel}
+            {!reviewState && markCard}
             {reviewState && (
               <div className="ds-review-bar ds-review-inline" role="region" aria-label="修改审阅">
                 <span className="ds-review-title">
@@ -1161,6 +1417,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         {railVisible && (
         <CommentRail
           threads={threads}
+          marks={marks}
           anchors={anchors}
           activeId={activeId}
           activeLines={activeLines}
@@ -1245,3 +1502,75 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     </div>
   );
 });
+
+/** Kind picker (new mark) and mark card (existing mark): choose a kind, add a reason, or remove. */
+function MarkCard(props: {
+  top: number;
+  kind: MarkKind;
+  note: string;
+  excerpt: string;
+  existing: boolean;
+  originalQuote?: string;
+  pending: boolean;
+  candidate?: string;
+  onReselect?(): void;
+  onConfirmLocation?(kind: MarkKind, note: string): void;
+  busy: boolean;
+  error: string | null;
+  onClose(): void;
+  onSave(kind: MarkKind, note: string): void;
+  onRemove?(): void;
+}) {
+  const [kind, setKind] = useState<MarkKind>(props.kind);
+  const [note, setNote] = useState(props.note);
+  useEffect(() => { setKind(props.kind); setNote(props.note); }, [props.kind, props.note]);
+  const dirty = !props.existing || kind !== props.kind || note !== props.note;
+  return (
+    <div className="ds-markcard" style={{ top: `clamp(8px, ${props.top}px, max(8px, calc(100% - 340px)))` }} role="dialog" aria-label={props.existing ? "标记" : "荧光笔标记"} onKeyDown={(e) => e.stopPropagation()}>
+      <div className="ds-markcard-title">
+        <span>{props.existing ? "标记" : "荧光笔标记"}</span>
+        <span className="ds-spacer" />
+        <button type="button" className="ds-btn ds-icon-btn" aria-label="关闭" onClick={props.onClose}>✕</button>
+      </div>
+      <div className="ds-markcard-kinds" role="radiogroup" aria-label="标记类型">
+        {MARK_KINDS.map((k) => (
+          <button key={k} type="button" role="radio" aria-checked={kind === k} className={`ds-mark-kind ds-mark-${k}${kind === k ? " ds-on" : ""}`} onClick={() => setKind(k)}>
+            <span className="ds-mark-swatch" />
+            <span className="ds-mark-kind-label">{MARK_LABELS[k]}</span>
+            <span className="ds-mark-kind-hint">{MARK_MEANINGS[k]}</span>
+          </button>
+        ))}
+      </div>
+      {props.originalQuote && props.originalQuote !== props.excerpt && <div className="ds-markcard-excerpt" title={props.originalQuote}>最初标记 · {props.originalQuote}</div>}
+      <div className="ds-markcard-excerpt" title={props.excerpt}>{props.pending ? `上次关联 · ${props.excerpt}` : props.excerpt}</div>
+      {props.pending && <div className="ds-markcard-excerpt" title={props.candidate}>{props.candidate ? `候选文字 · ${props.candidate}` : "找不到合适的候选文字。"}</div>}
+      {props.onReselect && <button type="button" className="ds-btn" disabled={props.busy} onClick={props.onReselect}>重新选择文字</button>}
+      <input
+        className="ds-markcard-note"
+        value={note}
+        aria-label="标记理由（可选）"
+        placeholder="一句话理由（可选，AI 会参考）"
+        maxLength={500}
+        onChange={(e) => setNote(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && !props.busy) {
+            if (props.onConfirmLocation) props.onConfirmLocation(kind, note);
+            else if (dirty) props.onSave(kind, note);
+          }
+        }}
+      />
+      {props.error && <div className="ds-markcard-error">{props.error}</div>}
+      <div className="ds-markcard-actions">
+        {props.existing ? (
+          <button type="button" className="ds-btn ds-btn-danger" disabled={props.busy} onClick={props.onRemove}>移除标记</button>
+        ) : <span />}
+        <span className="ds-spacer" />
+        <button type="button" className="ds-btn" onClick={props.onClose}>取消</button>
+        {props.onConfirmLocation && <button type="button" className="ds-btn ds-btn-primary" disabled={props.busy} onClick={() => props.onConfirmLocation?.(kind, note)}>确认关联</button>}
+        <button type="button" className={props.onConfirmLocation ? "ds-btn" : "ds-btn ds-btn-primary"} disabled={props.busy || !dirty} onClick={() => props.onSave(kind, note)}>
+          {props.busy ? "保存中…" : props.existing ? "保存" : "添加标记"}
+        </button>
+      </div>
+    </div>
+  );
+}

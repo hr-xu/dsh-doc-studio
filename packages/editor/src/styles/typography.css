@@ -804,3 +804,90 @@ select.ds-toolbar-file,
 .ds-studio .cm-insertedText .ds-comment-mark, .ds-studio .cm-deletedText .ds-comment-mark { background: transparent; box-shadow: inset 2px 0 var(--ds-marker-edge); }
 body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-marker-edge: #efbd4e; --ds-comment-bg-active: color-mix(in srgb, var(--ds-marker) 35%, transparent); }
 
+
+/* ---------- M4: highlighter marks (荧光笔) ---------- */
+/* Shape encodes strength, colour the kind: keep = solid underline, like = highlighter, note = dotted underline. */
+.ds-studio { --ds-mark-keep: var(--ds-success, #16a34a); --ds-mark-like: #e8c23a; --ds-mark-note: var(--ds-accent, #4176e6); }
+body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-mark-keep: #4cc27a; --ds-mark-like: #cfb034; --ds-mark-note: #7aa6ff; }
+.ds-mark { cursor: pointer; border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; transition: background-color 0.12s, box-shadow 0.12s; }
+.ds-mark-keep {
+  text-decoration: underline;
+  text-decoration-color: var(--ds-mark-keep);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  background-color: color-mix(in srgb, var(--ds-mark-keep) 10%, transparent);
+}
+.ds-mark-like {
+  /* only the lower half of the line is painted, like a real highlighter stroke */
+  background-image: linear-gradient(104deg, transparent 0 2%, color-mix(in srgb, var(--ds-mark-like) 46%, transparent) 4% 97%, transparent 99%);
+}
+.ds-mark-note {
+  text-decoration: underline dotted var(--ds-mark-note);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.ds-mark.ds-mark-active { box-shadow: 0 0 0 1px var(--dsw-alias-bg-layer-1, #fff), 0 0 0 3px color-mix(in srgb, var(--ds-accent, #4176e6) 70%, transparent); }
+::highlight(ds-mark-keep) { background-color: color-mix(in srgb, var(--ds-mark-keep, #16a34a) 10%, transparent); text-decoration: underline solid var(--ds-mark-keep, #16a34a) 2px; }
+::highlight(ds-mark-like) { background-color: color-mix(in srgb, var(--ds-mark-like, #e8c23a) 42%, transparent); }
+::highlight(ds-mark-note) { text-decoration: underline dotted var(--ds-mark-note, #4176e6) 2px; }
+
+/* legend in the toolbar */
+.ds-mark-legend { display: inline-flex; gap: 4px; align-items: center; margin-right: 6px; }
+.ds-mark-legend-off { opacity: 0.5; }
+.ds-mark-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  border-radius: 999px; padding: 1px 8px 1px 6px;
+  background: transparent; color: var(--dsw-alias-label-secondary, #61666b);
+  font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap;
+}
+.ds-mark-chip:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); }
+.ds-mark-orphans { position: relative; font-size: 11.5px; }
+.ds-mark-orphans summary { cursor: pointer; white-space: nowrap; }
+.ds-mark-orphan-list { position: absolute; z-index: 30; right: 0; padding: 6px; width: max-content; max-width: 240px; background: var(--dsw-alias-bg-layer-2, #fff); border: 1px solid var(--dsw-alias-border-l3, #ddd); border-radius: 8px; }
+.ds-mark-orphan-list button { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-import-marks { display: flex; gap: 4px; align-items: center; max-width: 220px; padding: 2px 4px; }
+.ds-import-marks select { flex: 1; min-width: 0; max-width: 100%; font: inherit; font-size: 12px; border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12)); border-radius: 6px; padding: 2px 6px; background: var(--dsw-alias-bg-layer-2, #fff); color: inherit; }
+.ds-mark-swatch { width: 14px; height: 10px; border-radius: 2px; display: inline-block; }
+.ds-mark-keep .ds-mark-swatch, .ds-mark-kind.ds-mark-keep .ds-mark-swatch { border-bottom: 2.5px solid var(--ds-mark-keep); background-color: color-mix(in srgb, var(--ds-mark-keep) 12%, transparent); }
+.ds-mark-like .ds-mark-swatch, .ds-mark-kind.ds-mark-like .ds-mark-swatch { background: linear-gradient(transparent 35%, color-mix(in srgb, var(--ds-mark-like) 70%, transparent) 35%); }
+.ds-mark-note .ds-mark-swatch, .ds-mark-kind.ds-mark-note .ds-mark-swatch { border-bottom: 2px dotted var(--ds-mark-note); }
+
+/* kind picker / mark card */
+.ds-markcard {
+  position: absolute; right: 16px; z-index: 16; width: min(340px, calc(100% - 32px));
+  max-height: calc(100% - 16px); overflow: auto; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 94%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  border: 1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12));
+  border-radius: var(--dsw-radius-lg, 16px);
+  box-shadow: var(--dsw-elevation-prominent, 0 16px 48px rgba(0, 0, 0, 0.22));
+  font-size: 13px;
+}
+.ds-markcard-title { display: flex; align-items: center; font-weight: 600; font-size: 12.5px; color: var(--dsw-alias-label-secondary, #61666b); }
+.ds-markcard-kinds { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.ds-mark-kind {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  padding: 7px 8px; border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  border-radius: 10px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.ds-mark-kind:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); }
+.ds-mark-kind.ds-on { border-color: var(--ds-accent, var(--dsw-alias-link, #4176e6)); box-shadow: 0 0 0 1px var(--ds-accent, var(--dsw-alias-link, #4176e6)); }
+.ds-mark-kind-label { font-weight: 600; }
+.ds-mark-kind-hint { font-size: 11px; line-height: 1.35; color: var(--dsw-alias-label-tertiary, #81858c); }
+.ds-markcard-excerpt {
+  font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary, #61666b);
+  border-left: 3px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12)); padding: 2px 8px;
+  max-height: 4.4em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+}
+.ds-markcard-note {
+  font: inherit; font-size: 13px; padding: 7px 10px;
+  border: 1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12)); border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-bg-layer-2, #fff); color: inherit; width: 100%; box-sizing: border-box;
+}
+.ds-markcard-note:focus { outline: 2px solid var(--ds-accent, var(--dsw-alias-link, #4176e6)); outline-offset: -1px; }
+.ds-markcard-error { font-size: 12px; color: var(--ds-danger, #ec1313); }
+.ds-markcard-actions { display: flex; align-items: center; gap: 6px; }
+.ds-btn.ds-btn-danger { color: var(--ds-danger, #ec1313); }
