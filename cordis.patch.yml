@@ -1,0 +1,6 @@
+# dsh-doc-studio bundle layer (loader patch list, applied in dsh.profile.bundles order).
+# Format: @deepseek-ai/cordis-plugin-include PatchOptions[]; an `insert` adds loader entries.
+# `name` is the module specifier the Loader imports (profile node_modules -> package.json main -> plugin.js).
+- insert:
+    - id: doc-studio
+      name: 'dsh-doc-studio'

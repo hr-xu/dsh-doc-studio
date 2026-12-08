@@ -1,0 +1,17 @@
+/* Bundled by scripts/build-client.mjs into the `meta.stylesheets` text of client.js
+ * (renderer-owned <style data-plugin="dsh-doc-studio">). KaTeX fonts are inlined. */
+@import "../../packages/editor/src/styles/index.css";
+
+/* Host wrapper: the sidebar pane has a fixed height; without this the editor grows to content
+ * height and the pane cannot scroll. */
+.ds-studio-host {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.ds-studio-host > .ds-studio {
+  flex: 1 1 auto;
+  min-height: 0;
+}

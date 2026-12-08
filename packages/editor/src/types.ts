@@ -1,0 +1,301 @@
+/**
+ * Shared data model for dsh-doc-studio comments and documents.
+ *
+ * Kept structurally identical to `packages/core` (CommentThread / TextQuoteAnchor)
+ * so the Web client, the Host REST API and the stdio MCP server speak one shape.
+ */
+
+/** W3C TextQuoteSelector-style anchor captured from an editor selection. */
+export interface TextQuoteAnchor {
+  /** Selected original text. */
+  exact: string;
+  /** ~48 characters of leading context. */
+  prefix: string;
+  /** ~48 characters of trailing context. */
+  suffix: string;
+  /** Character offset hint (disambiguates repeated fragments). */
+  hintStartOffset?: number;
+  /** 1-based line hint. */
+  hintStartLine?: number;
+  hintEndLine?: number;
+}
+
+export interface CommentMessage {
+  /** Set when the body was edited after creation. */
+  editedAt?: string;
+  id: string;
+  /** "user" | "codex" | "claude-code" | "bot:<name>" … */
+  author: string;
+  role: "human" | "agent";
+  body: string;
+  /** ISO-8601 */
+  createdAt: string;
+}
+
+/** Runtime-resolved location of a thread inside the current document text. */
+export interface ResolvedRange {
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+}
+
+export interface CommentThread {
+  id: string;
+  /** Workspace-relative path. */
+  file: string;
+  scope: "selection" | "file";
+  /** Required when scope === "selection". */
+  anchor?: TextQuoteAnchor;
+  status: "open" | "resolved";
+  /** Runtime: fuzzy/exact anchoring failed. */
+  orphaned?: boolean;
+  /** Runtime: where the anchor resolves in the current text. */
+  resolvedRange?: ResolvedRange;
+  messages: CommentMessage[];
+  updatedAt: string;
+}
+
+export type StorageMode = "sidecar" | "inline";
+
+export interface DocPayload {
+  file: string;
+  content: string;
+  storageMode: StorageMode;
+  threads: CommentThread[];
+  baselineHash: string;
+  /** Inline-mode migration rewrote the body on load. */
+  updatedDocText?: string;
+}
+
+export interface FileListPayload {
+  files: string[];
+  workdir: string;
+}
+
+export interface AddCommentInput {
+  workdir: string;
+  file: string;
+  scope: "selection" | "file";
+  anchor?: TextQuoteAnchor;
+  body: string;
+  author?: string;
+  role?: "human" | "agent";
+}
+
+export interface ReplyInput {
+  workdir: string;
+  file: string;
+  threadId: string;
+  body: string;
+  author?: string;
+  role?: "human" | "agent";
+}
+
+export interface ResolveInput {
+  workdir: string;
+  file: string;
+  threadId: string;
+  status: "open" | "resolved";
+  resolutionNote?: string;
+}
+
+/** Result of a mutation that may rewrite the document in `inline` storage mode. */
+export interface ThreadMutationResult {
+  thread: CommentThread;
+  /** Only present in inline mode when comment markers changed the body. */
+  updatedDocText?: string;
+}
+
+export interface StorageModeResult {
+  storageMode: StorageMode;
+  threads: CommentThread[];
+  /** Inline migration rewrote the body. */
+  updatedDocText?: string;
+}
+
+export interface EditMessageInput {
+  workdir?: string;
+  file: string;
+  threadId: string;
+  messageId: string;
+  body: string;
+}
+export interface DeleteMessageInput {
+  workdir?: string;
+  file: string;
+  threadId: string;
+  messageId: string;
+}
+export interface DeleteThreadInput {
+  workdir?: string;
+  file: string;
+  threadId: string;
+}
+/** Deleting a message removes its thread when nothing is left; `removedThread` is the undo snapshot. */
+export interface DeleteMessageResult {
+  threads: CommentThread[];
+  thread: CommentThread | null;
+  /** Set when the last message went with this delete (whole thread removed). */
+  removedThread: CommentThread | null;
+  /** The message that was deleted — pass it to `restoreMessage` to undo. */
+  deletedMessage: CommentMessage;
+  updatedDocText?: string;
+}
+export interface DeleteThreadResult {
+  threads: CommentThread[];
+  /** Snapshot to pass back to `restoreThread` for undo. */
+  removed: CommentThread;
+  updatedDocText?: string;
+}
+export interface ApplyRevisionInput {
+  workdir?: string;
+  file: string;
+  /** Hash of the text the candidate was produced from; the Host refuses a stale base with 409. */
+  baseHash: string;
+  /** Each edit replaces [from, to) of that base text with `insert`. */
+  edits: Array<{ from: number; to: number; insert: string }>;
+}
+export interface ApplyRevisionResult {
+  ok: true;
+  content: string;
+  baselineHash: string;
+  updatedDocText?: string;
+}
+
+/** Backend contract consumed by `DocStudioView`; implemented by HTTP and in-memory mocks. */
+export interface DocStudioAdapter {
+  readonly kind: "http" | "mock";
+  listFiles(workdir: string): Promise<FileListPayload>;
+  openDoc(workdir: string, file: string): Promise<DocPayload>;
+  /** `expectedHash` (the loaded baselineHash) makes a stale save fail with 409 VERSION_CONFLICT. */
+  saveDoc(workdir: string, file: string, content: string, options?: { expectedHash?: string }): Promise<{ ok: true; baselineHash: string; content?: string; updatedDocText?: string }>;
+  addComment(input: AddCommentInput): Promise<ThreadMutationResult>;
+  replyComment(input: ReplyInput): Promise<ThreadMutationResult>;
+  resolveComment(input: ResolveInput): Promise<ThreadMutationResult>;
+  editMessage(input: EditMessageInput): Promise<ThreadMutationResult>;
+  deleteMessage(input: DeleteMessageInput): Promise<DeleteMessageResult>;
+  deleteThread(input: DeleteThreadInput): Promise<DeleteThreadResult>;
+  /** Undo a deletion by re-inserting the snapshot returned from deleteThread / deleteMessage. */
+  restoreThread(input: { workdir?: string; file: string; thread: CommentThread }): Promise<ThreadMutationResult>;
+  /** Undo a single deleted message (thread re-created when the deletion had removed it). */
+  restoreMessage(input: { workdir?: string; file: string; thread: CommentThread; message: CommentMessage }): Promise<ThreadMutationResult>;
+  /** Apply a reviewed candidate revision hunk by hunk; 409 when the base text is stale. */
+  applyRevision(input: ApplyRevisionInput): Promise<ApplyRevisionResult>;
+  setStorageMode(workdir: string, file: string, targetMode: StorageMode): Promise<StorageModeResult>;
+  /** Register dirty/draft state and read the file's sync snapshot (M2). */
+  watchSync(input: SyncWatchInput): Promise<SyncState>;
+  /** Write a human decision (Accept/Reject) back to disk and move the baseline. */
+  resolveSync(input: SyncResolveInput): Promise<SyncResolveResult>;
+  /** Live `sync` / `comments` events for a workspace (6s-rotating SSE). Returns unsubscribe. */
+  subscribeEvents(workdir: string, onEvent: (event: StudioEvent) => void, signal?: AbortSignal): () => void;
+  /** Stream a Cmd+K inline edit / ask (SSE: meta → delta* → done | error). Resolves when the stream ends. */
+  streamInlineEdit(input: InlineEditInput, callbacks: InlineEditCallbacks, signal: AbortSignal): Promise<void>;
+  /** Models the Cmd+K panel may pick from (host default first). */
+  listInlineModels(): Promise<InlineModelsResult>;
+}
+
+export interface InlineEditInput {
+  mode: "edit" | "ask";
+  fileKind: "md" | "tex";
+  instruction: string;
+  /** The only text an `edit` may replace. */
+  selection: string;
+  /** Read-only context: ~30 lines before / after the selection. */
+  prefixContext: string;
+  suffixContext: string;
+  provider?: string;
+  model?: string;
+}
+
+/** One selectable model route (`provider/model`), as listed by the Host. */
+export interface InlineModelRef {
+  provider: string;
+  model: string;
+  /** Optional display label. */
+  label?: string;
+}
+
+/** `GET /api/doc-studio/inline-models`: the host default plus every usable route. */
+export interface InlineModelsResult {
+  /** The host's current default Agent model (what "跟随宿主" resolves to), or null when none. */
+  current: InlineModelRef | null;
+  models: InlineModelRef[];
+  unavailable?: string[];
+}
+
+export interface InlineEditMeta {
+  backend: "dsh" | "byok";
+  model: string;
+  provider?: string;
+}
+
+export interface InlineEditCallbacks {
+  onMeta?(meta: InlineEditMeta): void;
+  /** Replacement text (edit) or answer (ask) — already stripped of `<replacement>` by the Host. */
+  onDelta(text: string): void;
+  onDone?(info: InlineEditMeta & { fullText: string }): void;
+  onError?(error: { code: string; message: string }): void;
+}
+
+export interface SyncWatchInput {
+  workdir: string;
+  file: string;
+  editorDirty?: boolean;
+  localDraftText?: string;
+}
+
+/** Snapshot of one file's sync state (Host `DocumentSyncState` projection). */
+export interface SyncState {
+  file: string;
+  baselineText: string;
+  baselineHash: string;
+  diskText: string;
+  diskHash: string;
+  hasExternalDiff: boolean;
+  editorDirty: boolean;
+  mergedText?: string;
+  hasConflict?: boolean;
+  conflictCount?: number;
+}
+
+export interface SyncResolveInput {
+  workdir: string;
+  file: string;
+  /** Human-decided working text (`view.state.doc`). */
+  content: string;
+  /** New approved baseline (`getOriginalDoc(view.state)`). */
+  baselineContent: string;
+  remainingChunks: number;
+  /** Hash of the disk text the human reviewed; a stale decision fails with 409 instead of clobbering. */
+  expectedHash?: string;
+}
+
+export interface SyncResolveResult {
+  ok: true;
+  baselineHash: string;
+  diskHash: string;
+  hasExternalDiff: boolean;
+  updatedDocText?: string;
+}
+
+export type StudioEvent =
+  | { type: "sync"; seq: number; workdir: string; state: SyncState }
+  | { type: "comments"; seq: number; workdir: string; file: string; storageMode: StorageMode; threads: CommentThread[] }
+  | { type: "rotate"; seq?: number };
+
+/** Compact pointer instruction handed to the Composer (text is what the model receives). */
+export interface ComposerPointer {
+  /** Full prompt text (sent as a Markdown blockquote). */
+  text: string;
+  /** Compact display summary shown inside the composer chip. */
+  summary: { label: string; title: string; detail?: string; body: string };
+}
+
+export function isSupportedFile(file: string): boolean {
+  return /\.(md|markdown|tex)$/i.test(file);
+}
+
+export function fileKind(file: string): "md" | "tex" {
+  return /\.tex$/i.test(file) ? "tex" : "md";
+}

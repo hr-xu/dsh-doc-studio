@@ -1,0 +1,179 @@
+/* review-ui.css — modern, flat, host-native surfaces for the review workbench.
+   Loaded after typography.css; overrides the older heavy chrome. */
+
+/* Surfaces: one background for the whole pane, hairline separators, no grey page wash */
+.ds-studio,
+.ds-studio-host,
+.ds-toolbar,
+.ds-rail {
+  background: var(--dsw-alias-bg-base, var(--dsw-alias-bg-document-preview, #fff));
+}
+.ds-toolbar { border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); gap: 4px; }
+.ds-toolbar-file { font-weight: 500; color: var(--dsw-alias-label-secondary, #61666b); max-width: 28ch; }
+.ds-rail { border-left: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); }
+
+/* Buttons: ghost by default, soft pill on hover, light fill when selected */
+.ds-studio .ds-btn,
+.ds-studio .ds-icon-btn,
+.ds-studio .ds-capsule-btn,
+.ds-studio .ds-context-item {
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #61666b);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  line-height: 1.3;
+  box-shadow: none;
+  transition: background-color 0.12s, color 0.12s;
+}
+.ds-studio .ds-icon-btn { padding: 4px 6px; display: inline-flex; align-items: center; gap: 2px; }
+.ds-studio .ds-btn:hover,
+.ds-studio .ds-icon-btn:hover,
+.ds-studio .ds-capsule-btn:hover,
+.ds-studio .ds-context-item:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-studio .ds-btn.ds-on,
+.ds-studio .ds-icon-btn.ds-on { background: var(--dsw-alias-appearance-selected-fill, rgba(0, 0, 0, 0.07)); color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-studio .ds-btn-primary { background: var(--ds-accent, var(--dsw-alias-link, #4176e6)); color: #fff; padding: 4px 12px; border-radius: 8px; }
+.ds-studio .ds-btn-primary:hover { filter: brightness(1.06); }
+.ds-studio .ds-btn-accept { color: var(--ds-success); }
+.ds-studio .ds-btn-reject { color: var(--ds-danger); }
+.ds-studio .ds-btn-accept:hover,
+.ds-studio .ds-btn-reject:hover { color: var(--dsw-alias-label-primary, #0f1115); }
+
+/* Segmented control (编辑 / 预览) */
+.ds-studio .ds-seg { border: 0; background: var(--dsw-alias-appearance-selected-fill, rgba(0, 0, 0, 0.06)); border-radius: 8px; overflow: hidden; }
+.ds-studio .ds-seg button { border: 0; border-radius: 0; color: var(--dsw-alias-label-secondary, #61666b); padding: 3px 12px; }
+.ds-studio .ds-seg button + button { border-left: 0; }
+.ds-studio .ds-seg button.ds-on { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #0f1115); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+
+/* Comment badge */
+.ds-rail-toggle { position: relative; }
+.ds-rail-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--ds-accent, var(--dsw-alias-link, #4176e6));
+  color: #fff;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* Popovers / menus / capsule: one surface, one shadow */
+.ds-capsule,
+.ds-context-menu,
+.ds-popover,
+.ds-cmdk {
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  color: var(--dsw-alias-label-primary, #0f1115);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+.ds-capsule { padding: 2px; }
+
+/* CM6 adds cm-tooltip to the toolbar itself. Its light editor theme can be
+   active inside a dark DSH window, regardless of the host's color scheme. */
+.cm-editor .cm-tooltip.ds-capsule {
+  background-color: var(--dsw-alias-bg-layer-1, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  border-color: var(--dsw-alias-border-l2, currentColor);
+}
+.cm-editor .cm-tooltip.ds-capsule > .ds-capsule-btn {
+  background-color: transparent;
+  color: inherit;
+}
+.cm-editor .cm-tooltip.ds-capsule > .ds-capsule-btn:is(:hover, :focus-visible) {
+  background-color: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 12%, transparent));
+}
+
+/* Review in the article: light red strikethrough / light green underline, no filled blocks */
+.ds-readonly-review del,
+.ds-studio .cm-deletedText { text-decoration: line-through dashed; text-decoration-color: var(--dsw-alias-file-diff-deleted-marker, #b7504b); color: var(--dsw-alias-label-secondary, #61666b); background: color-mix(in srgb, var(--ds-danger) 7%, transparent); opacity: 1; }
+.ds-readonly-review ins,
+.ds-studio .cm-insertedText { text-decoration: underline; text-decoration-color: var(--dsw-alias-file-diff-added-marker, #3b9459); text-decoration-thickness: 2px; text-underline-offset: 3px; background: color-mix(in srgb, var(--ds-success) 8%, transparent); color: var(--dsw-alias-label-primary, #0f1115); font-weight: inherit; }
+.ds-studio .cm-insertedLine,
+.ds-studio .cm-deletedLine { background: transparent; }
+.ds-studio .cm-changedLine { padding-right: 0; }
+/* a comment mark inside a review keeps the red/green text and shows a yellow edge */
+.ds-readonly del, .ds-readonly ins { padding: 0; }
+
+/* Decision rows: their own line under the paragraph, never over the text */
+.ds-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 14px;
+  padding: 4px 8px;
+  border-left: 2px solid rgb(46 160 67);
+  border-radius: 0 8px 8px 0;
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  font-size: 12px;
+}
+.ds-review-actions-summary { color: var(--dsw-alias-label-tertiary, #81858c); max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-review-actions .ds-btn { border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); padding: 2px 10px; }
+.ds-review-focus { outline: 2px solid rgb(255 200 60 / 0.6); outline-offset: 4px; border-radius: 6px; }
+
+/* Review bars */
+.ds-review-bar,
+.ds-conflict-bar { border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); background: transparent; font-size: 12.5px; padding: 4px 10px; gap: 4px; }
+.ds-review-title { font-weight: 500; color: var(--dsw-alias-label-secondary, #61666b); }
+.ds-review-inline { border-top: 0; }
+
+/* Unchanged-line collapse (only when the human asks for it): a quiet hairline, no box */
+.ds-studio .cm-collapsedLines { background: transparent; border: 0; border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); color: var(--dsw-alias-label-tertiary, #81858c); }
+
+/* Comment cards: white surface, one hairline, a colored edge only for the active one */
+.ds-card,
+.ds-draft-card { background: var(--dsw-alias-bg-layer-1, #fff); border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); border-left: 2px solid transparent; box-shadow: none; border-radius: 10px; padding: 8px 10px; }
+.ds-card.ds-card-active { border-left-color: rgb(214 142 0); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08); }
+.ds-card.ds-card-resolved { opacity: 0.85; }
+.ds-card-quote { background: transparent; border-left: 2px solid var(--ds-marker-edge); border-radius: 6px; font-style: normal; color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-card-actions .ds-btn { border: 0; }
+.ds-rail-head { border-bottom: 0; }
+.ds-rail-empty { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary, #81858c); }
+.ds-rail-orphans { background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04)); border: 0; color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-draft-input,
+.ds-card-compose textarea { border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); border-radius: 8px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: none; }
+.ds-draft-input:focus,
+.ds-card-compose textarea:focus { border-color: var(--ds-accent, #4176e6); box-shadow: 0 0 0 3px rgb(65 118 230 / 0.15); }
+
+/* Comment rail: explicit view switch (随文 / 列表) and the whole-document note */
+.ds-rail-head { flex-wrap: wrap; row-gap: 4px; }
+.ds-rail-mode { border: 0; background: var(--dsw-alias-appearance-selected-fill, rgba(255, 255, 255, 0.08)); border-radius: 8px; }
+.ds-rail-mode button { border: 0; border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary, #61666b); padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+.ds-rail-mode button.ds-on { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-file-note {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  margin: 8px 8px 4px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  flex-wrap: wrap;
+}
+.ds-file-note textarea { min-height: 64px; width: 100%; flex: 1 1 100%; }
+.ds-file-note .ds-draft-actions { width: 100%; flex: 1 1 100%; }
+.ds-rail.ds-rail-list .ds-file-note { position: static; }
+
+/* Cmd+K model picker: quiet native select, follows the surface colours */
+.ds-cmdk-model { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; }
+.ds-cmdk-model-select {
+  font: inherit;
+  font-size: 11.5px;
+  max-width: 26ch;
+  padding: 2px 6px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.ds-cmdk-model-select:disabled { opacity: 0.6; cursor: default; }
+.ds-cmdk-model-hint, .ds-cmdk-model-retry { font-size: 11px; color: var(--dsw-alias-label-tertiary, #81858c); }
+.ds-cmdk-model-retry { color: var(--ds-danger); }

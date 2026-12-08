@@ -1,0 +1,30 @@
+{
+  "name": "@dsh-doc-studio/core",
+  "version": "0.1.0",
+  "description": "Host-agnostic core for dsh-doc-studio: fuzzy anchoring, comment storage (sidecar/inline), doc sync with diff3, inline-edit prompts.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run --root ../.. packages/core"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "approx-string-match": "^2.0.3",
+    "chokidar": "^6.0.0",
+    "eventsource-parser": "^4.1.3",
+    "node-diff3": "^4.0.0",
+    "zod": "^4.6.7"
+  }
+}

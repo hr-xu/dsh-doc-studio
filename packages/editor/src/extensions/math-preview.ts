@@ -1,0 +1,316 @@
+/**
+ * Shared KaTeX preview — the ONE math widget used by both `.md` live preview and
+ * `.tex` mode (same spans, same anti-swallow rules, same rendering).
+ *
+ * Anti-swallow rules (docs/architecture.md §4.2):
+ *  - inline math (`$…$`, `\(…\)`) never crosses a line break, so a stray `$`
+ *    can never eat the rest of the document;
+ *  - block math (`$$…$$`, `\[…\]`, math environments) aborts at a blank line
+ *    unless the closer is on the very next line, and is capped at
+ *    MAX_BLOCK_LINES lines;
+ *  - nothing is rendered inside fenced code, verbatim environments or
+ *    LaTeX comment lines.
+ */
+import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
+import { RangeSetBuilder, StateField, type EditorState, type Extension } from "@codemirror/state";
+import katex from "katex";
+
+export interface MathSpan {
+  from: number;
+  to: number;
+  tex: string;
+  display: boolean;
+  env?: string;
+}
+
+const MAX_BLOCK_LINES = 200;
+export const MATH_ENVS = [
+  "equation", "equation*", "align", "align*", "alignat", "alignat*", "gather", "gather*", "flalign", "flalign*",
+  "displaymath", "math", "eqnarray", "eqnarray*", "IEEEeqnarray",
+];
+const VERBATIM_ENVS = ["verbatim", "verbatim*", "lstlisting", "minted", "Verbatim", "comment", "filecontents"];
+
+export function lineStartAt(text: string, pos: number): number {
+  const i = text.lastIndexOf("\n", pos - 1);
+  return i === -1 ? 0 : i + 1;
+}
+export function lineEndAt(text: string, pos: number): number {
+  const i = text.indexOf("\n", pos);
+  return i === -1 ? text.length : i;
+}
+
+/** Ranges that must not be scanned: fenced code (md) and verbatim environments / comment lines (tex). */
+export function excludedRanges(doc: string, from: number, to: number, kind: "md" | "tex"): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  let offset = from;
+  let fence: string | null = null;
+  let fenceStart = 0;
+  let verbEnv: string | null = null;
+  let verbStart = 0;
+  while (offset < to) {
+    const end = Math.min(lineEndAt(doc, offset), to);
+    const line = doc.slice(offset, end);
+    if (kind === "md") {
+      const m = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (m && (fence === null || m[1]![0] === fence[0])) {
+        const marker = m[1]!;
+        if (fence === null) {
+          fence = marker;
+          fenceStart = offset;
+        } else if (marker.length >= fence.length) {
+          out.push([fenceStart, end]);
+          fence = null;
+        }
+        offset = end + 1;
+        continue;
+      }
+      if (fence !== null) {
+        offset = end + 1;
+        continue;
+      }
+    } else {
+      if (verbEnv !== null) {
+        if (line.includes(`\\end{${verbEnv}}`)) {
+          out.push([verbStart, end]);
+          verbEnv = null;
+        }
+        offset = end + 1;
+        continue;
+      }
+      if (/^\s*%/.test(line)) {
+        out.push([offset, end]);
+        offset = end + 1;
+        continue;
+      }
+      const b = /\\begin\{([^}]*)\}/.exec(line);
+      if (b && VERBATIM_ENVS.includes(b[1]!)) {
+        verbEnv = b[1]!;
+        verbStart = offset;
+      }
+    }
+    offset = end + 1;
+  }
+  if (fence !== null) out.push([fenceStart, to]);
+  if (verbEnv !== null) out.push([verbStart, to]);
+  return out;
+}
+
+function inside(ranges: Array<[number, number]>, pos: number): boolean {
+  for (const [a, b] of ranges) if (pos >= a && pos < b) return true;
+  return false;
+}
+
+/**
+ * Find the closer of a block span starting at `from`. Walks line by line and
+ * aborts (−1) when a blank line is followed by a line that does not carry the
+ * closer, or when the span exceeds MAX_BLOCK_LINES lines.
+ */
+function findBlockClose(doc: string, from: number, closer: string, limit: number): number {
+  let i = from;
+  let lines = 0;
+  let prevBlank = false;
+  while (i < limit && i < doc.length) {
+    const lineEnd = lineEndAt(doc, i);
+    const at = doc.indexOf(closer, i);
+    if (at !== -1 && at + closer.length <= lineEnd) return at;
+    if (prevBlank) return -1;
+    // The first iteration is a partial line (text after the opener); only full lines count as "blank".
+    if (lines > 0) prevBlank = doc.slice(i, lineEnd).trim().length === 0;
+    i = lineEnd + 1;
+    if (++lines > MAX_BLOCK_LINES) return -1;
+  }
+  return -1;
+}
+
+/** Scan `doc[from..to]` (expanded to line boundaries) for math spans. */
+export function scanMath(doc: string, from: number, to: number, kind: "md" | "tex"): MathSpan[] {
+  const start = lineStartAt(doc, from);
+  const end = Math.min(lineEndAt(doc, to), doc.length);
+  const excluded = excludedRanges(doc, start, end, kind);
+  const spans: MathSpan[] = [];
+  let i = start;
+  while (i < end) {
+    const ch = doc.charCodeAt(i);
+    if (ch === 92 /* \ */) {
+      if (inside(excluded, i)) {
+        i++;
+        continue;
+      }
+      const next = doc[i + 1];
+      if (next === "(") {
+        const lineEnd = Math.min(lineEndAt(doc, i), end);
+        const close = doc.indexOf("\\)", i + 2);
+        if (close !== -1 && close < lineEnd && close > i + 2) {
+          spans.push({ from: i, to: close + 2, tex: doc.slice(i + 2, close), display: false });
+          i = close + 2;
+          continue;
+        }
+      } else if (next === "[") {
+        const close = findBlockClose(doc, i + 2, "\\]", end);
+        if (close !== -1) {
+          const s = lineStartAt(doc, i);
+          const e = Math.min(lineEndAt(doc, close + 2), end);
+          spans.push({ from: s, to: e, tex: doc.slice(i + 2, close), display: true });
+          i = e;
+          continue;
+        }
+      } else {
+        const m = /^\\begin\{([^}]*)\}/.exec(doc.slice(i, i + 48));
+        if (m && MATH_ENVS.includes(m[1]!)) {
+          const env = m[1]!;
+          const closeToken = `\\end{${env}}`;
+          const close = findBlockClose(doc, i + m[0].length, closeToken, end);
+          if (close !== -1) {
+            const s = lineStartAt(doc, i);
+            const e = Math.min(lineEndAt(doc, close + closeToken.length), end);
+            spans.push({ from: s, to: e, tex: envTex(env, doc.slice(i + m[0].length, close)), display: true, env });
+            i = e;
+            continue;
+          }
+        }
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === 36 /* $ */) {
+      if (inside(excluded, i)) {
+        i++;
+        continue;
+      }
+      if (doc.charCodeAt(i + 1) === 36) {
+        const close = findBlockClose(doc, i + 2, "$$", end);
+        if (close !== -1) {
+          const s = lineStartAt(doc, i);
+          const e = Math.min(lineEndAt(doc, close + 2), end);
+          spans.push({ from: s, to: e, tex: doc.slice(i + 2, close), display: true });
+          i = e;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      const after = doc[i + 1];
+      // opener must be followed by non-whitespace
+      if (after === undefined || /\s/.test(after)) {
+        i++;
+        continue;
+      }
+      const lineEnd = Math.min(lineEndAt(doc, i), end);
+      let j = i + 1;
+      let close = -1;
+      while (j < lineEnd) {
+        if (doc.charCodeAt(j) === 92) {
+          j += 2;
+          continue;
+        }
+        if (doc.charCodeAt(j) === 36) {
+          const prev = doc[j - 1]!;
+          const nxt = doc[j + 1];
+          // closer: not preceded by whitespace, not followed by a digit ("$5 and $6")
+          if (!/\s/.test(prev) && !(nxt !== undefined && /\d/.test(nxt))) {
+            close = j;
+            break;
+          }
+        }
+        j++;
+      }
+      if (close !== -1) {
+        spans.push({ from: i, to: close + 1, tex: doc.slice(i + 1, close), display: false });
+        i = close + 1;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return spans.filter((span) => span.from < end && span.to > start && span.tex.trim().length > 0);
+}
+
+/** TeX for an environment body: drop labels; align-like bodies render inside `aligned`. */
+export function envTex(env: string, body: string): string {
+  const cleaned = body.replace(/\\label\{[^}]*\}/g, "").replace(/\\nonumber\b/g, "");
+  if (/^(align|alignat|flalign|eqnarray|gather|aligned|IEEEeqnarray)/.test(env)) {
+    return `\\begin{aligned}\n${cleaned}\n\\end{aligned}`;
+  }
+  return cleaned;
+}
+
+export function renderKatex(tex: string, display: boolean): string {
+  try {
+    return katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore", output: "html" });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `<span class="ds-math-error" title="${message.replace(/"/g, "&quot;")}">${escapeHtml(tex)}</span>`;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export class MathWidget extends WidgetType {
+  constructor(
+    readonly tex: string,
+    readonly display: boolean,
+  ) {
+    super();
+  }
+  override eq(other: MathWidget): boolean {
+    return other.tex === this.tex && other.display === this.display;
+  }
+  override toDOM(): HTMLElement {
+    const node = document.createElement(this.display ? "div" : "span");
+    node.className = this.display ? "ds-math ds-math-display" : "ds-math ds-math-inline";
+    node.dataset.tex = this.tex;
+    node.innerHTML = renderKatex(this.tex, this.display);
+    return node;
+  }
+  override ignoreEvent(event: Event): boolean {
+    return event.type !== "mousedown";
+  }
+}
+
+/**
+ * Math decorations for the WHOLE document (pure function of the state).
+ * Spans touched by the cursor or a selection stay as source so the user can
+ * edit them; display spans become block widgets.
+ */
+export function buildMathDecorations(state: EditorState, kind: "md" | "tex"): DecorationSet {
+  const doc = state.doc;
+  const sel = state.selection.main;
+  const builder = new RangeSetBuilder<Decoration>();
+  const text = doc.toString();
+  for (const span of scanMath(text, 0, doc.length, kind)) {
+    const touches = sel.from <= span.to && sel.to >= span.from;
+    const multiLine = doc.lineAt(span.from).from !== doc.lineAt(Math.max(span.from, span.to - 1)).from;
+    const cursorInside = touches || (multiLine && sel.from >= span.from - 1 && sel.from <= span.to + 1);
+    if (cursorInside) continue;
+    const widget = new MathWidget(span.tex, span.display);
+    // the span is REPLACED by the widget (display spans as block replacements)
+    const deco = span.display ? Decoration.replace({ widget, block: true }) : Decoration.replace({ widget, inclusive: true });
+    builder.add(span.from, span.to, deco);
+  }
+  return builder.finish();
+}
+
+export interface MathPreviewOptions {
+  kind: "md" | "tex";
+}
+
+/**
+ * Math widgets (display spans are BLOCK widgets) must come from a StateField:
+ * CodeMirror rejects block widgets provided by a ViewPlugin.
+ */
+export function mathPreview(options: MathPreviewOptions): Extension {
+  const kind = options.kind;
+  const field = StateField.define<DecorationSet>({
+    create: (state) => buildMathDecorations(state, kind),
+    update(value, tr) {
+      if (tr.docChanged || tr.selection) return buildMathDecorations(tr.state, kind);
+      return value;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+  return field;
+}

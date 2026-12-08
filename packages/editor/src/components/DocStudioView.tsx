@@ -1,0 +1,1247 @@
+/**
+ * DocStudioView — the unified workbench: file picker, `.md` Live / Source / Read
+ * (Compartment switches, no flicker), `.tex` enhanced source, Sidecar/Inline
+ * storage switch, save state + Cmd+S, editor ↔ CommentRail coordination, and the
+ * M2 external-change review loop (6s-rotating SSE → unifiedMergeView → Accept /
+ * Reject written back to disk; dirty-edit conflicts are never overwritten).
+ */
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { Transaction } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { buildAnchor, resolveThreads } from "../anchor.js";
+import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
+import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
+import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
+import { CommentDraftController, type DraftSnapshot, type PendingDraft } from "../comment-draft.js";
+import { proposedDocument } from "../thread-suggestion.js";
+import { buildPointer } from "../pointer.js";
+import { loadInlineModelPreference, observeSharedModel, updateSharedModel, type InlineModelPreference } from "../inline-model-preference.js";
+import type { InlineModelsResult } from "../types.js";
+import { applyReview, buildReview, reviewMarkdown, type ReviewUnit } from "../review-model.js";
+import type { ResolveProgress } from "../extensions/merge-diff.js";
+import type { TextQuoteAnchor, ResolvedRange, CommentThread, ComposerPointer, DocStudioAdapter, StorageMode, StudioEvent, SyncState } from "../types.js";
+import { fileKind, isSupportedFile } from "../types.js";
+import { CommentRail } from "./CommentRail.js";
+import { ReadOnlyView } from "./ReadOnlyView.js";
+import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
+
+export type ViewMode = EditorMode | "read";
+
+/** Imperative handle for demos/tests: programmatic local edits and sync probing. */
+export interface DocStudioViewHandle {
+  getDoc(): string;
+  /** Apply a local edit as if typed (marks the document dirty). */
+  applyLocalEdit(transform: (doc: string) => string): void;
+  /** Force a `watchSync` round-trip and apply the result (test hook). */
+  pollSync(): Promise<void>;
+  /** Select `from..to` and open the Cmd+K panel (demo/test hook). */
+  openCmdK(from: number, to: number): void;
+  file: string | null;
+}
+
+export interface DocStudioViewProps {
+  adapter: DocStudioAdapter;
+  workdir: string;
+  /** Lets the single toolbar host the 📁 "switch working directory" popover (DSH client). */
+  workdirControl?: { sessionWorkdir?: string; onOverride(workdir: string): void; onReset(): void };
+  /** Reports the open document. */
+  onFileChange?(file: string | null): void;
+  /** Shared preview owner handles navigation and remembers the active scrollport. */
+  scrollportRef?(element: HTMLElement | null): void;
+  /** Initial file (workspace-relative). When omitted the first file is opened. */
+  file?: string;
+  author?: string;
+  /** Receive the pointer instruction for the left-hand Composer. */
+  onCompose?(pointer: ComposerPointer): void;
+  className?: string;
+}
+
+function withRanges(threads: CommentThread[], doc: string): CommentThread[] {
+  const resolved = new Map<number, ResolvedRange>();
+  for (const { index, range } of resolveThreads(doc, threads)) resolved.set(index, range);
+  return threads.map((thread, index) => {
+    if (thread.scope !== "selection" || !thread.anchor) return thread;
+    const range = resolved.get(index);
+    return { ...thread, resolvedRange: range, orphaned: range === undefined };
+  });
+}
+
+const DRAFT_ANCHOR_ID = "__draft";
+
+/** Linear comment icon (no emoji, inherits currentColor). */
+export function CommentIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.5V11.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z" />
+    </svg>
+  );
+}
+
+/** Horizontal "more" dots. */
+export function MoreIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3.5" cy="8" r="1.3" />
+      <circle cx="8" cy="8" r="1.3" />
+      <circle cx="12.5" cy="8" r="1.3" />
+    </svg>
+  );
+}
+
+/** Word-level review of a candidate draft, shown inside the read view. */
+export interface ReviewState {
+  original: string;
+  candidate: string;
+  units: ReviewUnit[];
+  /** For an external change: the units the human has NOT yet decided. */
+  accepted: Set<string>;
+  rejected: Set<string>;
+  /** `candidate`: produced inside the plugin (not on disk yet). `external`: another program already wrote it to disk. */
+  source: "candidate" | "external";
+  localDraft?: boolean;
+  /** Hash captured when the review was built: the candidate base, or the disk text the external review was shown from. */
+  baseHash: string;
+}
+
+/**
+ * The rail floats over the text only when the OUTER body is narrow. Deciding on
+ * the outer width keeps this independent of whether the rail is docked or
+ * floating, so there is no feedback loop (the previous 60fps oscillation).
+ */
+export function isRailOverlay(bodyWidth: number): boolean {
+  return bodyWidth > 0 && bodyWidth < 720;
+}
+
+/** Debounced dirty → adapter.watchSync so the Host can diff3-protect the draft. */
+const DIRTY_SYNC_DEBOUNCE = 400;
+
+interface CmdKState {
+  open: boolean;
+  from: number;
+  to: number;
+  mode: CmdKMode;
+  instruction: string;
+  phase: InlineSessionPhase;
+  buffer: string;
+  meta: { backend: "dsh" | "byok"; model: string } | null;
+  error: string | null;
+  top: number;
+}
+
+const CMDK_IDLE: CmdKState = { open: false, from: 0, to: 0, mode: "edit", instruction: "", phase: "idle", buffer: "", meta: null, error: null, top: 0 };
+
+interface ConflictInfo {
+  count: number;
+  diskText: string;
+  baselineText: string;
+  mergedText?: string;
+}
+
+export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>(function DocStudioView(
+  { adapter, workdir, file: initialFile, author = "user", onCompose, onFileChange, className, workdirControl, scrollportRef },
+  ref,
+) {
+  const [file, setFile] = useState<string | null>(null);
+  // `.md` opens in the read ("预览审阅") view: full comment / ask / diff abilities, clean typesetting
+  // Doc Studio opens in the Live editor; the preview (预览) is one click away
+  const [mode, setMode] = useState<ViewMode>("live");
+  const modeRef = useRef<ViewMode>("live");
+  const setModeTracked = useCallback((m: ViewMode) => {
+    modeRef.current = m;
+    setMode(m);
+  }, []);
+  /** Where to return after a red/green review started from the read view. */
+  const prevModeBeforeReview = useRef<ViewMode | null>(null);
+  const [storageMode, setStorage] = useState<StorageMode>("sidecar");
+  const [threads, setThreads] = useState<CommentThread[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [anchors, setAnchors] = useState<Map<string, AnchorY>>(new Map());
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [baselineHash, setBaselineHash] = useState("");
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const [review, setReview] = useState<{ remaining: number } | null>(null);
+  const [collapse, setCollapse] = useState(false);
+  const [conflict, setConflict] = useState<ConflictInfo | null>(null);
+  const [cmdk, setCmdk] = useState<CmdKState>(CMDK_IDLE);
+  const [draftSnap, setDraftSnap] = useState<DraftSnapshot>({ draft: null, text: "", submitting: false, error: null });
+  const [draftY, setDraftY] = useState<number | null>(null);
+  /** The rail is shown while there is something to show, or after the user opened it. */
+  const [railPinned, setRailPinned] = useState(false);
+  /** Width of the OUTER `.ds-body` (independent of the rail being docked or floating). */
+  const [bodyWidth, setBodyWidth] = useState(1200);
+  const [reviewState, setReviewState] = useState<ReviewState | null>(null);
+  const reviewSourceRef = useRef<ReviewState["source"] | null>(null);
+  reviewSourceRef.current = reviewState?.source ?? null;
+  const baselineHashRef = useRef("");
+  baselineHashRef.current = baselineHash;
+  const finishingRef = useRef(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const draftCtl = useRef<CommentDraftController | null>(null);
+  const railPinnedRef = useRef(railPinned);
+  railPinnedRef.current = railPinned;
+  const cmdkRef = useRef<CmdKState>(CMDK_IDLE);
+  cmdkRef.current = cmdk;
+  const session = useRef<InlineEditSession | null>(null);
+  const editorPane = useRef<HTMLDivElement>(null);
+
+  const editorHost = useRef<HTMLDivElement>(null);
+  const editor = useRef<DocStudioEditor | null>(null);
+  const fileRef = useRef<string | null>(null);
+  const threadsRef = useRef<CommentThread[]>([]);
+  const dirtyRef = useRef(false);
+  const stashedDraft = useRef<string | null>(null);
+  const measureEditor = useRef<() => void>(() => {});
+  const suppressDirty = useRef(false);
+  const candidateStart = useRef({ dirty: false, baseHash: "" });
+  const eventsAbort = useRef<AbortController | null>(null);
+  const anchorTopRef = useRef<(pos: number) => number>(() => 8);
+  fileRef.current = file;
+  threadsRef.current = threads;
+
+  const kind: DocKind = file ? fileKind(file) : "md";
+
+  useEffect(() => {
+    onFileChange?.(file);
+  }, [file, onFileChange]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      getDoc,
+      applyLocalEdit: (transform) => {
+        const view = editor.current?.view;
+        if (!view) return;
+        const next = transform(view.state.doc.toString());
+        suppressDirty.current = true;
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: next },
+          annotations: Transaction.userEvent.of("input.playground"),
+        });
+        suppressDirty.current = false;
+        setDirty(true);
+        dirtyRef.current = true;
+        reanchor();
+      },
+      openCmdK: (from, to) => {
+        const view = editor.current?.view;
+        if (!view) return;
+        view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
+        view.state.facet(cmdKHandlers).onTrigger(from, to);
+      },
+      pollSync: async () => {
+        const path = fileRef.current;
+        if (!path) return;
+        applySync(await adapter.watchSync({ workdir, file: path, editorDirty: dirtyRef.current, localDraftText: dirtyRef.current ? getDoc() : undefined }));
+      },
+      file,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [file, adapter, workdir],
+  );
+
+  const getDoc = () => editor.current?.view.state.doc.toString() ?? "";
+  const replaceDoc = useCallback((text: string) => {
+    const view = editor.current?.view;
+    if (!view) return;
+    suppressDirty.current = true;
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    suppressDirty.current = false;
+  }, []);
+
+  const pushEntries = useCallback((list: CommentThread[]) => {
+    const view = editor.current?.view;
+    if (!view) return;
+    const entries: CommentEntry[] = list
+      .filter((t) => t.scope === "selection" && t.resolvedRange && !t.orphaned)
+      .map((t) => ({ id: t.id, from: t.resolvedRange!.from, to: t.resolvedRange!.to, status: t.status }));
+    view.dispatch({ effects: setCommentsEffect.of(entries) });
+  }, []);
+
+  const applyThreads = useCallback(
+    (list: CommentThread[], doc: string) => {
+      const next = withRanges(list, doc);
+      setThreads(next);
+      pushEntries(next);
+    },
+    [pushEntries],
+  );
+
+  const reanchor = useCallback(() => {
+    applyThreads(threadsRef.current, getDoc());
+  }, [applyThreads]);
+
+  /** Enter review mode: doc := diskText, baseline := baselineText. */
+  const enterReview = useCallback(
+    (baselineText: string, diskText: string) => {
+      const merge = editor.current?.mergeDiff;
+      if (!merge) return;
+      replaceDoc(diskText);
+      if (modeRef.current === "read") {
+        prevModeBeforeReview.current = "read";
+        setModeTracked("live");
+      }
+      merge.enter(baselineText);
+      setReview({ remaining: merge.remaining });
+    },
+    [replaceDoc, setModeTracked],
+  );
+
+  /** Apply a sync snapshot from the Host: the single place that reacts to disk changes. */
+  const applySync = useCallback(
+    (state: SyncState) => {
+      if (state.file !== fileRef.current) return;
+      const merge = editor.current?.mergeDiff;
+      if (!merge) return;
+      if (state.hasConflict) {
+        // Never overwrite what the human is typing; show the banner.
+        setConflict({ count: state.conflictCount ?? 1, diskText: state.diskText, baselineText: state.baselineText, mergedText: state.mergedText });
+        return;
+      }
+      setConflict(null);
+      if (!state.hasExternalDiff) {
+        if (merge.isActive) merge.exit();
+        setReview(null);
+        // the disk went back to the baseline (or another decision was made elsewhere): drop an external review
+        if (reviewSourceRef.current === "external") setReviewState(null);
+        if (!dirtyRef.current) replaceDoc(state.diskText);
+        setBaselineHash(state.baselineHash);
+        return;
+      }
+      // Read view: an external change becomes a word-level review IN the preview (no switch to the editor).
+      // The file already changed on disk, so the editor text follows the disk; "恢复此处原文" writes back.
+      if (fileKind(state.file) === "md" && modeRef.current !== "source" && !dirtyRef.current && state.mergedText === undefined) {
+        const units = buildReview(state.baselineText, state.diskText);
+        replaceDoc(state.diskText);
+        setReview(null);
+        if (units.length > 0) setReviewState({ original: state.baselineText, candidate: state.diskText, units, accepted: new Set(), rejected: new Set(), source: "external", baseHash: state.diskHash });
+        setBaselineHash(state.baselineHash);
+        return;
+      }
+      if (dirtyRef.current && state.mergedText !== undefined) {
+        // clean 3-way merge: load merged text and review against the baseline
+        replaceDoc(state.mergedText);
+        if (!merge.isActive) merge.enter(state.baselineText);
+        else merge.setOriginal(state.baselineText);
+        setReview({ remaining: merge.remaining });
+        return;
+      }
+      // clean editor: show the disk text against the approved baseline
+      if (!dirtyRef.current) {
+        enterReview(state.baselineText, state.diskText);
+        setBaselineHash(state.baselineHash);
+      }
+    },
+    [enterReview, replaceDoc],
+  );
+
+  const openFile = useCallback(
+    async (path: string) => {
+      setBusy(true);
+      setError(null);
+      try {
+        const payload = await adapter.openDoc(workdir, path);
+        setFile(path);
+        setStorage(payload.storageMode);
+        setBaselineHash(payload.baselineHash);
+        setDirty(false);
+        dirtyRef.current = false;
+        setActiveId(null);
+        setConflict(null);
+        editor.current?.mergeDiff.exit();
+        setReview(null);
+        setReviewState(null);
+        setReviewIndex(0);
+        prevModeBeforeReview.current = null;
+        setModeTracked("live");
+        replaceDoc(payload.content);
+        if (editor.current) editor.current.setKind(fileKind(path));
+        applyThreads(payload.threads, payload.content);
+        if (payload.updatedDocText) replaceDoc(payload.updatedDocText);
+        const state = await adapter.watchSync({ workdir, file: path, editorDirty: false });
+        applySync(state);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [adapter, workdir, applyThreads, applySync, replaceDoc],
+  );
+
+  const reanchorTimer = useRef(0);
+  const dirtySyncTimer = useRef(0);
+
+  // First mount: create the editor, then list files.
+  useEffect(() => {
+    if (!editorHost.current) return;
+    const instance = createDocStudioEditor(editorHost.current, {
+      doc: "",
+      kind: "md",
+      mode: "live",
+      handlers: {
+        onSave: () => void save(),
+        onDocChanged: (doc) => {
+          if (suppressDirty.current) return;
+          setDirty(true);
+          dirtyRef.current = true;
+          window.clearTimeout(reanchorTimer.current);
+          reanchorTimer.current = window.setTimeout(() => reanchor(), 250);
+          window.clearTimeout(dirtySyncTimer.current);
+          dirtySyncTimer.current = window.setTimeout(() => {
+            const path = fileRef.current;
+            if (path) void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: doc });
+          }, DIRTY_SYNC_DEBOUNCE);
+        },
+        onStartDraft: (anchor: TextQuoteAnchor, range: ResolvedRange) => startDraft(anchor, range),
+        onSelect: (id) => { setActiveId(id); setRailPinned(true); },
+        onCmdK: (from, to, mode) => {
+          session.current?.dismiss();
+          setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: mode ?? "edit", top: anchorTopRef.current(from) });
+        },
+        onCmdKEscape: () => {
+          if (draftCtl.current?.cancel()) return true;
+          const c = cmdkRef.current;
+          if (!c.open) return false;
+          if (c.phase === "streaming" || c.phase === "done") void session.current?.abort();
+          else setCmdk(CMDK_IDLE);
+          return true;
+        },
+        onCmdKConfirm: () => {
+          const c = cmdkRef.current;
+          if (!c.open || c.phase !== "done" || c.mode !== "edit") return false;
+          void session.current?.confirm().then(() => setCmdk(CMDK_IDLE)).catch(() => {});
+          return true;
+        },
+        isCmdKBusy: () => {
+          const c = cmdkRef.current;
+          return c.open && (c.phase === "streaming" || c.phase === "done");
+        },
+      },
+      mergeDiff: {
+        collapseUnchanged: collapse,
+        onProgress: (progress) => void onResolveProgress(progress),
+        onActiveChange: (active, remaining) => {
+          setReview(active ? { remaining } : null);
+          if (active) {
+            if (modeRef.current === "read") {
+              prevModeBeforeReview.current = "read";
+              setModeTracked("live");
+            }
+          } else if (prevModeBeforeReview.current === "read") {
+            prevModeBeforeReview.current = null;
+            setModeTracked("read");
+          }
+        },
+      },
+    });
+    editor.current = instance;
+    session.current = new InlineEditSession({
+      view: () => editor.current?.view,
+      mergeDiff: () => editor.current?.mergeDiff,
+      adapter: () => adapter,
+      setLocked: (locked) => instance.setLocked(locked),
+      // read view: no editor diff for a candidate — it becomes a word-level review in the preview
+      showDiff: () => fileKind(fileRef.current ?? "") !== "md" || modeRef.current === "source",
+      persist: async (run: InlineRun, text: string) => {
+        const res = await adapter.saveDoc(run.workdir, run.file, text);
+        setBaselineHash(res.baselineHash);
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        setDirty(false);
+        dirtyRef.current = false;
+        reanchor();
+      },
+      onChange: (snap) => {
+        setCmdk((c) => ({ ...c, phase: snap.phase, buffer: snap.buffer, meta: snap.meta, error: snap.error }));
+        // In the read view a streamed edit only produces a candidate that is reviewed later:
+        // it must never mark the document dirty nor reach the Host as a "draft".
+        if (snap.run?.fileKind === "md" && modeRef.current !== "source" && snap.run.mode === "edit") {
+          if (snap.phase === "streaming" || snap.phase === "done") {
+            suppressDirty.current = true;
+          } else {
+            suppressDirty.current = false;
+            setDirty(candidateStart.current.dirty);
+            dirtyRef.current = candidateStart.current.dirty;
+          }
+        }
+        // In the read view an Edit never leaves the page: the finished candidate becomes a
+        // word-level review (~~deleted~~ **inserted**) inside the preview.
+        if (snap.phase === "done" && snap.run?.mode === "edit" && snap.run.fileKind === "md" && modeRef.current !== "source" && fileRef.current) {
+          const candidate = getDoc();
+          const original = snap.run.originalDoc;
+          const units = buildReview(original, candidate);
+          void session.current?.abort(); // restore the document to the original (nothing persisted yet)
+          setCmdk(CMDK_IDLE);
+          suppressDirty.current = false;
+          dirtyRef.current = candidateStart.current.dirty;
+          setDirty(dirtyRef.current);
+          if (units.length > 0) setReviewState({ original, candidate, units, accepted: new Set(), rejected: new Set(), source: "candidate", baseHash: candidateStart.current.baseHash, localDraft: candidateStart.current.dirty });
+        }
+      },
+    });
+    // Local comment draft: nothing is persisted until Enter with non-empty text.
+    draftCtl.current = new CommentDraftController({
+      addComment: async ({ anchor, range, body }) => {
+        const path = fileRef.current;
+        if (!path) return;
+        const res = await adapter.addComment({ workdir, file: path, scope: "selection", anchor, body, author, role: "human" });
+        applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], getDoc());
+        setActiveId(res.thread.id);
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        void range;
+      },
+      onChange: (snap) => {
+        setDraftSnap(snap);
+        const view = editor.current?.view;
+        if (view) view.dispatch({ effects: setDraftRangeEffect.of(snap.draft ? { from: snap.draft.range.from, to: snap.draft.range.to } : null) });
+        if (snap.draft) setRailPinned(true);
+      },
+    });
+    const scroll = instance.view.scrollDOM;
+    /** Vertical offset of `pos` inside the editor pane (for the Cmd+K panel anchor). */
+    const anchorTop = (pos: number): number => {
+      const pane = editorPane.current?.getBoundingClientRect();
+      const coords = instance.view.coordsAtPos(Math.min(pos, instance.view.state.doc.length), -1);
+      if (!pane || !coords) return 8;
+      return Math.max(4, coords.top - pane.top - 8);
+    };
+    anchorTopRef.current = anchorTop;
+    const schedule = () =>
+      instance.view.requestMeasure({
+        read: (v) => {
+          const d = draftCtl.current?.snapshot.draft;
+          const anchors = measureAnchors(v, d ? [{ id: DRAFT_ANCHOR_ID, from: d.range.from, to: d.range.to }] : []);
+          return { anchors, top: cmdkRef.current.open ? anchorTop(cmdkRef.current.from) : null, draftY: anchors.find((x) => x.id === DRAFT_ANCHOR_ID)?.y ?? null };
+        },
+        write: ({ anchors: a, top, draftY: dy }) => {
+          setAnchors(new Map(a.filter((x) => x.id !== DRAFT_ANCHOR_ID).map((x) => [x.id, x])));
+          setDraftY(dy);
+          if (top !== null) setCmdk((c) => (c.open && Math.abs(c.top - top) > 1 ? { ...c, top } : c));
+        },
+      });
+    measureEditor.current = schedule;
+    schedule();
+    scroll.addEventListener("scroll", schedule, { passive: true });
+    const ro = new ResizeObserver(() => {
+      if (scroll.clientHeight) setViewportHeight(scroll.clientHeight);
+      schedule();
+    });
+    ro.observe(scroll);
+    // Measure the OUTER body only: its width does not depend on the rail being docked or floating,
+    // so the overlay decision can never feed back into itself (the former 60fps oscillation).
+    const bodyObserver = new ResizeObserver(() => {
+      setBodyWidth(bodyRef.current?.clientWidth ?? 0);
+      schedule();
+    });
+    if (bodyRef.current) bodyObserver.observe(bodyRef.current);
+    return () => {
+      measureEditor.current = () => {};
+      scroll.removeEventListener("scroll", schedule);
+      ro.disconnect();
+      bodyObserver.disconnect();
+      draftCtl.current?.cancel();
+      draftCtl.current = null;
+      window.clearTimeout(reanchorTimer.current);
+      window.clearTimeout(dirtySyncTimer.current);
+      instance.destroy();
+      editor.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter, workdir]);
+
+  // Live events (6s-rotating SSE): sync + comments.
+  useEffect(() => {
+    const ac = new AbortController();
+    eventsAbort.current = ac;
+    const unsubscribe = adapter.subscribeEvents(
+      workdir,
+      (event: StudioEvent) => {
+        if (event.type === "rotate") return;
+        if (event.type === "sync") {
+          applySync(event.state);
+        } else if (event.type === "comments") {
+          if (event.file !== fileRef.current) return;
+          applyThreads(event.threads, getDoc());
+          setStorage(event.storageMode);
+        }
+      },
+      ac.signal,
+    );
+    return () => {
+      unsubscribe();
+      ac.abort();
+    };
+  }, [adapter, workdir, applySync, applyThreads]);
+
+  useEffect(() => {
+    if (initialFile) {
+      if (isSupportedFile(initialFile)) void openFile(initialFile);
+      return;
+    }
+    let current = true;
+    adapter
+      .listFiles(workdir)
+      .then((res) => {
+        if (!current) return;
+        const list = res.files.filter(isSupportedFile);
+        const target = list[0];
+        if (target) void openFile(target);
+      })
+      .catch((e) => { if (current) setError(e instanceof Error ? e.message : String(e)); });
+    return () => { current = false; };
+  }, [adapter, workdir, initialFile, openFile, scrollportRef]);
+
+  useEffect(() => {
+    if (!scrollportRef) return;
+    const element = mode === "read" ? bodyRef.current?.querySelector<HTMLElement>(".ds-readonly-host") : editor.current?.view.scrollDOM;
+    scrollportRef(element ?? null);
+    return () => scrollportRef(null);
+  }, [scrollportRef, mode, file]);
+
+  useEffect(() => { if (mode !== "read" && !reviewState) measureEditor.current(); }, [threads, mode, reviewState, activeId, draftSnap.draft?.range.from, draftSnap.draft?.range.to]);
+
+  // Keep editor mode/kind in sync with UI state.
+  useEffect(() => {
+    if (!editor.current) return;
+    editor.current.setKind(kind);
+    if (mode !== "read") editor.current.setMode(mode);
+    modeRef.current = mode;
+  }, [mode, kind]);
+
+  useEffect(() => {
+    editor.current?.mergeDiff.setCollapse(collapse);
+  }, [collapse]);
+
+  useEffect(() => {
+    const view = editor.current?.view;
+    if (view) view.dispatch({ effects: setActiveCommentEffect.of(activeId) });
+    if (activeId) {
+      const thread = threads.find((t) => t.id === activeId);
+      const range = thread?.resolvedRange;
+      if (view && range && modeRef.current !== "read") {
+        view.dispatch({ effects: EditorView.scrollIntoView(Math.min(range.from, view.state.doc.length), { y: "nearest" }) });
+      }
+    }
+  }, [activeId, threads]);
+
+  const save = useCallback(async () => {
+    const path = fileRef.current;
+    const view = editor.current?.view;
+    if (!path || !view || busy) return;
+    setBusy(true);
+    try {
+      const res = await adapter.saveDoc(workdir, path, getDoc(), { expectedHash: baselineHashRef.current });
+      setBaselineHash(res.baselineHash);
+      if (res.updatedDocText) replaceDoc(res.updatedDocText);
+      setDirty(false);
+      dirtyRef.current = false;
+      reanchor();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [adapter, workdir, busy, reanchor, replaceDoc]);
+
+  /** A human Accept/Reject happened in the merge view → write the decision to disk. */
+  const onResolveProgress = useCallback(
+    async (progress: ResolveProgress) => {
+      const path = fileRef.current;
+      if (!path) return;
+      try {
+        const res = await adapter.resolveSync({
+          workdir,
+          file: path,
+          content: progress.content,
+          baselineContent: progress.baselineContent,
+          remainingChunks: progress.remainingChunks,
+        });
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        setBaselineHash(res.baselineHash);
+        setDirty(false);
+        dirtyRef.current = false;
+        reanchor();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir, replaceDoc, reanchor],
+  );
+
+  /** 💬 批注: open a local draft (no request yet); the range stays highlighted in the editor. */
+  const startDraft = (anchor: TextQuoteAnchor, range: ResolvedRange) => {
+    setActiveId(null);
+    setRailPinned(true);
+    draftCtl.current?.start(anchor, range);
+  };
+  const cancelDraft = () => {
+    draftCtl.current?.cancel();
+  };
+  const submitDraft = async () => {
+    await draftCtl.current?.submit();
+  };
+
+  /** Upsert one thread (a NEW thread must appear, not only replace an existing id); returns success. */
+  const mutate = async (fn: () => Promise<{ thread: CommentThread; updatedDocText?: string }>): Promise<boolean> => {
+    try {
+      const res = await fn();
+      const exists = threadsRef.current.some((t) => t.id === res.thread.id);
+      applyThreads(exists ? threadsRef.current.map((t) => (t.id === res.thread.id ? res.thread : t)) : [...threadsRef.current, res.thread], getDoc());
+      if (res.updatedDocText) replaceDoc(res.updatedDocText);
+      return true;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  };
+
+  // ---- read-view review (candidate draft) ----
+  const decide = (unit: ReviewUnit, kind: "accepted" | "rejected") =>
+    setReviewState((r) => {
+      if (!r) return r;
+      const next = { ...r, accepted: new Set(r.accepted), rejected: new Set(r.rejected) };
+      next.accepted.delete(unit.id);
+      next.rejected.delete(unit.id);
+      next[kind].add(unit.id);
+      return next;
+    });
+  /**
+   * Write the decisions back — once. The review (and its selections) stays on screen until the
+   * write succeeded, so a conflict never loses what the human decided.
+   */
+  const finishReview = async () => {
+    if (!reviewState || !file || finishingRef.current || reviewState.units.some(u => !reviewState.accepted.has(u.id) && !reviewState.rejected.has(u.id))) return;
+    const { source, baseHash } = reviewState;
+    const accepted = reviewState.units.filter((u) => reviewState.accepted.has(u.id));
+    // concurrency guard: the text the review was built from must still be what we hold
+    const current = getDoc();
+    const base = source === "external" ? reviewState.candidate : reviewState.original;
+    if (current !== base) {
+      setError("正文在审阅期间发生了变化，请重新打开文档后再审阅。");
+      return;
+    }
+    const finalText = applyReview(reviewState.original, reviewState.candidate, reviewState.units, reviewState.accepted);
+    if (reviewState.localDraft) {
+      replaceDoc(finalText);
+      setDirty(true);
+      dirtyRef.current = true;
+      setReviewState(null);
+      reanchor();
+      return;
+    }
+    finishingRef.current = true;
+    try {
+      if (source === "external") {
+        // The file already changed on disk. EVERY decision — including "keep the current
+        // version" everywhere — is written back in one call so the approved baseline moves
+        // on; expectedHash (the disk text the human saw) refuses to overwrite a newer disk.
+        const res = await adapter.resolveSync({ workdir, file, content: finalText, baselineContent: finalText, remainingChunks: 0, expectedHash: baseHash });
+        replaceDoc(finalText);
+        setBaselineHash(res.baselineHash);
+      } else {
+        // hunk by hunk onto the base the candidate was produced from; a stale base (409) is refused
+        const res = await adapter.applyRevision({
+          workdir,
+          file,
+          baseHash,
+          edits: accepted.map((u) => ({ from: u.origFrom, to: u.origTo, insert: reviewState.candidate.slice(u.candFrom, u.candTo) })),
+        });
+        replaceDoc(res.content ?? finalText);
+        setBaselineHash(res.baselineHash);
+      }
+      setReviewState(null);
+      setDirty(false);
+      dirtyRef.current = false;
+      reanchor();
+    } catch (e) {
+      // keep the review and its selections; the human can retry or re-open the document
+      setError(`${source === "external" ? "写回决定失败" : "保存修改失败"}${e instanceof Error ? `：${e.message}` : ""}`);
+    } finally {
+      finishingRef.current = false;
+    }
+  };
+  const markedText = useMemo(() => reviewState ? reviewMarkdown(reviewState.original, reviewState.units, reviewState.accepted, reviewState.rejected) : null, [reviewState]);
+  const displayedThreads = useMemo(() => markedText === null ? threads : withRanges(threads, markedText), [threads, markedText]);
+  const pendingUnits = reviewState ? reviewState.units.filter((u) => !reviewState.accepted.has(u.id) && !reviewState.rejected.has(u.id)) : [];
+  const [reviewIndex, setReviewIndex] = useState(0);
+  // navigation follows the pending list; when the current one is decided, move to the next
+  const focusId = pendingUnits[Math.min(reviewIndex, pendingUnits.length - 1)]?.id ?? null;
+
+  const switchStorage = async (target: StorageMode) => {
+    const path = fileRef.current;
+    if (!path) return;
+    try {
+      const res = await adapter.setStorageMode(workdir, path, target);
+      setStorage(res.storageMode);
+      applyThreads(res.threads, res.updatedDocText ?? getDoc());
+      if (res.updatedDocText) replaceDoc(res.updatedDocText);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /** Start a Cmd+K run for the open selection. */
+  const submitCmdK = () => {
+    const c = cmdkRef.current;
+    if (!c.open || !file || !c.instruction.trim()) return;
+    candidateStart.current = { dirty: dirtyRef.current, baseHash: baselineHashRef.current };
+    // an explicitly chosen model is sent exactly as chosen (ask and edit share it); otherwise the host decides
+    const chosen = inlineModelRef.current;
+    void session.current?.start({
+      mode: c.mode,
+      instruction: c.instruction.trim(),
+      from: c.from,
+      to: c.to,
+      file,
+      workdir,
+      fileKind: kind,
+      ...(chosen ? { provider: chosen.provider, model: chosen.model } : {}),
+    });
+  };
+
+  // ---- model picker: list loaded when the panel opens; the choice is remembered across sessions ----
+  const [inlineModels, setInlineModels] = useState<InlineModelsResult | null>(null);
+  const [inlineModelsLoading, setInlineModelsLoading] = useState(false);
+  const [inlineModelsError, setInlineModelsError] = useState<string | null>(null);
+  const loadInlineModels = useCallback(async () => {
+    setInlineModelsLoading(true);
+    setInlineModelsError(null);
+    try {
+      const result = await adapter.listInlineModels();
+      setInlineModels(result);
+      if (result.unavailable?.length) setInlineModelsError(`部分模型列表暂时不可用：${result.unavailable.join("、")}`);
+    } catch (e) {
+      setInlineModelsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setInlineModelsLoading(false);
+    }
+  }, [adapter]);
+  useEffect(() => {
+    if (cmdk.open) void loadInlineModels();
+  }, [cmdk.open, loadInlineModels]);
+
+  /** Ask → insert the answer right below the selection's last line. */
+  const insertAnswerBelow = (text: string) => {
+    const view = editor.current?.view;
+    const c = cmdkRef.current;
+    if (!view) return;
+    const line = view.state.doc.lineAt(Math.min(Math.max(c.from, c.to - 1), view.state.doc.length));
+    suppressDirty.current = true;
+    view.dispatch({
+      changes: { from: line.to, insert: `\n\n${text.trim()}\n` },
+      annotations: Transaction.userEvent.of("input.cmdk"),
+      selection: { anchor: line.to + 2 },
+    });
+    suppressDirty.current = false;
+    setDirty(true);
+    dirtyRef.current = true;
+    setCmdk(CMDK_IDLE);
+    reanchor();
+  };
+
+  /** Ask → store the answer as a comment thread anchored to the selection. */
+  const saveAnswerAsComment = async (text: string) => {
+    const view = editor.current?.view;
+    const c = cmdkRef.current;
+    if (!view || !file) return;
+    const { anchor } = buildAnchor(view.state.doc.toString(), c.from, c.to);
+    // close the panel only when the thread really exists; on failure the answer stays available
+    if (await mutate(() => adapter.addComment({ workdir, file, scope: "selection", anchor, body: `**Ask 回答**\n\n${text.trim()}`, author, role: "agent" })).catch(() => false)) setCmdk(CMDK_IDLE);
+  };
+
+  const merge = editor.current?.mergeDiff;
+  const activeThread = threads.find((t) => t.id === activeId);
+  const activeLines = activeThread?.resolvedRange ? { from: activeThread.resolvedRange.startLine, to: activeThread.resolvedRange.endLine } : null;
+
+  const openCount = threads.filter(t => t.status === "open").length;
+  // the rail stays collapsed by default (even with comments); open it on demand or while a draft is being written
+  const railVisible = draftSnap.draft !== null || railPinned;
+  const railOverlay = isRailOverlay(bodyWidth);
+  const [moreOpen, setMoreOpen] = useState(false);
+  /** Model chosen for Cmd+K (null = follow the host default); persisted, so the choice sticks. */
+  const [inlineModel, setInlineModel] = useState<InlineModelPreference>(() => loadInlineModelPreference());
+  const inlineModelRef = useRef<InlineModelPreference>(inlineModel);
+  inlineModelRef.current = inlineModel;
+  useEffect(() => observeSharedModel(setInlineModel), []);
+
+  /** Conflict banner: stash the draft, review the disk changes against the baseline. */
+  const reviewDiskChanges = () => {
+    if (!conflict) return;
+    stashedDraft.current = getDoc();
+    setDirty(false);
+    dirtyRef.current = false;
+    setConflict(null);
+    enterReview(conflict.baselineText, conflict.diskText);
+  };
+
+  /** Conflict banner: the human wins; disk := local text. */
+  const keepLocalOverwriteDisk = async () => {
+    const path = fileRef.current;
+    if (!path || !conflict) return;
+    const text = getDoc();
+    try {
+      await adapter.resolveSync({ workdir, file: path, content: text, baselineContent: text, remainingChunks: 0 });
+      setConflict(null);
+      setDirty(false);
+      dirtyRef.current = false;
+      editor.current?.mergeDiff.exit();
+      setReview(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toolbar = (
+    <div className="ds-toolbar" role="toolbar">
+      {kind === "md" && (
+        <span className="ds-seg" role="tablist">
+          {(["live", "read"] as ViewMode[]).map((m) => (
+            <button key={m} type="button" role="tab" aria-selected={mode === m} className={mode === m ? "ds-on" : ""} onClick={() => setMode(m)} disabled={reviewState !== null}>
+              {m === "live" ? "编辑" : "预览"}
+            </button>
+          ))}
+        </span>
+      )}
+      <span className="ds-spacer" />
+      {dirty ? (
+        <span className="ds-status ds-status-dirty">
+          ● 未保存
+          <button type="button" className="ds-btn ds-btn-primary" onClick={() => void save()} disabled={busy || review !== null}>
+            保存 ⌘S
+          </button>
+        </span>
+      ) : (
+        <span className="ds-status ds-status-saved" title={baselineHash ? "已保存" : ""}>
+          {baselineHash ? "✓" : ""}
+        </span>
+      )}
+      <button type="button" className={`ds-btn ds-icon-btn ds-rail-toggle ${railVisible ? "ds-on" : ""}`} onClick={() => setRailPinned((v) => !v)} aria-expanded={railVisible} aria-label={`${railVisible ? "收起" : "打开"}批注栏，${openCount} 条未解决`} title={`${railVisible ? "收起" : "打开"}批注栏 · ${openCount} 条未解决`}>
+        <CommentIcon />
+        {openCount > 0 && <span className="ds-rail-badge">{openCount}</span>}
+      </button>
+      {/* storage format and the raw source view live in one menu: rarely needed, never in the way */}
+      <span className="ds-more">
+        <button type="button" className={`ds-btn ds-icon-btn ${moreOpen ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setMoreOpen((v) => !v)}>
+          <MoreIcon />
+        </button>
+        {moreOpen && (
+          <div className="ds-popover ds-popover-menu" role="menu">
+            {kind === "md" && (
+              <button
+                type="button"
+                role="menuitem"
+                className={`ds-btn ${mode === "source" ? "ds-on" : ""}`}
+                onClick={() => {
+                  setMode(mode === "source" ? "live" : "source");
+                  setMoreOpen(false);
+                }}
+              >
+                源码模式{mode === "source" ? "（已开启）" : ""}
+              </button>
+            )}
+            <span className="ds-popover-label">批注存储</span>
+            {(["sidecar", "inline"] as StorageMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="menuitemradio"
+                aria-checked={storageMode === m}
+                className={`ds-btn ${storageMode === m ? "ds-on" : ""}`}
+                onClick={() => {
+                  void switchStorage(m);
+                  setMoreOpen(false);
+                }}
+                title={m === "sidecar" ? "批注存于 .ds-comments/*.json（正文保持干净）" : "批注以块注释写入正文"}
+              >
+                {storageMode === m ? "● " : "○ "}
+                {m === "sidecar" ? "Sidecar（独立文件）" : "Inline（写入正文）"}
+              </button>
+            ))}
+          </div>
+        )}
+      </span>
+    </div>
+  );
+
+  // Chunk-level review of the editor merge view (used when the human has unsaved edits and the
+  // disk changed): the inline controls are OFF, every decision is made from this bar.
+  const [chunkIndex, setChunkIndex] = useState(0);
+  const total = review?.remaining ?? 0;
+  const goChunk = (dir: -1 | 1) => {
+    if (!merge) return;
+    if (dir > 0) {
+      if (merge.next()) setChunkIndex((i) => Math.min(total - 1, i + 1));
+    } else if (merge.prev()) setChunkIndex((i) => Math.max(0, i - 1));
+  };
+  const decideChunk = (kind: "accept" | "reject") => {
+    if (!merge) return;
+    if (kind === "accept") merge.accept();
+    else merge.reject();
+    setChunkIndex((i) => Math.max(0, Math.min(total - 2, i)));
+  };
+  const [reviewMore, setReviewMore] = useState(false);
+  const reviewBar = review && merge && (
+    <div className="ds-review-bar" role="region" aria-label="外部变更审阅">
+      <span className="ds-review-title">
+        外部变更 · 第 {Math.min(chunkIndex + 1, total)} / {total} 处{stashedDraft.current !== null ? " · 本地草稿已暂存" : ""}
+      </span>
+      <span className="ds-spacer" />
+      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(-1)} title="上一处" aria-label="上一处">
+        ‹
+      </button>
+      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(1)} title="下一处" aria-label="下一处">
+        ›
+      </button>
+      <button type="button" className="ds-btn ds-btn-accept" onClick={() => decideChunk("accept")} title="接受当前这一处修改">
+        接受
+      </button>
+      <button type="button" className="ds-btn ds-btn-reject" onClick={() => decideChunk("reject")} title="把当前这一处恢复为原文">
+        保留原文
+      </button>
+      <span className="ds-more">
+        <button type="button" className={`ds-btn ds-icon-btn ${reviewMore ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setReviewMore((v) => !v)}>
+          <MoreIcon />
+        </button>
+        {reviewMore && (
+          <div className="ds-popover ds-popover-menu" role="menu">
+            <button type="button" role="menuitem" className="ds-btn" onClick={() => { merge.acceptAll(); setReviewMore(false); }}>
+              全部接受
+            </button>
+            <button type="button" role="menuitem" className="ds-btn" onClick={() => { merge.rejectAll(); setReviewMore(false); }}>
+              全部保留原文
+            </button>
+          </div>
+        )}
+      </span>
+    </div>
+  );
+
+  const conflictBar = conflict && (
+    <div className="ds-conflict-bar" role="alertdialog" aria-label="编辑冲突">
+      <strong>检测到 {conflict.count} 处冲突</strong>
+      <span>外部修改与您未保存的编辑触及同一段落，已保留您的输入。</span>
+      <span className="ds-spacer" />
+      <button type="button" className="ds-btn ds-btn-primary" onClick={reviewDiskChanges}>
+        审阅磁盘变更（暂存本地草稿）
+      </button>
+      <button type="button" className="ds-btn" onClick={() => void keepLocalOverwriteDisk()}>
+        保留本地修改并覆盖磁盘
+      </button>
+    </div>
+  );
+
+  const cmdkPanel = cmdk.open && file ? (
+            <CmdKPanel
+              mode={cmdk.mode}
+              onModeChange={(m) => setCmdk((c) => ({ ...c, mode: m, instruction: "", buffer: "", phase: "idle", error: null, meta: null }))}
+              instruction={cmdk.instruction}
+              onInstructionChange={(v) => setCmdk((c) => ({ ...c, instruction: v }))}
+              phase={cmdk.phase}
+              buffer={cmdk.buffer}
+              meta={cmdk.meta}
+              error={cmdk.error}
+              top={cmdk.top}
+              fileKind={kind}
+              modelPicker={{
+                value: inlineModel,
+                current: inlineModels?.current ?? null,
+                models: inlineModels?.models ?? [],
+                loading: inlineModelsLoading,
+                error: inlineModelsError,
+                onChange: (next) => {
+                  setInlineModel(next);
+                  updateSharedModel(next);
+                },
+                onRetry: () => void loadInlineModels(),
+              }}
+              onSubmit={submitCmdK}
+              onRetry={submitCmdK}
+              onAbort={() => void session.current?.abort().then(() => setCmdk(CMDK_IDLE))}
+              onConfirm={() => void session.current?.confirm().then(() => setCmdk(CMDK_IDLE)).catch(() => {})}
+              onClose={() => {
+                session.current?.dismiss();
+                setCmdk(CMDK_IDLE);
+              }}
+              onInsertBelow={insertAnswerBelow}
+              onSaveAsComment={(text) => void saveAnswerAsComment(text)}
+            />
+  ) : null;
+
+  return (
+    <div className={["ds-studio", review ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
+      {toolbar}
+      {reviewBar}
+      {conflictBar}
+      {error && (
+        <div className="ds-rail-orphans" role="alert">
+          {error}
+          <button type="button" className="ds-btn" onClick={() => setError(null)}>
+            关闭
+          </button>
+        </div>
+      )}
+      <div className="ds-body" ref={bodyRef}>
+        <div className="ds-editor-pane" style={{ display: mode === "read" || (reviewState !== null && !review) ? "none" : "flex" }} ref={editorPane}>
+          <div ref={editorHost} className="ds-editor-mount" />
+          {cmdk.open && file && mode !== "read" && cmdkPanel}
+        </div>
+        {(mode === "read" || (reviewState !== null && !review)) && file && (
+          <div className="ds-editor-pane">
+            <ReadOnlyView
+              file={file}
+              content={markedText ?? getDoc()}
+              threads={displayedThreads}
+              activeId={activeId}
+              review={
+                reviewState
+                  ? {
+                      units: reviewState.units,
+                      accepted: reviewState.accepted,
+                      rejected: reviewState.rejected,
+                      external: reviewState.source === "external",
+                      focusId,
+                      onDecide: (unitId, kind) => {
+                        const unit = reviewState.units.find((u) => u.id === unitId);
+                        if (unit) decide(unit, kind);
+                        setReviewIndex(i => Math.max(0, Math.min(i, pendingUnits.length - 2)));
+                      },
+                    }
+                  : undefined
+              }
+              draftRange={draftSnap.draft?.range ?? null}
+              onStartDraft={reviewState ? undefined : startDraft}
+              onSelectThread={(id) => { setActiveId(id); setRailPinned(true); }}
+              onMeasureAnchors={(list) => {
+                setAnchors(new Map(list.filter((x) => x.id !== DRAFT_ANCHOR_ID).map((x) => [x.id, x])));
+                const dy = list.find((x) => x.id === DRAFT_ANCHOR_ID)?.y ?? null;
+                setDraftY(dy);
+              }}
+              onHeight={(h) => setViewportHeight(h)}
+              onCmdK={reviewState ? undefined : (from, to, mode: CmdKMode, top) => {
+                // both Ask and Edit stay in the preview: the edit becomes a word-level review when it finishes
+                setCmdk({ ...CMDK_IDLE, open: true, from, to, mode, top });
+              }}
+            />
+            {cmdk.open && cmdkPanel}
+            {reviewState && (
+              <div className="ds-review-bar ds-review-inline" role="region" aria-label="修改审阅">
+                <span className="ds-review-title">
+                  {reviewState.source === "external" ? "外部修改" : "AI 修改建议"} · {pendingUnits.length ? `第 ${Math.min(reviewIndex + 1, pendingUnits.length)} / ${pendingUnits.length} 处待审` : "已审完"}
+                </span>
+                <span className="ds-spacer" />
+                <button type="button" className="ds-btn ds-icon-btn" aria-label="上一处" title="上一处" disabled={reviewIndex <= 0 || !pendingUnits.length} onClick={() => setReviewIndex((i) => Math.max(0, i - 1))}>
+                  ‹
+                </button>
+                <button type="button" className="ds-btn ds-icon-btn" aria-label="下一处" title="下一处" disabled={reviewIndex >= pendingUnits.length - 1} onClick={() => setReviewIndex((i) => Math.min(pendingUnits.length - 1, i + 1))}>
+                  ›
+                </button>
+                <span className="ds-more">
+                  <button type="button" className={`ds-btn ds-icon-btn ${reviewMore ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setReviewMore((v) => !v)}>
+                    <MoreIcon />
+                  </button>
+                  {reviewMore && (
+                    <div className="ds-popover ds-popover-menu" role="menu">
+                      <button type="button" role="menuitem" className="ds-btn" onClick={() => { setReviewState((r) => (r ? { ...r, accepted: new Set(r.units.map((u) => u.id)), rejected: new Set() } : r)); setReviewMore(false); }}>
+                        {reviewState.source === "external" ? "全部保留当前版本" : "全部接受"}
+                      </button>
+                      <button type="button" role="menuitem" className="ds-btn" onClick={() => { setReviewState((r) => (r ? { ...r, accepted: new Set(), rejected: new Set(r.units.map((u) => u.id)) } : r)); setReviewMore(false); }}>
+                        {reviewState.source === "external" ? "全部恢复原文" : "全部保留原文"}
+                      </button>
+                    </div>
+                  )}
+                </span>
+                <button type="button" className="ds-btn ds-btn-primary" disabled={pendingUnits.length > 0} onClick={() => void finishReview()}>
+                  完成
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {railVisible && (
+        <CommentRail
+          threads={threads}
+          anchors={anchors}
+          activeId={activeId}
+          activeLines={activeLines}
+          viewportHeight={viewportHeight}
+          workdir={workdir}
+          file={file ?? ""}
+          author={author}
+          onSelect={(id) => setActiveId(id)}
+          onReviewSuggestion={file && fileKind(file) === "md" ? (thread, edit) => {
+            if (dirtyRef.current || reviewState || review || conflict || cmdk.open) {
+              setError("请先保存当前编辑或完成进行中的审阅，再打开这条建议。");
+              return;
+            }
+            const original = getDoc();
+            const candidate = proposedDocument(original, thread, edit);
+            if (candidate === null) { setError("建议引用的原文已经改变或有多个匹配，请在讨论中重新核对。"); return; }
+            setModeTracked("read");
+            setRailPinned(false);
+            setReviewState({ original, candidate, units: buildReview(original, candidate), accepted: new Set(), rejected: new Set(), source: "candidate", baseHash: baselineHashRef.current });
+          } : undefined}
+          onReply={async (threadId, body) => {
+            await mutate(() => adapter.replyComment({ workdir, file: file ?? "", threadId, body, author, role: "human" }));
+          }}
+          onResolve={async (threadId, status, note) => {
+            await mutate(() => adapter.resolveComment({ workdir, file: file ?? "", threadId, status, resolutionNote: note }));
+          }}
+          onAddFileNote={async (body) => mutate(() => adapter.addComment({ workdir, file: file ?? "", scope: "file", body, author, role: "human" }))}
+          onEditMessage={async (threadId, messageId, body) => {
+            await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));
+          }}
+          onDeleteMessage={async (threadId, messageId) => {
+            try {
+              const res = await adapter.deleteMessage({ workdir, file: file ?? "", threadId, messageId });
+              applyThreads(res.threads, res.updatedDocText ?? getDoc());
+              if (res.updatedDocText) replaceDoc(res.updatedDocText);
+              // the whole thread went away → restore the thread; otherwise restore just this message
+              if (res.removedThread) return { thread: res.removedThread };
+              return { message: res.deletedMessage };
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+              return null;
+            }
+          }}
+          onRestoreMessage={async (thread, message) => {
+            await mutate(() => adapter.restoreMessage({ workdir, file: file ?? "", thread, message }));
+          }}
+          onDeleteThread={async (threadId) => {
+            try {
+              const res = await adapter.deleteThread({ workdir, file: file ?? "", threadId });
+              applyThreads(res.threads, res.updatedDocText ?? getDoc());
+              if (res.updatedDocText) replaceDoc(res.updatedDocText);
+              if (activeId === threadId) setActiveId(null);
+              return res.removed;
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+              return null;
+            }
+          }}
+          onRestoreThread={async (thread) => {
+            await mutate(() => adapter.restoreThread({ workdir, file: file ?? "", thread }));
+          }}
+          revision={baselineHash}
+          onCompose={(pointer) => {
+            if (onCompose) onCompose(pointer);
+            else void navigator.clipboard?.writeText(pointer.text);
+          }}
+          onSuggest={(pointer) => {
+            if (onCompose) onCompose(pointer);
+          }}
+          draft={draftSnap.draft}
+          draftY={draftY}
+          draftDraftText={draftSnap.text}
+          draftSubmitting={draftSnap.submitting}
+          draftError={draftSnap.error}
+          onDraftText={(t) => draftCtl.current?.updateText(t)}
+          onDraftSubmit={() => void submitDraft()}
+          onDraftCancel={cancelDraft}
+          className={railOverlay ? "ds-rail-overlay" : ""}
+        />
+        )}
+      </div>
+    </div>
+  );
+});

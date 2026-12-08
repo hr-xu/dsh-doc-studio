@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.ds-comments/
+*.tsbuildinfo
+.DS_Store
+client.js
+client.js.map
+release/
+.cache/
+.pnpm-store/
+.env
+.env.*
+!.env.example
+.ref/

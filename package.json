@@ -1,0 +1,67 @@
+{
+  "name": "dsh-doc-studio",
+  "version": "0.1.6",
+  "private": false,
+  "description": "DS Harness native plugin: local Markdown & LaTeX review/edit studio (left chat, right document).",
+  "type": "module",
+  "license": "MIT",
+  "main": "plugin.js",
+  "exports": {
+    ".": "./plugin.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "dsh-doc-studio-mcp": "./bin/dsh-doc-studio-mcp.mjs"
+  },
+  "files": [
+    "plugin.js",
+    "client.js",
+    "bin",
+    "cordis.patch.yml",
+    "dist",
+    "skills",
+    "packages/core/dist",
+    "packages/core/package.json"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "typecheck": "node $npm_execpath -r typecheck && tsc -p tsconfig.host.json && tsc -p src/client/tsconfig.json",
+    "test": "vitest run",
+    "build": "node $npm_execpath -r build && node src/host/build.mjs && node scripts/build-client.mjs && node scripts/pack-plugin.mjs",
+    "build:host": "node src/host/build.mjs",
+    "build:client": "node scripts/build-client.mjs",
+    "pack:plugin": "node scripts/pack-plugin.mjs",
+    "playground:dev": "node $npm_execpath --filter @dsh-doc-studio/playground dev",
+    "playground:build": "node $npm_execpath --filter @dsh-doc-studio/playground build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-agent": "*",
+    "@deepseek-ai/dsh-agent-default-model": "*",
+    "@deepseek-ai/dsh-api-session-controller": "*",
+    "@deepseek-ai/dsh-brand": "*",
+    "@deepseek-ai/dsh-client-connection": "*",
+    "@deepseek-ai/dsh-client-modules": "*",
+    "@deepseek-ai/dsh-host-webserver": "*",
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-session": "*",
+    "@deepseek-ai/dsh-skill": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

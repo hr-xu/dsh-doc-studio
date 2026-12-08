@@ -1,0 +1,12 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+# Build scripts are denied by default in pnpm 11; esbuild (used by vite / vitest /
+# tsx) needs its optional platform binary postinstall.
+allowBuilds:
+  esbuild: true
+
+# @deepseek-ai/* are supplied by the running DSH installation (peerDependencies: "*");
+# they are not published to the public registry, so never auto-install them here.
+autoInstallPeers: false

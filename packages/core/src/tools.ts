@@ -1,0 +1,302 @@
+/**
+ * The four flat-schema atomic comment tools. One definition feeds both the DSH
+ * `ctx.tools` registry and the stdio MCP `tools/list`, so the two surfaces can never drift.
+ * JSON Schema here is strictly flat: no `$ref` / `anyOf` / `oneOf` (asserted at build time).
+ */
+import { z } from "zod";
+import type { CommentService } from "./comments/service.js";
+
+export interface DocTool {
+  name: string;
+  description: string;
+  /** Flat JSON Schema (type: object) for the arguments. */
+  parameters: Record<string, unknown>;
+  /** Flat JSON Schema for the canonical return value. */
+  outputSchema: Record<string, unknown>;
+  execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+}
+
+export class ToolInputError extends Error {
+  readonly code = "DOC_STUDIO_TOOL_INPUT";
+}
+
+export const FORBIDDEN_SCHEMA_KEYS = ["$ref", "anyOf", "oneOf"];
+
+/** Throw when a schema contains a forbidden combinator or reference anywhere. */
+export function assertFlatSchema(schema: unknown, path = "$"): void {
+  if (Array.isArray(schema)) {
+    schema.forEach((item, i) => assertFlatSchema(item, `${path}[${i}]`));
+    return;
+  }
+  if (schema === null || typeof schema !== "object") return;
+  for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+    if (FORBIDDEN_SCHEMA_KEYS.includes(key)) throw new Error(`${path} uses forbidden keyword "${key}"`);
+    assertFlatSchema(value, `${path}.${key}`);
+  }
+}
+
+const str = (description: string) => ({ type: "string", description });
+const optStr = (description: string) => ({ type: "string", description });
+const optBool = (description: string) => ({ type: "boolean", description });
+const optInt = (description: string) => ({ type: "integer", description });
+const optEnum = (values: string[], description: string) => ({ type: "string", enum: values, description });
+
+const workdir = () => optStr("Absolute workspace directory. Omit to use the current session workspace.");
+const author = () => optStr("Author label recorded on the message, e.g. 'codex' or 'claude-code'. Defaults to 'agent'.");
+
+function object(properties: Record<string, unknown>, required: string[], description: string) {
+  return { type: "object", description, properties, required, additionalProperties: false };
+}
+
+function parse<T extends z.ZodType>(schema: T, args: unknown): z.infer<T> {
+  const parsed = schema.safeParse(args);
+  if (!parsed.success) {
+    throw new ToolInputError(`invalid arguments: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  }
+  return parsed.data;
+}
+
+const ListArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().optional(),
+  status: z.enum(["open", "resolved", "all"]).default("open"),
+  includeContext: z.boolean().default(false),
+});
+const ReplyArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().min(1),
+  threadId: z.string().min(1),
+  body: z.string().min(1),
+  author: z.string().optional(),
+});
+const ResolveArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().min(1),
+  threadId: z.string().min(1),
+  status: z.enum(["resolved", "open"]).default("resolved"),
+  resolutionNote: z.string().optional(),
+});
+const AddArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().min(1),
+  scope: z.enum(["selection", "file"]).default("selection"),
+  quote: z.string().optional(),
+  hintLine: z.number().int().positive().optional(),
+  body: z.string().min(1),
+  author: z.string().optional(),
+  role: z.enum(["human", "agent"]).default("agent"),
+});
+
+const threadOutput = object(
+  {
+    thread: { type: "object", description: "The affected thread with its latest resolvedRange, orphaned and messages." },
+    storageMode: optEnum(["sidecar", "inline"], "Storage driver in force for the file."),
+    updatedDocText: optStr("Present only when the inline driver rewrote the document; write it back to the file before further edits."),
+  },
+  ["thread", "storageMode"],
+  "Mutation receipt.",
+);
+
+const listOutput = object(
+  {
+    files: {
+      type: "array",
+      description: "Threads grouped by file.",
+      items: object(
+        {
+          file: str("Workspace-relative path."),
+          storageMode: optEnum(["sidecar", "inline"], "Storage driver in force."),
+          threads: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                threadId: str("Stable thread id."),
+                status: optEnum(["open", "resolved"], "Thread status."),
+                orphaned: { type: "boolean", description: "True when the anchor could not be re-resolved; ask the human instead of guessing." },
+                currentStartLine: optInt("1-based start line of the anchor in the current text."),
+                currentEndLine: optInt("1-based end line of the anchor in the current text."),
+                exact: str("Original quoted text (anchor.exact)."),
+                messages: { type: "array", items: { type: "object", properties: { author: str("Author label."), role: optEnum(["human", "agent"], "Role."), body: str("Message body.") } } },
+                context: optStr("±2 lines around the anchor, when includeContext was requested."),
+              },
+            },
+          },
+        },
+        ["file", "threads"],
+        "Threads of one file.",
+      ),
+    },
+    total: optInt("Number of threads returned."),
+  },
+  ["files", "total"],
+  "Thread listing.",
+);
+
+function threadView(thread: Record<string, unknown>, includeContext: boolean) {
+  const messages = Array.isArray(thread.messages) ? thread.messages : [];
+  const anchor = (thread.anchor ?? {}) as Record<string, unknown>;
+  return {
+    threadId: thread.id,
+    status: thread.status,
+    scope: thread.scope,
+    orphaned: thread.orphaned === true,
+    currentStartLine: (thread.resolvedRange as Record<string, unknown> | undefined)?.startLine,
+    currentEndLine: (thread.resolvedRange as Record<string, unknown> | undefined)?.endLine,
+    exact: anchor.exact ?? null,
+    messages: messages.map((m) => {
+      const message = m as Record<string, unknown>;
+      return { author: message.author, role: message.role, body: message.body, createdAt: message.createdAt };
+    }),
+    ...(includeContext && typeof thread.context === "string" ? { context: thread.context } : {}),
+  };
+}
+
+export function createCommentTools(service: CommentService): DocTool[] {
+  return [
+    {
+      name: "comments_list",
+      description:
+        "List review comment threads on Markdown (.md) or LaTeX (.tex) documents, re-anchored to the current text with currentStartLine/currentEndLine. Call this first before acting on review comments.",
+      parameters: object(
+        {
+          file: optStr("Workspace-relative path of one document; omit to scan every document that has comments."),
+          status: optEnum(["open", "resolved", "all"], "Filter by status. Default 'open'."),
+          includeContext: optBool("Include ±2 lines of current context around each anchor. Default false."),
+          workdir: workdir(),
+        },
+        [],
+        "List comment threads.",
+      ),
+      outputSchema: listOutput,
+      async execute(args) {
+        const a = parse(ListArgs, args);
+        const grouped = await service.groupedThreads(a.workdir, a.file, a.status, a.includeContext);
+        return {
+          files: grouped.files.map((group) => ({
+            file: group.file,
+            threads: group.threads.map((t) => threadView(t as unknown as Record<string, unknown>, a.includeContext)),
+          })),
+          total: grouped.total,
+        };
+      },
+    },
+    {
+      name: "comments_reply",
+      description:
+        "Append a reply to a comment thread (role 'agent'). The thread is kept/renamed 'open' for the human to review. Use it to report what you changed or to ask the human a question.",
+      parameters: object(
+        { file: str("Workspace-relative document path."), threadId: str("Thread id from comments_list."), body: str("Reply text."), author: author(), workdir: workdir() },
+        ["file", "threadId", "body"],
+        "Reply to a thread.",
+      ),
+      outputSchema: threadOutput,
+      async execute(args) {
+        const a = parse(ReplyArgs, args);
+        const result = await service.replyThread({ ...a, role: "agent" });
+        return {
+          thread: threadView(result.thread as unknown as Record<string, unknown>, false),
+          storageMode: (await service.loadDoc(a.workdir, a.file)).storageMode,
+          ...(result.updatedDocText ? { updatedDocText: result.updatedDocText } : {}),
+        };
+      },
+    },
+    {
+      name: "comments_resolve",
+      description:
+        "Mark a thread resolved (or reopen it). Only call this when the human explicitly asked you to resolve it; by default leave threads open for the human to verify in the review panel.",
+      parameters: object(
+        {
+          file: str("Workspace-relative document path."),
+          threadId: str("Thread id from comments_list."),
+          status: optEnum(["resolved", "open"], "Target status. Default 'resolved'."),
+          resolutionNote: optStr("Optional note appended to the thread."),
+          workdir: workdir(),
+        },
+        ["file", "threadId"],
+        "Resolve or reopen a thread.",
+      ),
+      outputSchema: threadOutput,
+      async execute(args) {
+        const a = parse(ResolveArgs, args);
+        const result = await service.resolveThread(a);
+        return {
+          thread: threadView(result.thread as unknown as Record<string, unknown>, false),
+          storageMode: (await service.loadDoc(a.workdir, a.file)).storageMode,
+          ...(result.updatedDocText ? { updatedDocText: result.updatedDocText } : {}),
+        };
+      },
+    },
+    {
+      name: "comments_add",
+      description:
+        "Add a review comment on a document. For a selection, pass the verbatim `quote` (and optionally hintLine); the server extracts prefix/suffix context into a resilient anchor. scope 'file' comments the whole document.",
+      parameters: object(
+        {
+          file: str("Workspace-relative document path."),
+          scope: optEnum(["selection", "file"], "'selection' (default) anchors to a quote; 'file' comments the whole document."),
+          quote: optStr("Verbatim text to anchor (required for scope 'selection')."),
+          hintLine: optInt("1-based line number hint to disambiguate repeated quotes."),
+          body: str("Comment text."),
+          author: author(),
+          workdir: workdir(),
+        },
+        ["file", "body"],
+        "Add a comment thread.",
+      ),
+      outputSchema: threadOutput,
+      async execute(args) {
+        const a = parse(AddArgs, args);
+        const result = await service.addThread({ ...a });
+        return {
+          thread: threadView(result.thread as unknown as Record<string, unknown>, false),
+          storageMode: (await service.loadDoc(a.workdir, a.file)).storageMode,
+          ...(result.updatedDocText ? { updatedDocText: result.updatedDocText } : {}),
+        };
+      },
+    },
+  ];
+}
+
+/** Shape `ctx.tools.register()` accepts (verified in docs/STEP0-HOST-CONTRACT.md §3.1). */
+export function toDshTool(tool: DocTool, options: { workdirOf?: (exec: { agent?: unknown }) => string | undefined } = {}) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+    output: {
+      schema: tool.outputSchema,
+      render(_args: unknown, value: unknown) {
+        return [{ type: "text" as const, text: JSON.stringify(value, null, 2) }];
+      },
+    },
+    async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }) {
+      const merged = { ...((args ?? {}) as Record<string, unknown>) };
+      // Calls without an explicit workdir follow the calling Agent's working directory.
+      if (merged.workdir === undefined) {
+        const cwd = options.workdirOf?.(exec);
+        if (cwd) merged.workdir = cwd;
+      }
+      return tool.execute(merged, exec.signal);
+    },
+  };
+}
+
+/** Read the working directory of the Agent a tool call runs for (verified upstream shape: `agent.cwd` / `agent.meta.cwd`). */
+export function agentWorkdir(exec: { agent?: unknown }): string | undefined {
+  const agent = exec.agent as { cwd?: unknown; meta?: { cwd?: unknown } } | undefined;
+  const candidate = agent?.cwd ?? agent?.meta?.cwd;
+  return typeof candidate === "string" && candidate.length > 0 ? candidate : undefined;
+}
+
+/** Shape of a low-level MCP `tools/list` entry; `inputSchema` is the flat schema verbatim. */
+export function toMcpTool(tool: DocTool) {
+  return { name: tool.name, description: tool.description, inputSchema: tool.parameters };
+}
+
+export function validateTools(tools: DocTool[]): void {
+  for (const tool of tools) {
+    assertFlatSchema(tool.parameters, `${tool.name}.parameters`);
+    assertFlatSchema(tool.outputSchema, `${tool.name}.outputSchema`);
+  }
+}
