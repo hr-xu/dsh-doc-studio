@@ -65,7 +65,8 @@ export function DraftCard(props: {
   text: string;
   submitting: boolean;
   error: string | null;
-  top: number;
+  top?: number;
+  cardRef?(element: HTMLDivElement | null): void;
   onText(text: string): void;
   onSubmit(): void;
   onCancel(): void;
@@ -76,7 +77,7 @@ export function DraftCard(props: {
   }, [props.draft.range.from]);
   const excerpt = props.draft.text.replace(/\s+/g, " ").slice(0, 120) + (props.draft.text.length > 120 ? "…" : "");
   return (
-    <div className="ds-card ds-draft-card" style={{ top: Math.max(8, props.top) }} role="form" aria-label="新批注">
+    <div className="ds-card ds-draft-card" ref={props.cardRef} style={props.top === undefined ? undefined : { top: props.top }} role="form" aria-label="新批注">
       <div className="ds-card-head">
         <span className="ds-card-author">新批注</span>
         <span className="ds-draft-excerpt" title={props.draft.text}>
@@ -123,6 +124,8 @@ function fmtTime(iso: string): string {
   return Number.isNaN(d.getTime()) ? "" : `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+const DRAFT_CARD_ID = "__new-comment";
+
 function excerptOf(text: string, max = 100): string {
   const t = text.replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max)}…` : t;
@@ -157,6 +160,9 @@ export function CommentRail(props: CommentRailProps) {
   /** "anchored": cards next to their text; "all": an independently scrollable list. */
   const [mode, setMode] = useState<"anchored" | "all">("anchored");
   const [headHeight, setHeadHeight] = useState(40);
+  const cardScrollRef = useRef<HTMLDivElement>(null);
+  const narrow = props.className?.split(" ").includes("ds-rail-overlay") ?? false;
+  const viewMode = narrow ? "all" : mode;
 
   // Capture only the active document scrollport. Also sample when the rail is
   // first opened on an already scrolled page, or the document mode changes.
@@ -168,67 +174,70 @@ export function CommentRail(props: CommentRailProps) {
       setScroll(port?.scrollTop ?? 0);
     };
     const onScroll = (event: Event) => {
-      if (event.target instanceof HTMLElement && event.target.matches(".ds-readonly-host, .cm-scroller")) setScroll(event.target.scrollTop);
+      if (!(event.target instanceof HTMLElement) || !event.target.matches(".ds-readonly-host, .cm-scroller")) return;
+      setScroll(event.target.scrollTop);
+      if (viewMode === "anchored" && cardScrollRef.current) cardScrollRef.current.scrollTop = 0;
     };
     sync();
     const ro = new ResizeObserver(sync);
     host.querySelectorAll(".ds-editor-pane, .cm-scroller, .ds-readonly-host").forEach(port => ro.observe(port));
     host.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => { ro.disconnect(); host.removeEventListener("scroll", onScroll, true); };
-  }, [props.file]);
-
-  useEffect(() => {
-    const el = headRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => setHeadHeight(el.getBoundingClientRect().height + 6));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // In "all" mode the active card is kept in view of the list.
-  useEffect(() => {
-    if (mode !== "all" || !activeId) return;
-    cardRefs.current.get(activeId)?.scrollIntoView({ block: "nearest" });
-  }, [mode, activeId]);
+  }, [props.file, viewMode]);
 
   useLayoutEffect(() => {
-    const next = new Map<string, number>();
-    for (const [id, el] of cardRefs.current) next.set(id, el.getBoundingClientRect().height);
-    setHeights((prev) => {
-      if (prev.size === next.size && [...next].every(([k, v]) => prev.get(k) === v)) return prev;
-      return next;
+    const el = headRef.current;
+    if (!el) return;
+    const measure = () => setHeadHeight(el.getBoundingClientRect().height);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const orderedThreads = useMemo(() => [...threads].sort((a, b) => (a.resolvedRange?.from ?? -1) - (b.resolvedRange?.from ?? -1)), [threads]);
+  const draftCardId = props.draft ? DRAFT_CARD_ID : null;
+  const focusedId = draftCardId ?? activeId;
+  const topBoundary = headHeight + 6;
+  const draftAnchor = Math.max(topBoundary, Math.min((props.draftY ?? scrollTop + topBoundary) - scrollTop, props.viewportHeight)) + scrollTop;
+  const layout = useMemo(() => {
+    const items = orderedThreads.map((thread) => {
+      const anchor = anchors.get(thread.id);
+      return { id: thread.id, y: anchor?.y ?? null, above: anchor?.above ?? false };
     });
-  }, [threads, replyDrafts, activeId, editing]);
+    if (draftCardId) items.push({ id: draftCardId, y: draftAnchor, above: false });
+    return layoutRail({ items, heights, activeId: focusedId, viewportHeight: props.viewportHeight, scrollTop, minTop: topBoundary });
+  }, [orderedThreads, anchors, heights, focusedId, props.viewportHeight, scrollTop, topBoundary, draftCardId, draftAnchor]);
+
+  const shownThreads = viewMode === "all" ? orderedThreads : orderedThreads.filter((thread) => layout.visible.has(thread.id));
+  const shownIds = JSON.stringify([draftCardId, ...shownThreads.map((thread) => thread.id)]);
+
+  useLayoutEffect(() => {
+    const cards = [...cardRefs.current];
+    const measure = () => {
+      const measured = cards.map(([id, el]) => [id, el.getBoundingClientRect().height] as const);
+      setHeights((previous) => {
+        if (measured.every(([id, height]) => previous.get(id) === height)) return previous;
+        return new Map([...previous, ...measured]);
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    for (const [, card] of cards) observer.observe(card);
+    return () => observer.disconnect();
+  }, [shownIds, activeId, viewMode]);
 
   useEffect(() => {
-    if (cardRefs.current.size === 0) return;
-    const ro = new ResizeObserver(() => {
-      setHeights((prev) => {
-        const next = new Map(prev);
-        for (const [id, el] of cardRefs.current) next.set(id, el.getBoundingClientRect().height);
-        return next;
-      });
-    });
-    for (const el of cardRefs.current.values()) ro.observe(el);
-    return () => ro.disconnect();
-  }, [threads.length]);
-
-  const layout = useMemo(
-    () =>
-      layoutRail({
-        items: threads.map((t) => ({ id: t.id, y: anchors.get(t.id)?.y ?? null, above: anchors.get(t.id)?.above ?? false })),
-        heights,
-        activeId,
-        viewportHeight: props.viewportHeight,
-        scrollTop,
-        minTop: headHeight,
-        reach: 600,
-      }),
-    [threads, anchors, heights, activeId, props.viewportHeight, scrollTop, headHeight]);
-
-  /** Too narrow for two columns: only the card of the current thread floats next to the text. */
-  const narrow = props.className?.split(" ").includes("ds-rail-overlay") ?? false;
-  const openThreadsSorted = [...threads].sort((a, b) => (a.resolvedRange?.startLine ?? 0) - (b.resolvedRange?.startLine ?? 0));
+    const card = focusedId ? cardRefs.current.get(focusedId) : undefined;
+    const scroll = cardScrollRef.current;
+    if (!card || !scroll) return;
+    const top = card.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
+    if (top < scroll.scrollTop || top + card.offsetHeight > scroll.scrollTop + scroll.clientHeight) {
+      scroll.scrollTop = Math.max(0, top - 6);
+    }
+  }, [viewMode, focusedId]);
 
   const orphans = threads.filter((t) => t.orphaned);
   const openThreads = threads.filter((t) => t.status === "open");
@@ -279,17 +288,18 @@ export function CommentRail(props: CommentRailProps) {
   };
 
   return (
-    <aside ref={asideRef} className={["ds-rail", mode === "all" && "ds-rail-list", props.className].filter(Boolean).join(" ")} aria-label="批注">
+    <aside ref={asideRef} className={["ds-rail", viewMode === "all" && "ds-rail-list", props.className].filter(Boolean).join(" ")} aria-label="批注">
       <div className="ds-rail-scroll">
-        <div className="ds-rail-head" ref={headRef}>
-          <span className="ds-seg ds-rail-mode" role="tablist" aria-label="批注视图">
+        <div className="ds-rail-header" ref={headRef}>
+        <div className="ds-rail-head">
+          {!narrow && <span className="ds-seg ds-rail-mode" role="tablist" aria-label="批注视图">
             <button type="button" role="tab" aria-selected={mode === "anchored"} className={mode === "anchored" ? "ds-on" : ""} onClick={() => setMode("anchored")} title="卡片贴在对应原文旁边">
               随文
             </button>
             <button type="button" role="tab" aria-selected={mode === "all"} className={mode === "all" ? "ds-on" : ""} onClick={() => setMode("all")} title="按顺序列出全部批注，可独立滚动">
               列表
             </button>
-          </span>
+          </span>}
           <span className="ds-spacer" />
           {openThreads.length > 0 && !multiSelect && (
             <button type="button" className="ds-btn" onClick={() => setMultiSelect(true)} title="挑选几条再发给对话">
@@ -348,7 +358,7 @@ export function CommentRail(props: CommentRailProps) {
           <div className="ds-rail-orphans" role="status">
             {orphans.length} 条批注找不到原文（原文可能已被改写）：
             {orphans.map((t) => (
-              <button key={t.id} type="button" className="ds-btn" onClick={() => props.onSelect(t.id)}>
+              <button key={t.id} type="button" className="ds-btn" onClick={() => { setMode("all"); props.onSelect(t.id); }}>
                 {excerptOf(t.anchor?.exact ?? "", 20)}
               </button>
             ))}
@@ -389,249 +399,260 @@ export function CommentRail(props: CommentRailProps) {
           </div>
         )}
         {threads.length === 0 && !props.draft && !fileDraftOpen && <div className="ds-rail-empty">划选正文后点「批注」，卡片会贴着原文出现；也可以写一条整篇批注。</div>}
-        {narrow && mode === "anchored" && (
-          <button type="button" className="ds-rail-fab" onClick={() => setMode("all")} title="查看全部批注">
-            {threads.length}
-          </button>
-        )}
-        {props.draft && (
-          <DraftCard
-            draft={props.draft}
-            text={props.draftDraftText ?? ""}
-            submitting={props.draftSubmitting ?? false}
-            error={props.draftError ?? null}
-            top={Math.max(headHeight, Math.min((props.draftY ?? scrollTop + headHeight) - scrollTop, props.viewportHeight - 140))}
-            onText={(t) => props.onDraftText?.(t)}
-            onSubmit={() => props.onDraftSubmit?.()}
-            onCancel={() => props.onDraftCancel?.()}
-          />
-        )}
-        {mode === "all" ? (
-          <div className="ds-rail-list-items">
-            {openThreadsSorted.map((thread) => renderCard(thread, undefined))}
-          </div>
-        ) : (
-        <div className="ds-rail-cards" style={{ height: Math.max(layout.height, 0), top: 0 }}>
-          {threads.map((thread) => {
-            // Anchored mode: only cards whose sentence is in view; on a narrow rail only the active one.
-            if (!layout.visible.has(thread.id)) return null;
-            if (narrow && thread.id !== activeId) return null;
-            const top = layout.tops.get(thread.id) ?? 0;
-            const isActive = thread.id === activeId;
-            return renderCard(thread, top);
-          })}
         </div>
-        )}
+        <div className="ds-rail-card-scroll" ref={cardScrollRef}>
+          {viewMode === "all" ? (
+            <div className="ds-rail-list-items">
+              {renderDraft()}
+              {shownThreads.map((thread) => renderCard(thread, undefined))}
+            </div>
+          ) : (
+            <div className="ds-rail-cards" style={{ height: Math.max(0, layout.height - headHeight) }}>
+              {renderDraft((layout.tops.get(DRAFT_CARD_ID) ?? topBoundary) - headHeight)}
+              {shownThreads.map((thread) => renderCard(thread, layout.tops.get(thread.id)! - headHeight))}
+            </div>
+          )}
+        </div>
       </div>
     </aside>
   );
 
+  function renderDraft(top?: number) {
+    if (!props.draft) return null;
+    return (
+      <DraftCard
+        draft={props.draft}
+        text={props.draftDraftText ?? ""}
+        submitting={props.draftSubmitting ?? false}
+        error={props.draftError ?? null}
+        top={top}
+        cardRef={(el) => {
+          if (el) cardRefs.current.set(DRAFT_CARD_ID, el);
+          else cardRefs.current.delete(DRAFT_CARD_ID);
+        }}
+        onText={(text) => props.onDraftText?.(text)}
+        onSubmit={() => props.onDraftSubmit?.()}
+        onCancel={() => props.onDraftCancel?.()}
+      />
+    );
+  }
+
   function renderCard(thread: CommentThread, top: number | undefined) {
-    {
-            const isActive = thread.id === activeId;
-            const first = thread.messages[0];
-            const isFile = thread.scope === "file";
-            return (
-              <div
-                key={thread.id}
-                ref={(el) => {
-                  if (el) cardRefs.current.set(thread.id, el);
-                  else cardRefs.current.delete(thread.id);
+    const isActive = thread.id === activeId;
+    const summary = excerptOf(thread.messages[0]?.body ?? "") || excerptOf(thread.anchor?.exact ?? "") || "批注";
+    const location = thread.scope === "file" ? "整篇" : thread.resolvedRange ? `第 ${thread.resolvedRange.startLine} 行` : "原文已变化";
+    const isFile = thread.scope === "file";
+    return (
+      <div
+        key={thread.id}
+        ref={(el) => {
+          if (el) cardRefs.current.set(thread.id, el);
+          else cardRefs.current.delete(thread.id);
+        }}
+        style={top === undefined ? undefined : { top }}
+        className={["ds-card", viewMode === "all" && "ds-card-list", isActive ? "ds-card-active" : "ds-card-compact", thread.status === "resolved" && "ds-card-resolved", thread.orphaned && "ds-card-orphan"]
+          .filter(Boolean)
+          .join(" ")}
+        data-thread={thread.id}
+      >
+        <div className="ds-card-summary-row">
+          {multiSelect && thread.status === "open" && !thread.orphaned && (
+            <label className="ds-card-check">
+              <input
+                type="checkbox"
+                aria-label={`选择批注：${summary}`}
+                checked={checked.has(thread.id)}
+                onChange={(event) => {
+                  const isChecked = event.currentTarget.checked;
+                  setChecked((previous) => {
+                    const next = new Set(previous);
+                    if (isChecked) next.add(thread.id);
+                    else next.delete(thread.id);
+                    return next;
+                  });
                 }}
-                style={top === undefined ? undefined : { top }}
-                className={["ds-card", mode === "all" && "ds-card-list", isActive && "ds-card-active", thread.status === "resolved" && "ds-card-resolved", thread.orphaned && "ds-card-orphan"]
-                  .filter(Boolean)
-                  .join(" ")}
-                data-thread={thread.id}
-                onMouseDown={() => props.onSelect(thread.id)}
-              >
-                <div className="ds-card-quote" title={thread.anchor?.exact}>
-                  {isFile ? <span className="ds-card-tag">整篇</span> : <span className="ds-card-tag">{thread.resolvedRange ? `第 ${thread.resolvedRange.startLine} 行` : "原文已变化"}</span>}
-                  {isFile ? "这篇文档" : `“${excerptOf(thread.anchor?.exact ?? "", 90)}”`}
-                </div>
-                {thread.messages.map((m) => {
-                  const mine = m.role === "human" && m.author === props.author;
-                  const key = `${thread.id}:${m.id}`;
-                  const suggestion = m.role === "agent" && props.onReviewSuggestion ? readSuggestion(m.body) : null;
-                  const isEditing = editing?.messageId === m.id;
-                  return (
-                    <div key={m.id} className={`ds-card-msg ${mine ? "ds-card-mine" : ""}`}>
-                      <div className="ds-card-msg-head">
-                        <span className={`ds-card-speaker ${m.role === "agent" ? "ds-card-agent" : ""}`}>{speakerOf(m, props.author)}</span>
-                        <span className="ds-card-time">{fmtTime(m.createdAt)}</span>
-                        {mine && props.onEditMessage && (
-                          <span className="ds-card-menu">
-                            <button type="button" className="ds-btn ds-icon-btn" aria-label="消息菜单" onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === key ? null : key); }}>
-                              …
+              />
+            </label>
+          )}
+          <button type="button" className="ds-card-summary" aria-expanded={isActive} title={`${location} · ${summary}`} onClick={() => props.onSelect(isActive ? null : thread.id)}>
+            <span className="ds-card-summary-location">{location}</span>
+            <span className="ds-card-summary-text">{summary}</span>
+            <span aria-hidden="true">{isActive ? "▾" : "›"}</span>
+          </button>
+        </div>
+        {isActive && (
+          <div className="ds-card-detail">
+            <div className="ds-card-quote" title={thread.anchor?.exact}>
+              {isFile ? <span className="ds-card-tag">整篇</span> : <span className="ds-card-tag">{thread.resolvedRange ? `第 ${thread.resolvedRange.startLine} 行` : "原文已变化"}</span>}
+              {isFile ? "这篇文档" : `“${excerptOf(thread.anchor?.exact ?? "", 90)}”`}
+            </div>
+            {thread.messages.map((m) => {
+              const mine = m.role === "human" && m.author === props.author;
+              const key = `${thread.id}:${m.id}`;
+              const suggestion = m.role === "agent" && props.onReviewSuggestion ? readSuggestion(m.body) : null;
+              const isEditing = editing?.threadId === thread.id && editing.messageId === m.id;
+              return (
+                <div key={m.id} className={`ds-card-msg ${mine ? "ds-card-mine" : ""}`}>
+                  <div className="ds-card-msg-head">
+                    <span className={`ds-card-speaker ${m.role === "agent" ? "ds-card-agent" : ""}`}>{speakerOf(m, props.author)}</span>
+                    <span className="ds-card-time">{fmtTime(m.createdAt)}</span>
+                    {mine && props.onEditMessage && (
+                      <span className="ds-card-menu">
+                        <button type="button" className="ds-btn ds-icon-btn" aria-label="消息菜单" onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === key ? null : key); }}>
+                          …
+                        </button>
+                        {menuFor === key && (
+                          <span className="ds-card-menu-pop">
+                            <button
+                              type="button"
+                              className="ds-btn"
+                              onClick={() => {
+                                setEditing({ threadId: thread.id, messageId: m.id, body: m.body });
+                                setMenuFor(null);
+                              }}
+                            >
+                              编辑
                             </button>
-                            {menuFor === key && (
-                              <span className="ds-card-menu-pop">
-                                <button
-                                  type="button"
-                                  className="ds-btn"
-                                  onClick={() => {
-                                    setEditing({ threadId: thread.id, messageId: m.id, body: m.body });
-                                    setMenuFor(null);
-                                  }}
-                                >
-                                  编辑
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ds-btn ds-btn-reject"
-                                  onClick={() => {
-                                    setMenuFor(null);
-                                    void run(`delm-${m.id}`, async () => {
-                                      const removed = (await props.onDeleteMessage?.(thread.id, m.id)) ?? null;
-                                      if (removed && "thread" in removed) setUndo({ thread: removed.thread, label: `已删除「${excerptOf(removed.thread.anchor?.exact ?? "", 24)}」及其讨论` });
-                                      else if (removed && "message" in removed) setUndo({ thread, message: removed.message, label: `已删除一条消息` });
-                                    });
-                                  }}
-                                >
-                                  删除
-                                </button>
-                              </span>
-                            )}
+                            <button
+                              type="button"
+                              className="ds-btn ds-btn-reject"
+                              onClick={() => {
+                                setMenuFor(null);
+                                void run(`delm-${m.id}`, async () => {
+                                  const removed = (await props.onDeleteMessage?.(thread.id, m.id)) ?? null;
+                                  if (removed && "thread" in removed) setUndo({ thread: removed.thread, label: `已删除「${excerptOf(removed.thread.anchor?.exact ?? "", 24)}」及其讨论` });
+                                  else if (removed && "message" in removed) setUndo({ thread, message: removed.message, label: `已删除一条消息` });
+                                });
+                              }}
+                            >
+                              删除
+                            </button>
                           </span>
                         )}
-                      </div>
-                      {isEditing ? (
-                        <div className="ds-card-compose">
-                          <textarea autoFocus value={editing.body} onChange={(e) => setEditing({ ...editing!, body: e.target.value })} />
-                          <button
-                            type="button"
-                            className="ds-btn ds-btn-primary"
-                            disabled={!editing.body.trim()}
-                            onClick={() => void run(`edit-${m.id}`, async () => { await props.onEditMessage?.(thread.id, m.id, editing!.body.trim()); setEditing(null); })}
-                          >
-                            保存
-                          </button>
-                          <button type="button" className="ds-btn" onClick={() => setEditing(null)}>
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="ds-card-body">{suggestion ? suggestion.text : m.body}
-                           {suggestion && <button type="button" className="ds-btn" onClick={() => props.onReviewSuggestion?.(thread, suggestion.edit)}>审阅这条建议</button>}
-                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-                <div className="ds-card-actions">
-                  {multiSelect && thread.status === "open" && !thread.orphaned && (
-                    <label className="ds-card-check">
-                      <input
-                        type="checkbox"
-                        checked={checked.has(thread.id)}
-                        onChange={(e) => {
-                          setChecked((prev) => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(thread.id);
-                            else next.delete(thread.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      选择
-                    </label>
-                  )}
-                  <button
-                    type="button"
-                    className="ds-btn"
-                    onClick={() => {
-                      setReplyDrafts((d) => ({ ...d, [thread.id]: d[thread.id] ?? "" }));
-                    }}
-                  >
-                    回复
-                  </button>
-                  <button type="button" className="ds-btn" disabled={busy === thread.id} onClick={() => void run(thread.id, () => props.onResolve(thread.id, thread.status === "open" ? "resolved" : "open"))}>
-                    {thread.status === "open" ? "解决" : "重开"}
-                  </button>
-                  {props.onDeleteThread && (
-                    confirmDelete === thread.id ? (
-                      <>
-                        <button type="button" className="ds-btn ds-btn-reject" disabled={busy === thread.id} onClick={() => void deleteThread(thread)}>
-                          {thread.messages.length > 1 ? `确认删除整串（${thread.messages.length} 条）` : "确认删除"}
-                        </button>
-                        <button type="button" className="ds-btn" onClick={() => setConfirmDelete(null)}>
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <button type="button" className="ds-btn" onClick={() => setConfirmDelete(thread.id)}>
-                        删除
+                      </span>
+                    )}
+                  </div>
+                  {isEditing ? (
+                    <div className="ds-card-compose">
+                      <textarea autoFocus value={editing.body} onChange={(e) => setEditing({ ...editing!, body: e.target.value })} />
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn-primary"
+                        disabled={!editing.body.trim()}
+                        onClick={() => void run(`edit-${m.id}`, async () => { await props.onEditMessage?.(thread.id, m.id, editing!.body.trim()); setEditing(null); })}
+                      >
+                        保存
                       </button>
-                    )
+                      <button type="button" className="ds-btn" onClick={() => setEditing(null)}>
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="ds-card-body">{suggestion ? suggestion.text : m.body}
+                       {suggestion && <button type="button" className="ds-btn" onClick={() => props.onReviewSuggestion?.(thread, suggestion.edit)}>审阅这条建议</button>}
+                     </div>
                   )}
                 </div>
-                {replyDrafts[thread.id] !== undefined && (
-                  <div className="ds-card-compose">
-                    <textarea
-                      autoFocus
-                      value={replyDrafts[thread.id]}
-                      placeholder="回复…"
-                      onChange={(e) => setReplyDrafts((d) => ({ ...d, [thread.id]: e.target.value }))}
-                      onKeyDown={(e) => {
-                        const action = CommentDraftController.keyAction(e, true);
-                        if (action === "submit") {
-                          e.preventDefault();
-                          const body = replyDrafts[thread.id]?.trim();
-                          if (!body) return;
-                          void run(`${thread.id}:reply`, async () => {
-                            await props.onReply(thread.id, body);
-                            setReplyDrafts((d) => {
-                              const next = { ...d };
-                              delete next[thread.id];
-                              return next;
-                            });
-                          });
-                        } else if (action === "cancel") {
-                          e.stopPropagation();
-                          setReplyDrafts((d) => {
-                            const next = { ...d };
-                            delete next[thread.id];
-                            return next;
-                          });
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="ds-btn ds-btn-primary"
-                      disabled={!replyDrafts[thread.id]?.trim()}
-                      onClick={() => {
-                        const body = replyDrafts[thread.id]?.trim();
-                        if (!body) return;
-                        void run(`${thread.id}:reply`, async () => {
-                          await props.onReply(thread.id, body);
-                          setReplyDrafts((d) => {
-                            const next = { ...d };
-                            delete next[thread.id];
-                            return next;
-                          });
-                        });
-                      }}
-                    >
-                      发送
+              );
+            })}
+            <div className="ds-card-actions">
+              <button
+                type="button"
+                className="ds-btn"
+                onClick={() => {
+                  setReplyDrafts((d) => ({ ...d, [thread.id]: d[thread.id] ?? "" }));
+                }}
+              >
+                回复
+              </button>
+              <button type="button" className="ds-btn" disabled={busy === thread.id} onClick={() => void run(thread.id, () => props.onResolve(thread.id, thread.status === "open" ? "resolved" : "open"))}>
+                {thread.status === "open" ? "解决" : "重开"}
+              </button>
+              {props.onDeleteThread && (
+                confirmDelete === thread.id ? (
+                  <>
+                    <button type="button" className="ds-btn ds-btn-reject" disabled={busy === thread.id} onClick={() => void deleteThread(thread)}>
+                      {thread.messages.length > 1 ? `确认删除整串（${thread.messages.length} 条）` : "确认删除"}
                     </button>
-                    <button
-                      type="button"
-                      className="ds-btn"
-                      onClick={() =>
+                    <button type="button" className="ds-btn" onClick={() => setConfirmDelete(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="ds-btn" onClick={() => setConfirmDelete(thread.id)}>
+                    删除
+                  </button>
+                )
+              )}
+            </div>
+            {replyDrafts[thread.id] !== undefined && (
+              <div className="ds-card-compose">
+                <textarea
+                  autoFocus
+                  value={replyDrafts[thread.id]}
+                  placeholder="回复…"
+                  onChange={(e) => setReplyDrafts((d) => ({ ...d, [thread.id]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    const action = CommentDraftController.keyAction(e, true);
+                    if (action === "submit") {
+                      e.preventDefault();
+                      const body = replyDrafts[thread.id]?.trim();
+                      if (!body) return;
+                      void run(`${thread.id}:reply`, async () => {
+                        await props.onReply(thread.id, body);
                         setReplyDrafts((d) => {
                           const next = { ...d };
                           delete next[thread.id];
                           return next;
-                        })
-                      }
-                    >
-                      收起
-                    </button>
-                  </div>
-                )}
+                        });
+                      });
+                    } else if (action === "cancel") {
+                      e.stopPropagation();
+                      setReplyDrafts((d) => {
+                        const next = { ...d };
+                        delete next[thread.id];
+                        return next;
+                      });
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ds-btn ds-btn-primary"
+                  disabled={!replyDrafts[thread.id]?.trim()}
+                  onClick={() => {
+                    const body = replyDrafts[thread.id]?.trim();
+                    if (!body) return;
+                    void run(`${thread.id}:reply`, async () => {
+                      await props.onReply(thread.id, body);
+                      setReplyDrafts((d) => {
+                        const next = { ...d };
+                        delete next[thread.id];
+                        return next;
+                      });
+                    });
+                  }}
+                >
+                  发送
+                </button>
+                <button
+                  type="button"
+                  className="ds-btn"
+                  onClick={() =>
+                    setReplyDrafts((d) => {
+                      const next = { ...d };
+                      delete next[thread.id];
+                      return next;
+                    })
+                  }
+                >
+                  收起
+                </button>
               </div>
-            );
-    }
+            )}
+           </div>
+        )}
+      </div>
+    );
   }
 }

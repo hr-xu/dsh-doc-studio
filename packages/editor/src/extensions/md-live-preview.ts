@@ -11,7 +11,7 @@
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
-import { RangeSetBuilder, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import MarkdownIt from "markdown-it";
 import { buildDomSourceMap, domRangeOf, sourceRangeForSelection } from "../dom-source-map.js";
 import { widgetCommentRanges, commentsField, commentsHandlers, setCommentsEffect, setActiveCommentEffect, type CommentEntry } from "./comments.js";
@@ -236,10 +236,25 @@ export function buildLivePreview(state: EditorState): DecorationSet {
     enter(node) {
       const name = node.type.name;
       if (HIDDEN_MARKS.has(name)) {
-        // heading marks follow the cursor line (cheap, never wide); emphasis / strike marks follow the selection
         const isHeader = name === "HeaderMark";
         const parent = node.node.parent;
-        const show = isHeader ? doc.lineAt(node.from).number === cursorLine : parent !== null && nodeTouched(parent);
+        if (isHeader) {
+          const line = doc.lineAt(node.from);
+          const leading = doc.sliceString(line.from, node.from).trim().length === 0;
+          // Hide ATX heading hashes together with their single trailing space so headings align cleanly
+          // with body text and have no invisible gap at their left edge.
+          const markEnd = leading && node.to < line.to && doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+          // Unfold only for a collapsed caret on this line, or when a range selection actually overlaps
+          // the prefix itself — drag-selecting heading text stays steady and free of `#` jumps.
+          const show = sel.empty
+            ? line.number === cursorLine
+            : sel.from < markEnd && sel.to > node.from;
+          if (!show && !inMath(node.from, markEnd)) {
+            builder.add(node.from, markEnd, Decoration.replace({}));
+          }
+          return false;
+        }
+        const show = parent !== null && nodeTouched(parent);
         if (!show && !inMath(node.from, node.to)) hide(node.from, node.to);
         return false;
       }
@@ -305,6 +320,42 @@ export function buildLivePreview(state: EditorState): DecorationSet {
   return builder.finish();
 }
 
+/** Freeze live-preview mark unfolding while a mouse drag selection is active. */
+export const setLivePreviewFrozenEffect = StateEffect.define<boolean>();
+
+const livePreviewFrozenField = StateField.define<boolean>({
+  create: () => false,
+  update(value, tr) {
+    let next = value;
+    for (const effect of tr.effects) {
+      if (effect.is(setLivePreviewFrozenEffect)) next = effect.value;
+    }
+    if (tr.docChanged) next = false;
+    return next;
+  },
+});
+
+const livePreviewPointerFreeze = EditorView.domEventHandlers({
+  mousedown(event, view) {
+    if (event.button !== 0) return false;
+    if (!view.state.field(livePreviewFrozenField, false)) {
+      view.dispatch({ effects: setLivePreviewFrozenEffect.of(true) });
+    }
+    const release = () => {
+      window.removeEventListener("mouseup", release, true);
+      window.removeEventListener("dragend", release, true);
+      window.removeEventListener("blur", release);
+      if (view.state.field(livePreviewFrozenField, false)) {
+        view.dispatch({ effects: setLivePreviewFrozenEffect.of(false) });
+      }
+    };
+    window.addEventListener("mouseup", release, { once: true, capture: true });
+    window.addEventListener("dragend", release, { once: true, capture: true });
+    window.addEventListener("blur", release, { once: true });
+    return false;
+  },
+});
+
 /**
  * Block decorations (tables, mermaid diagrams) must come from a StateField:
  * CodeMirror rejects block widgets provided by a ViewPlugin
@@ -313,14 +364,22 @@ export function buildLivePreview(state: EditorState): DecorationSet {
 export const livePreviewField = StateField.define<DecorationSet>({
   create: (state) => buildLivePreview(state),
   update(value, tr) {
-    if (tr.docChanged || tr.selection || syntaxTree(tr.startState) !== syntaxTree(tr.state) || tr.effects.some(e => e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setActiveMarkEffect))) return buildLivePreview(tr.state);
+    const unfrozen = tr.effects.some((e) => e.is(setLivePreviewFrozenEffect) && !e.value);
+    const metaChanged = tr.effects.some((e) =>
+      e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setActiveMarkEffect),
+    );
+    if (tr.docChanged || metaChanged || unfrozen || syntaxTree(tr.startState) !== syntaxTree(tr.state)) return buildLivePreview(tr.state);
+    if (tr.selection) {
+      if (tr.state.field(livePreviewFrozenField, false)) return value;
+      return buildLivePreview(tr.state);
+    }
     return value;
   },
   provide: (field) => EditorView.decorations.from(field),
 });
 
 export function livePreview(): Extension {
-  return livePreviewField;
+  return [livePreviewFrozenField, livePreviewField, livePreviewPointerFreeze];
 }
 
 /** Editor theme variables consumed by typography.css are defined on `.ds-studio`. */

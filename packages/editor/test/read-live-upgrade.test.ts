@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { Decoration, EditorView, type DecorationSet, type WidgetType } from "@codemirror/view";
 type Deco = Decoration;
-import { buildLivePreview, livePreviewField, markdownLivePreview } from "../src/extensions/md-live-preview.js";
+import { buildLivePreview, livePreviewField, markdownLivePreview, setLivePreviewFrozenEffect } from "../src/extensions/md-live-preview.js";
 import { commentsExtension, setCommentsEffect, setActiveCommentEffect } from "../src/extensions/comments.js";
 import { buildMathDecorations, mathPreview } from "../src/extensions/math-preview.js";
 import { isRailOverlay } from "../src/components/DocStudioView.js";
@@ -129,8 +129,40 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     expect(hidden(c2.close)).toBe(true);
     expect(hidden(c3.open)).toBe(true);
     expect(hidden(c3.close)).toBe(true);
-    // heading '#' on another line stays hidden
+    // heading '#' and its trailing space on another line stay hidden together
     expect(hidden(0)).toBe(true);
+    expect(hidden(1)).toBe(true);
+  });
+
+  it("keeps heading hashes hidden during drag-selection and freezes unfolding while pointer is down", () => {
+    const h2LineStart = lineStarts[9]!; // "## 一、实测结果"
+    const textStart = h2LineStart + 3; // start of "一、实测结果"
+    const textEnd = textStart + "一、实测结果".length;
+    const isHiddenAt = (state: EditorState, pos: number) =>
+      decorationsOf(state).some((d) => d.deco.spec.widget === undefined && d.from <= pos && d.to > pos);
+
+    // 1. Caret on another line: "## " (hashes + space) is hidden, title text is visible
+    const away = make(0);
+    expect(isHiddenAt(away, h2LineStart)).toBe(true);
+    expect(isHiddenAt(away, h2LineStart + 2)).toBe(true);
+    expect(isHiddenAt(away, textStart)).toBe(false);
+
+    // 2. While frozen (pointer drag in progress), moving selection onto the heading does not unfold "## "
+    const frozen = away
+      .update({ effects: setLivePreviewFrozenEffect.of(true) }).state
+      .update({ selection: { anchor: textStart } }).state;
+    expect(isHiddenAt(frozen, h2LineStart)).toBe(true);
+
+    // 3. Releasing mouse with a range selection over the heading text keeps "## " hidden
+    const selected = frozen
+      .update({ selection: { anchor: textStart, head: textEnd }, effects: setLivePreviewFrozenEffect.of(false) }).state;
+    expect(isHiddenAt(selected, h2LineStart)).toBe(true);
+    expect(isHiddenAt(selected, h2LineStart + 2)).toBe(true);
+
+    // 4. Releasing mouse with a collapsed caret on the heading line unfolds "## " for editing
+    const caret = frozen
+      .update({ selection: { anchor: textStart }, effects: setLivePreviewFrozenEffect.of(false) }).state;
+    expect(isHiddenAt(caret, h2LineStart)).toBe(false);
   });
 
   it("unfold state is a pure function of the state (no ViewPlugin provides block widgets)", () => {

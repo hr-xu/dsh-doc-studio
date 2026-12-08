@@ -42,16 +42,27 @@ describe("rail layout · cards travel with the document scroll", () => {
     expect(gone.visible.has("a")).toBe(false);
   });
 
-  it("keeps anti-overlap and pins the active card to its anchor while scrolled", () => {
+  it("keeps the active card at its anchor when the preceding card fits above it", () => {
     const close = [
       { id: "a", y: 100, above: false },
       { id: "b", y: 120, above: false },
     ];
-    const r = layoutRail({ items: close, heights, activeId: "b", scrollTop: 50, gap: 10 });
+    const r = layoutRail({ items: close, heights, activeId: "b", scrollTop: 50, minTop: 10, gap: 10 });
     expect(r.tops.get("b")).toBe(70);
-    expect(r.tops.get("a")!).toBeLessThanOrEqual(70 - 50 - 10);
+    expect(r.tops.get("a")).toBe(10);
     const plain = layoutRail({ items: close, heights, activeId: null, scrollTop: 50, gap: 10 });
     expect(plain.tops.get("a")).toBe(50);
     expect(plain.tops.get("b")).toBe(50 + 50 + 10);
+  });
+
+  it("keeps a crowded cluster below the header, even when the middle card expands", () => {
+    const cluster = [
+      { id: "c", y: 52, above: false },
+      { id: "b", y: 51, above: false },
+      { id: "a", y: 50, above: false },
+    ];
+    const result = layoutRail({ items: cluster, heights: new Map([["a", 32], ["b", 170], ["c", 32]]), activeId: "b", viewportHeight: 170, minTop: 68, gap: 6 });
+    expect([...result.tops]).toEqual([["a", 68], ["b", 106], ["c", 282]]);
+    expect(result.height).toBe(314);
   });
 });

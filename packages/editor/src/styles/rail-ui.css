@@ -1,16 +1,17 @@
 /* Comment rail · anchored cards that travel with the document scroll.
  * Loaded after typography.css so these rules win over the static rail layout there. */
 
-/* The cards layer covers the whole rail so its top edge equals the document viewport top. */
-.ds-rail .ds-rail-scroll { position: absolute; inset: 0; overflow: hidden; }
-.ds-rail .ds-rail-cards { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }
+/* The cards scroll independently below the header, even when their total height does not fit. */
+.ds-rail .ds-rail-scroll { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ds-rail .ds-rail-header { flex: 0 0 auto; max-height: 65%; overflow: auto; }
+.ds-rail .ds-rail-header :is(.ds-rail-head, .ds-rail-orphans, .ds-card-compose, .ds-rail-empty) { position: static; }
+.ds-rail .ds-rail-orphans .ds-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ds-rail .ds-rail-card-scroll { flex: 1 1 auto; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
+.ds-rail .ds-rail-cards { position: relative; min-height: 0; pointer-events: none; }
 .ds-rail .ds-rail-cards .ds-card { position: absolute; left: 6px; right: 6px; pointer-events: auto; }
 
 /* Floating header above the cards (cards whose anchor is under it are pushed just below). */
 .ds-rail .ds-rail-head {
-  position: sticky;
-  top: 0;
-  z-index: 3;
   min-height: 34px;
   padding: 4px 8px;
   gap: 4px;
@@ -32,24 +33,34 @@
 .ds-rail .ds-card.ds-card-active { border-inline-start: 2px solid var(--ds-marker-edge); box-shadow: var(--dsw-elevation-soft); }
 
 /* "全部批注": an independently scrollable, flow-layout list. */
-.ds-rail.ds-rail-list .ds-rail-scroll { overflow: hidden auto; }
 .ds-rail .ds-rail-list-items { display: flex; flex-direction: column; gap: 8px; padding: 8px 6px 24px; }
-.ds-rail .ds-rail-list-items .ds-card { position: relative; }
+.ds-rail .ds-rail-list-items .ds-card { position: relative; inset: auto; }
 
-/* Narrow rail: a floating count button opens the list; only the current thread floats. */
-.ds-rail .ds-rail-fab {
-  position: absolute;
-  right: 8px;
-  bottom: 16px;
-  z-index: 4;
-  min-width: 28px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 14px;
-  font-size: 12px;
-  color: var(--dsw-alias-label-primary, #111);
-  background: var(--dsw-alias-bg-layer-2, #fff);
-  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+/* The narrow overlay uses the same flowing list and stays inside the pane. */
+.ds-rail.ds-rail-overlay { max-width: 100%; box-sizing: border-box; }
+.ds-rail .ds-card-compact { padding: 0; }
+.ds-rail .ds-card-summary-row { display: flex; align-items: center; min-width: 0; }
+.ds-rail .ds-card-summary-row .ds-card-check { flex: none; margin: 0 0 0 8px; }
+.ds-card-summary {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: inherit;
+  padding: 5px 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
   cursor: pointer;
 }
+.ds-card-active .ds-card-summary { padding-inline: 0; }
+.ds-card-summary:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); }
+.ds-card-summary:focus-visible { outline: 2px solid var(--ds-accent, #4176e6); outline-offset: -2px; }
+.ds-card-summary-location { flex: none; color: var(--dsw-alias-label-secondary, #61666b); font-size: 11px; }
+.ds-card-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-card-detail { margin-top: 4px; }
+.ds-card-detail .ds-card-compose { position: static; flex-wrap: wrap; margin-inline: 0; }
+.ds-card-detail .ds-card-compose textarea { flex: 1 1 100%; min-width: 0; box-sizing: border-box; }
