@@ -6,9 +6,13 @@
 
 它坚持以**纯本地纯文本文件为唯一真相源**（100% 字节无损、零额外 Git Diff 噪音），把 **Google Docs / 飞书式的侧边划词批注**、**Cursor 式的红绿 Inline Diff 安全网与轻量 `Cmd+K`**，以及**面向 AI 的结构化荧光笔偏好信号**，整合进同一套轻量的本地工作台。
 
-<!-- 建议发版前补充截图或 15 秒核心闭环 GIF，例如：
-![dsh-doc-studio 亮/暗色全景](./docs/assets/overview.png)
--->
+<!-- 预览截图：亮色审阅与暗色红绿 Diff -->
+<p align="center">
+  <img src="./docs/assets/preview-light.png" alt="dsh-doc-studio 亮色模式：Live Preview、KaTeX 公式、三种荧光笔标记与右侧折叠批注栏" width="100%" />
+</p>
+<p align="center">
+  <img src="./docs/assets/preview-dark-diff.png" alt="dsh-doc-studio 暗色模式：外部 Agent 改稿红绿 Inline Diff、Mermaid 图表与批注回评" width="100%" />
+</p>
 
 ---
 
@@ -163,4 +167,4 @@ pnpm build       # 构建全部产物并打包 release/dsh-doc-studio-*.tgz
 
 ## License
 
-[MIT](./package.json)
+[MIT](./LICENSE)
