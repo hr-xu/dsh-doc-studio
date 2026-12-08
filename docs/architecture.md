@@ -192,7 +192,7 @@ dsh-doc-studio/
 - **安装方式**：通过 DSH Desktop 的 `Plugins → Add plugin` 或 CLI `dsh plugin --profile <profile> add <path-or-pkg>` 安装到用户 `~/.dsh/profiles/<profile>/node_modules/`（位于普通磁盘目录，无 `app.asar` 限制）。
 
 #### 4.1.2 打包与 Cordis 规范（硬性红线）
-参考本地仓库 `/Users/xuhaoran/.dsh/bot/workspace/ds-bot-upstream/ds-bot/package.json`、`scripts/build-client.mjs` 及 `src/host/skills/ds-bot-plugin-dev/references/dsh-plugins-and-connectors.md`：
+参考本地 ds-bot-upstream 仓库的 `package.json`、`scripts/build-client.mjs` 及 `src/host/skills/ds-bot-plugin-dev/references/dsh-plugins-and-connectors.md`：
 - `package.json` 必须满足：
   - 所有 `@deepseek-ai/*` 必须放在 `"peerDependencies"` 且版本统一为 `"*"`（**严禁**写入 `dependencies` / `bundledDependencies`，否则破坏 Cordis 单例）。
   - `"type": "module"`, `"main": "plugin.js"`, `"exports": { ".": "./plugin.js", "./client": "./client.js" }`。
@@ -416,7 +416,7 @@ export type InlineLLMClient = (req: {
 2. **核实右侧栏精确签名**：
    - 查阅本机 profile `node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/*.d.ts`（或通过 `cordis_inspect_query`）：确认 `ctx.sidebarRightTabs.register(...)` 的完整字段（`id`, `kind`, `patterns`, `priority`, `title`, `icon` 等）以及 `sidebar.right.pane.tab` 组件 props / `useTabInfo()` 签名。
 3. **核实左侧 Composer 注入可达性**：
-   - 查阅 `node_modules/@deepseek-ai/dsh-client-ui-conversation/*.d.ts`：确认右侧栏 Tab 能否直接取得当前活跃会话的 `inputActions`；若不能，立即采用已验证的 `conversation.input.left` 隐藏桥接组件模式（参考 `/Users/xuhaoran/.dsh/bot/workspace/ds-bot-upstream/ds-bot/src/client/composer.js` L229-243）。
+   - 查阅 `node_modules/@deepseek-ai/dsh-client-ui-conversation/*.d.ts`：确认右侧栏 Tab 能否直接取得当前活跃会话的 `inputActions`；若不能，立即采用已验证的 `conversation.input.left` 隐藏桥接组件模式（参考本地 ds-bot-upstream 仓库的 `src/client/composer.js` L229-243）。
 4. **核实 `ctx.sessionController.prompt` 在 DS Bot 会话下的边界**：
    - 若要开启“一键直发”快捷按钮，需实测在普通 Session、DS Bot 私聊与群聊会话下的投递行为；若群聊存在路由差异，一期仅保留最稳妥的「插入到左侧输入框」主路径。
 
