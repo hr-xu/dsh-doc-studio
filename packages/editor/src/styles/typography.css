@@ -189,6 +189,7 @@
 }
 .ds-comment-mark:hover { background-color: var(--ds-comment-bg-hover); }
 .ds-comment-mark.ds-comment-active { background-color: var(--ds-comment-bg-active); border-bottom: 2px solid var(--ds-marker-edge); }
+.ds-comment-mark.ds-comment-handled { background-color: color-mix(in srgb, var(--ds-success, #16a34a) 9%, transparent); border-bottom: 1.5px dashed color-mix(in srgb, var(--ds-success, #16a34a) 55%, transparent); }
 .ds-comment-mark.ds-comment-resolved { background-color: var(--ds-comment-resolved-bg); border-bottom: 1px dotted color-mix(in srgb, var(--dsw-alias-label-tertiary, #8a8f98) 55%, transparent); }
 .ds-comment-add { font-family: inherit; }
 
@@ -446,6 +447,21 @@ select.ds-toolbar-file:hover { background: var(--dsw-alias-interactive-bg-hover,
 .ds-review-bar {
   background: color-mix(in srgb, var(--ds-accent) 7%, var(--dsw-alias-bg-layer-1, #fff));
   color: var(--dsw-alias-label-primary, #0f1115);
+}
+.ds-post-review-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ds-success, #16a34a) 22%, var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)));
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 7%, var(--dsw-alias-bg-layer-1, #fff));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.ds-post-review-text { font-weight: 500; }
+.ds-post-review-bar .ds-btn { padding: 2px 8px; font-size: 11.5px; }
+.ds-rail-badge.ds-rail-badge-handled {
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 82%, #0f1115);
 }
 .ds-review-title { font-weight: 600; }
 .ds-review-note {

@@ -22,6 +22,7 @@ export interface CommentEntry {
   from: number;
   to: number;
   status: "open" | "resolved";
+  handled?: boolean;
 }
 
 export interface DraftRange {
@@ -73,7 +74,10 @@ function buildDecorations(entries: CommentEntry[], active: string | null, draft:
   const ranges: { from: number; to: number; deco: Decoration }[] = [];
   for (const entry of sorted) {
     if (entry.to <= entry.from) continue;
-    const cls = ["ds-comment-mark", entry.status === "resolved" ? "ds-comment-resolved" : "ds-comment-open"];
+    const cls = [
+      "ds-comment-mark",
+      entry.status === "resolved" ? "ds-comment-resolved" : entry.handled ? "ds-comment-handled" : "ds-comment-open",
+    ];
     if (entry.id === active) cls.push("ds-comment-active");
     ranges.push({ from: entry.from, to: entry.to, deco: Decoration.mark({ class: cls.join(" "), attributes: { "data-comment-id": entry.id } }) });
   }

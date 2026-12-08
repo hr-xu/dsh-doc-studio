@@ -25,6 +25,7 @@ import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type
 import { CommentRail } from "./CommentRail.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
+import { isAgentHandledThread, partitionThreads, visibleEditorThreads } from "../thread-state.js";
 
 export type ViewMode = EditorMode | "read";
 
@@ -161,6 +162,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   /** The kind picker / mark card: `{ target }` creates a mark, `{ markId }` edits one. */
   const [markPop, setMarkPop] = useState<{ target?: MarkTarget; markId?: string; top: number } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [aiHandledOpen, setAiHandledOpen] = useState(false);
+  const [postReviewPrompt, setPostReviewPrompt] = useState(false);
+  const activeIdRef = useRef<string | null>(null);
+  activeIdRef.current = activeId;
+  const aiHandledOpenRef = useRef(false);
+  aiHandledOpenRef.current = aiHandledOpen;
+  const prevMergeActiveRef = useRef(false);
   const [anchors, setAnchors] = useState<Map<string, AnchorY>>(new Map());
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -254,6 +262,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const replaceDoc = useCallback((text: string) => {
     const view = editor.current?.view;
     if (!view) return;
+    if (view.state.doc.toString() === text) return;
     suppressDirty.current = true;
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
     suppressDirty.current = false;
@@ -262,9 +271,18 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const pushEntries = useCallback((list: CommentThread[]) => {
     const view = editor.current?.view;
     if (!view) return;
-    const entries: CommentEntry[] = list
+    const entries: CommentEntry[] = visibleEditorThreads(list, {
+      activeId: activeIdRef.current,
+      showAiHandled: aiHandledOpenRef.current,
+    })
       .filter((t) => t.scope === "selection" && t.resolvedRange && !t.orphaned)
-      .map((t) => ({ id: t.id, from: t.resolvedRange!.from, to: t.resolvedRange!.to, status: t.status }));
+      .map((t) => ({
+        id: t.id,
+        from: t.resolvedRange!.from,
+        to: t.resolvedRange!.to,
+        status: t.status,
+        handled: isAgentHandledThread(t),
+      }));
     view.dispatch({ effects: setCommentsEffect.of(entries) });
   }, []);
 
@@ -393,7 +411,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setReview(null);
         // the disk went back to the baseline (or another decision was made elsewhere): drop an external review
         if (reviewSourceRef.current === "external") setReviewState(null);
-        if (!dirtyRef.current) replaceDoc(state.diskText);
+        if (!dirtyRef.current && state.diskText !== getDoc()) {
+          replaceDoc(state.diskText);
+          reanchor();
+        }
         setBaselineHash(state.baselineHash);
         return;
       }
@@ -421,7 +442,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setBaselineHash(state.baselineHash);
       }
     },
-    [enterReview, replaceDoc],
+    [enterReview, replaceDoc, reanchor],
   );
 
   const openFile = useCallback(
@@ -436,6 +457,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setDirty(false);
         dirtyRef.current = false;
         setActiveId(null);
+        setAiHandledOpen(false);
+        setPostReviewPrompt(false);
         setConflict(null);
         editor.current?.mergeDiff.exit();
         setReview(null);
@@ -532,15 +555,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         collapseUnchanged: collapse,
         onProgress: (progress) => void onResolveProgress(progress),
         onActiveChange: (active, remaining) => {
+          const wasActive = prevMergeActiveRef.current;
+          prevMergeActiveRef.current = active;
           setReview(active ? { remaining } : null);
           if (active) {
+            setPostReviewPrompt(false);
             if (modeRef.current === "read") {
               prevModeBeforeReview.current = "read";
               setModeTracked("live");
             }
-          } else if (prevModeBeforeReview.current === "read") {
-            prevModeBeforeReview.current = null;
-            setModeTracked("read");
+          } else {
+            if (wasActive && remaining === 0 && threadsRef.current.some(isAgentHandledThread)) {
+              setPostReviewPrompt(true);
+            }
+            if (prevModeBeforeReview.current === "read") {
+              prevModeBeforeReview.current = null;
+              setModeTracked("read");
+            }
           }
         },
       },
@@ -724,6 +755,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   }, [collapse]);
 
   useEffect(() => {
+    pushEntries(threads);
+  }, [threads, activeId, aiHandledOpen, pushEntries]);
+
+  useEffect(() => {
     const view = editor.current?.view;
     if (view) view.dispatch({ effects: setActiveCommentEffect.of(activeId) });
     if (activeId) {
@@ -806,6 +841,29 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     }
   };
 
+  const batchResolve = useCallback(
+    async (threadIds: string[], status: "open" | "resolved") => {
+      const path = fileRef.current;
+      if (!path || threadIds.length === 0) return;
+      try {
+        let nextList = threadsRef.current;
+        let latestDoc = getDoc();
+        for (const threadId of threadIds) {
+          const res = await adapter.resolveComment({ workdir, file: path, threadId, status });
+          nextList = nextList.map((t) => (t.id === res.thread.id ? res.thread : t));
+          if (res.updatedDocText !== undefined) latestDoc = res.updatedDocText;
+        }
+        if (latestDoc !== getDoc()) replaceDoc(latestDoc);
+        applyThreads(nextList, latestDoc);
+        if (status === "resolved") setPostReviewPrompt(false);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        throw e;
+      }
+    },
+    [adapter, workdir, applyThreads, replaceDoc],
+  );
+
   // ---- read-view review (candidate draft) ----
   const decide = (unit: ReviewUnit, kind: "accepted" | "rejected") =>
     setReviewState((r) => {
@@ -864,6 +922,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setDirty(false);
       dirtyRef.current = false;
       reanchor();
+      if (source === "external" && threadsRef.current.some(isAgentHandledThread)) {
+        setPostReviewPrompt(true);
+      }
     } catch (e) {
       // keep the review and its selections; the human can retry or re-open the document
       setError(`${source === "external" ? "写回决定失败" : "保存修改失败"}${e instanceof Error ? `：${e.message}` : ""}`);
@@ -874,7 +935,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const markedText = useMemo(() => reviewState ? reviewMarkdown(reviewState.original, reviewState.units, reviewState.accepted, reviewState.rejected) : null, [reviewState]);
   const displayedMarks = markedText === null ? marks : undefined;
 
-  const displayedThreads = useMemo(() => markedText === null ? threads : withRanges(threads, markedText), [threads, markedText]);
+  const displayedThreads = useMemo(() => {
+    const visible = visibleEditorThreads(threads, { activeId, showAiHandled: aiHandledOpen });
+    return markedText === null ? visible : withRanges(visible, markedText);
+  }, [threads, activeId, aiHandledOpen, markedText]);
   const pendingUnits = reviewState ? reviewState.units.filter((u) => !reviewState.accepted.has(u.id) && !reviewState.rejected.has(u.id)) : [];
   const [reviewIndex, setReviewIndex] = useState(0);
   // navigation follows the pending list; when the current one is decided, move to the next
@@ -1080,7 +1144,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const activeLines = activeThread?.resolvedRange ? { from: activeThread.resolvedRange.startLine, to: activeThread.resolvedRange.endLine } : null;
 
-  const openCount = threads.filter(t => t.status === "open").length;
+  const partitioned = useMemo(() => partitionThreads(threads), [threads]);
+  const pendingCount = partitioned.pending.length;
+  const aiHandledCount = partitioned.aiHandled.length;
+  const openCount = pendingCount + aiHandledCount;
+  useEffect(() => {
+    if (aiHandledCount === 0) setPostReviewPrompt(false);
+  }, [aiHandledCount]);
   // the rail stays collapsed by default (even with comments); open it on demand or while a draft is being written
   const railVisible = draftSnap.draft !== null || railPinned;
   const railOverlay = isRailOverlay(bodyWidth);
@@ -1176,9 +1246,26 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           {baselineHash ? "✓" : ""}
         </span>
       )}
-      <button type="button" className={`ds-btn ds-icon-btn ds-rail-toggle ${railVisible ? "ds-on" : ""}`} onClick={() => setRailPinned((v) => !v)} aria-expanded={railVisible} aria-label={`${railVisible ? "收起" : "打开"}批注栏，${openCount} 条未解决`} title={`${railVisible ? "收起" : "打开"}批注栏 · ${openCount} 条未解决`}>
+      <button
+        type="button"
+        className={`ds-btn ds-icon-btn ds-rail-toggle ${railVisible ? "ds-on" : ""}`}
+        onClick={() => setRailPinned((v) => !v)}
+        aria-expanded={railVisible}
+        aria-label={`${railVisible ? "收起" : "打开"}批注栏，${openCount} 条未解决`}
+        title={
+          aiHandledCount > 0 && pendingCount > 0
+            ? `${railVisible ? "收起" : "打开"}批注栏 · ${pendingCount} 条待处理 · ${aiHandledCount} 条 AI 已处理`
+            : aiHandledCount > 0
+              ? `${railVisible ? "收起" : "打开"}批注栏 · ${aiHandledCount} 条 AI 已处理待归档`
+              : `${railVisible ? "收起" : "打开"}批注栏 · ${openCount} 条未解决`
+        }
+      >
         <CommentIcon />
-        {openCount > 0 && <span className="ds-rail-badge">{openCount}</span>}
+        {openCount > 0 && (
+          <span className={`ds-rail-badge${pendingCount === 0 && aiHandledCount > 0 ? " ds-rail-badge-handled" : ""}`}>
+            {pendingCount > 0 ? pendingCount : aiHandledCount}
+          </span>
+        )}
       </button>
       {/* storage format and the raw source view live in one menu: rarely needed, never in the way */}
       <span className="ds-more">
@@ -1339,10 +1426,41 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             />
   ) : null;
 
+  const postReviewBar = postReviewPrompt && aiHandledCount > 0 && !review && !reviewState && (
+    <div className="ds-post-review-bar" role="status" aria-label="批注归档提示">
+      <span className="ds-post-review-text">
+        审阅已完成 · AI 已回复本轮 {aiHandledCount} 条批注
+      </span>
+      <span className="ds-spacer" />
+      <button
+        type="button"
+        className="ds-btn ds-btn-primary"
+        onClick={() => void batchResolve(partitioned.aiHandled.map((t) => t.id), "resolved")}
+      >
+        全部归档
+      </button>
+      <button
+        type="button"
+        className="ds-btn"
+        onClick={() => {
+          setRailPinned(true);
+          setAiHandledOpen(true);
+          setPostReviewPrompt(false);
+        }}
+      >
+        逐条查看
+      </button>
+      <button type="button" className="ds-btn" onClick={() => setPostReviewPrompt(false)}>
+        稍后
+      </button>
+    </div>
+  );
+
   return (
     <div className={["ds-studio", review ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
       {toolbar}
       {reviewBar}
+      {postReviewBar}
       {conflictBar}
       {error && (
         <div className="ds-rail-orphans" role="alert">
@@ -1470,6 +1588,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onResolve={async (threadId, status, note) => {
             await mutate(() => adapter.resolveComment({ workdir, file: file ?? "", threadId, status, resolutionNote: note }));
           }}
+          onBatchResolve={batchResolve}
+          showAiHandled={aiHandledOpen}
+          onShowAiHandledChange={setAiHandledOpen}
           onAddFileNote={async (body) => mutate(() => adapter.addComment({ workdir, file: file ?? "", scope: "file", body, author, role: "human" }))}
           onEditMessage={async (threadId, messageId, body) => {
             await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));

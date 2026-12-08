@@ -3,9 +3,133 @@
 
 /* The cards scroll independently below the header, even when their total height does not fit. */
 .ds-rail .ds-rail-scroll { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden; }
-.ds-rail .ds-rail-header { flex: 0 0 auto; max-height: 65%; overflow: auto; }
+.ds-rail .ds-rail-header { flex: 0 0 auto; max-height: 65%; overflow: hidden auto; }
 .ds-rail .ds-rail-header :is(.ds-rail-head, .ds-rail-orphans, .ds-card-compose, .ds-rail-empty) { position: static; }
-.ds-rail .ds-rail-orphans .ds-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ds-rail .ds-rail-orphans.ds-undo { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.ds-rail .ds-undo-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-rail .ds-rail-orphans .ds-btn { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ds-rail .ds-rail-archive-title { font-weight: 600; color: var(--dsw-alias-label-primary, #0f1115); padding-inline: 2px; }
+.ds-rail .ds-rail-archive-btn { color: var(--dsw-alias-label-secondary, #61666b); }
+
+/* Single-line collapsible orphan summary: never buries the cards below. */
+.ds-rail .ds-rail-orphan-details {
+  position: relative;
+  margin: 6px 8px 0;
+  font-size: 11.5px;
+  color: var(--ds-warn);
+  background: color-mix(in srgb, var(--ds-warn) 10%, var(--dsw-alias-bg-layer-2, #fff));
+  border: 1px solid color-mix(in srgb, var(--ds-warn) 36%, transparent);
+  border-radius: 8px;
+}
+.ds-rail .ds-rail-orphan-details summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.ds-rail .ds-rail-orphan-details summary::-webkit-details-marker { display: none; }
+.ds-rail .ds-rail-orphan-summary-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-rail .ds-rail-orphan-caret { flex: none; opacity: 0.75; }
+.ds-rail .ds-rail-orphan-details[open] .ds-rail-orphan-caret { transform: rotate(180deg); }
+.ds-rail .ds-rail-orphan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 4px 6px 6px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-warn) 22%, transparent);
+}
+.ds-rail .ds-rail-orphan-item {
+  width: 100%;
+  text-align: left;
+  padding: 3px 6px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-rail .ds-rail-orphan-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+}
+.ds-rail .ds-rail-orphan-actions .ds-btn { padding: 2px 8px; font-size: 11px; color: var(--dsw-alias-label-secondary, #61666b); }
+
+/* Calm collapsible strip for AI-replied open threads (Scheme A). */
+.ds-rail .ds-rail-handled {
+  margin: 6px 8px 0;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--ds-success, #16a34a) 26%, var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)));
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 6%, var(--dsw-alias-bg-layer-2, #fff));
+  overflow: hidden;
+}
+.ds-rail .ds-rail-handled-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 8px;
+  min-height: 30px;
+  box-sizing: border-box;
+}
+.ds-rail .ds-rail-handled-toggle {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f1115);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: left;
+}
+.ds-rail .ds-rail-handled-check {
+  color: var(--ds-success, #16a34a);
+  font-weight: 700;
+  flex: none;
+}
+.ds-rail .ds-rail-handled-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-rail .ds-rail-handled-caret { color: var(--dsw-alias-label-tertiary, #81858c); flex: none; }
+.ds-rail .ds-rail-handled-archive {
+  flex: none;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ds-success, #16a34a);
+  border: 1px solid color-mix(in srgb, var(--ds-success, #16a34a) 35%, transparent);
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 10%, transparent);
+}
+.ds-rail .ds-rail-handled-archive:hover {
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 18%, transparent);
+}
+.ds-rail .ds-rail-handled-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px 6px 6px;
+  border-top: 1px solid color-mix(in srgb, var(--ds-success, #16a34a) 16%, transparent);
+}
+.ds-rail .ds-rail-handled-list.ds-rail-handled-list-tall { max-height: min(420px, 52vh); }
+.ds-rail .ds-rail-handled-list .ds-card { position: relative; inset: auto; }
+.ds-rail .ds-card.ds-card-handled { border-inline-start: 2px solid color-mix(in srgb, var(--ds-success, #16a34a) 65%, transparent); }
+.ds-rail .ds-card-badge-handled {
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 14%, transparent);
+  color: var(--ds-success, #16a34a);
+}
+.ds-rail .ds-rail-footer-select-btns { display: inline-flex; align-items: center; gap: 4px; }
 .ds-rail .ds-rail-card-scroll { flex: 1 1 auto; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
 .ds-rail .ds-rail-cards { position: relative; min-height: 0; pointer-events: none; }
 .ds-rail .ds-rail-cards .ds-card { position: absolute; left: 6px; right: 6px; pointer-events: auto; }
