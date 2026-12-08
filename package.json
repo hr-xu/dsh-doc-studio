@@ -1,6 +1,6 @@
 {
   "name": "dsh-doc-studio",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": false,
   "description": "DS Harness native plugin: local Markdown & LaTeX review/edit studio (left chat, right document).",
   "type": "module",
