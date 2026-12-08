@@ -15,7 +15,7 @@ import { RangeSetBuilder, StateEffect, StateField, type EditorState, type Extens
 import MarkdownIt from "markdown-it";
 import { buildDomSourceMap, domRangeOf, sourceRangeForSelection } from "../dom-source-map.js";
 import { widgetCommentRanges, commentsField, commentsHandlers, setCommentsEffect, setActiveCommentEffect, type CommentEntry } from "./comments.js";
-import { marksField, marksHandlers, setMarksEffect, setMarksVisibleEffect, setActiveMarkEffect, type MarkEntry } from "./marks.js";
+import { marksField, marksHandlers, setMarksEffect, setMarksVisibleEffect, setMarksVisibleKindsEffect, setActiveMarkEffect, type MarkEntry } from "./marks.js";
 
 /** Local renderer for table widgets (avoids a cycle with the Read view). */
 const tableMd = new MarkdownIt({ html: false, linkify: false });
@@ -231,10 +231,21 @@ export function buildLivePreview(state: EditorState): DecorationSet {
   const math = scanMath(text, 0, doc.length, "md");
   const inMath = (from: number, to: number) => math.some((m) => from < m.to && to > m.from);
   const nodeTouched = (node: { from: number; to: number }) => touched(sel, node.from, node.to);
+  const headingLines = new Set<number>();
 
   syntaxTree(state).iterate({
     enter(node) {
       const name = node.type.name;
+      const headingMatch = /^(?:ATX|Setext)Heading([1-4])$/.exec(name);
+      if (headingMatch) {
+        const level = headingMatch[1]!;
+        const line = doc.lineAt(node.from);
+        if (!headingLines.has(line.number)) {
+          headingLines.add(line.number);
+          builder.add(line.from, line.from, Decoration.line({ attributes: { class: `ds-cm-h${level}`, "data-heading-level": `H${level}` } }));
+        }
+        return true;
+      }
       if (HIDDEN_MARKS.has(name)) {
         const isHeader = name === "HeaderMark";
         const parent = node.node.parent;
@@ -293,7 +304,9 @@ export function buildLivePreview(state: EditorState): DecorationSet {
           const comments = state.field(commentsField, false);
           const marks = comments?.entries.filter(mark => mark.from < lastLine.to && mark.to > firstLine.from) ?? [];
           const markState = state.field(marksField, false);
-          const highlights = markState?.visible ? markState.entries.filter(mark => mark.to > mark.from && mark.from < lastLine.to && mark.to > firstLine.from) : [];
+          const highlights = markState?.visible
+            ? markState.entries.filter(mark => mark.to > mark.from && markState.visibleKinds.has(mark.kind) && mark.from < lastLine.to && mark.to > firstLine.from)
+            : [];
           builder.add(firstLine.from, lastLine.to, Decoration.replace({ widget: new TableWidget(markdown, firstLine.number - 1, marks, comments?.active ?? null, highlights, markState?.active ?? null), block: true }));
         }
         return false;
@@ -366,7 +379,7 @@ export const livePreviewField = StateField.define<DecorationSet>({
   update(value, tr) {
     const unfrozen = tr.effects.some((e) => e.is(setLivePreviewFrozenEffect) && !e.value);
     const metaChanged = tr.effects.some((e) =>
-      e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setActiveMarkEffect),
+      e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setMarksVisibleKindsEffect) || e.is(setActiveMarkEffect),
     );
     if (tr.docChanged || metaChanged || unfrozen || syntaxTree(tr.startState) !== syntaxTree(tr.state)) return buildLivePreview(tr.state);
     if (tr.selection) {

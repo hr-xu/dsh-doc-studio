@@ -9,11 +9,12 @@
   --ds-content-max: 86ch;
   --ds-rail-width: 272px;
   --ds-gap: 12px;
-  --ds-marker: #f4c430;
-  --ds-marker-edge: #ba820e;
-  --ds-comment-bg: color-mix(in srgb, var(--ds-marker) 30%, transparent);
-  --ds-comment-bg-active: color-mix(in srgb, var(--ds-marker) 52%, transparent);
-  --ds-comment-resolved-bg: color-mix(in srgb, var(--dsw-alias-label-tertiary, #8a8f98) 14%, transparent);
+  --ds-marker: #d97706;
+  --ds-marker-edge: #b45309;
+  --ds-comment-bg: color-mix(in srgb, var(--ds-marker) 10%, transparent);
+  --ds-comment-bg-hover: color-mix(in srgb, var(--ds-marker) 18%, transparent);
+  --ds-comment-bg-active: color-mix(in srgb, var(--ds-marker) 26%, transparent);
+  --ds-comment-resolved-bg: color-mix(in srgb, var(--dsw-alias-label-tertiary, #8a8f98) 7%, transparent);
   --ds-accent: var(--dsw-alias-link, #4176e6);
   --ds-danger: var(--dsw-alias-state-error-primary, #ec1313);
   --ds-success: var(--dsw-alias-state-success-primary, #16a34a);
@@ -70,6 +71,29 @@
   color: var(--dsw-alias-label-primary, #0f1115);
 }
 .ds-studio .cm-line:has(.ds-md-heading) { font-size: 1.32em; }
+.ds-studio .cm-line.ds-cm-h1 { font-size: 1.56em; line-height: 1.32; padding-top: 0.68em; padding-bottom: 0.2em; }
+.ds-studio .cm-line.ds-cm-h2 { font-size: 1.32em; line-height: 1.36; padding-top: 0.56em; padding-bottom: 0.14em; }
+.ds-studio .cm-line.ds-cm-h3 { font-size: 1.15em; line-height: 1.4; padding-top: 0.44em; padding-bottom: 0.1em; }
+.ds-studio .cm-line.ds-cm-h4 { font-size: 1.04em; line-height: 1.45; padding-top: 0.32em; padding-bottom: 0.06em; }
+.ds-studio .cm-line.ds-cm-h1:first-child,
+.ds-studio .cm-line.ds-cm-h2:first-child { padding-top: 0.12em; }
+.ds-studio .cm-line[data-heading-level] { position: relative; }
+.ds-studio .cm-line[data-heading-level]::before {
+  content: attr(data-heading-level);
+  position: absolute;
+  left: -24px;
+  bottom: 0.36em;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  opacity: 0.36;
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, monospace));
+  transition: opacity 120ms ease;
+}
+.ds-studio .cm-line[data-heading-level]:hover::before { opacity: 0.72; }
 .ds-readonly h1 { font-size: 1.6em; }
 .ds-readonly h2 { font-size: 1.32em; }
 .ds-readonly h3 { font-size: 1.14em; }
@@ -155,16 +179,17 @@
 
 /* ---------- Comment marks ---------- */
 .ds-comment-mark {
-  border-bottom: 1px solid color-mix(in srgb, var(--ds-marker-edge) 55%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--ds-marker-edge) 55%, transparent);
   background-color: var(--ds-comment-bg);
   border-radius: 3px 3px 0 0;
   cursor: pointer;
-  transition: background-color 0.12s;
+  transition: background-color 0.12s, border-color 0.12s;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
+.ds-comment-mark:hover { background-color: var(--ds-comment-bg-hover); }
 .ds-comment-mark.ds-comment-active { background-color: var(--ds-comment-bg-active); border-bottom: 2px solid var(--ds-marker-edge); }
-.ds-comment-mark.ds-comment-resolved { background-color: var(--ds-comment-resolved-bg); border-bottom-style: dotted; }
+.ds-comment-mark.ds-comment-resolved { background-color: var(--ds-comment-resolved-bg); border-bottom: 1px dotted color-mix(in srgb, var(--dsw-alias-label-tertiary, #8a8f98) 55%, transparent); }
 .ds-comment-add { font-family: inherit; }
 
 /* ---------- Toolbar ---------- */
@@ -802,13 +827,19 @@ select.ds-toolbar-file,
 .ds-studio .ds-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, CanvasText); }
 .ds-studio .ds-review-bar { background: var(--dsw-alias-bg-base, Canvas); }
 .ds-studio .cm-insertedText .ds-comment-mark, .ds-studio .cm-deletedText .ds-comment-mark { background: transparent; box-shadow: inset 2px 0 var(--ds-marker-edge); }
-body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-marker-edge: #efbd4e; --ds-comment-bg-active: color-mix(in srgb, var(--ds-marker) 35%, transparent); }
+body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio {
+  --ds-marker: #f59e0b;
+  --ds-marker-edge: #f59e0b;
+  --ds-comment-bg: color-mix(in srgb, var(--ds-marker) 14%, transparent);
+  --ds-comment-bg-hover: color-mix(in srgb, var(--ds-marker) 22%, transparent);
+  --ds-comment-bg-active: color-mix(in srgb, var(--ds-marker) 32%, transparent);
+}
 
 
 /* ---------- M4: highlighter marks (荧光笔) ---------- */
 /* Shape encodes strength, colour the kind: keep = solid underline, like = highlighter, note = dotted underline. */
-.ds-studio { --ds-mark-keep: var(--ds-success, #16a34a); --ds-mark-like: #e8c23a; --ds-mark-note: var(--ds-accent, #4176e6); }
-body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-mark-keep: #4cc27a; --ds-mark-like: #cfb034; --ds-mark-note: #7aa6ff; }
+.ds-studio { --ds-mark-keep: var(--ds-success, #16a34a); --ds-mark-like: #f2d04e; --ds-mark-note: var(--ds-accent, #4176e6); }
+body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-mark-keep: #4cc27a; --ds-mark-like: #d9ba3c; --ds-mark-note: #7aa6ff; }
 .ds-mark { cursor: pointer; border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; transition: background-color 0.12s, box-shadow 0.12s; }
 .ds-mark-keep {
   text-decoration: underline;
@@ -840,11 +871,22 @@ body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-m
   border-radius: 999px; padding: 1px 8px 1px 6px;
   background: transparent; color: var(--dsw-alias-label-secondary, #61666b);
   font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap;
+  transition: opacity 0.12s, background-color 0.12s, border-color 0.12s;
 }
 .ds-mark-chip:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); }
+.ds-mark-chip.ds-mark-chip-off { opacity: 0.42; border-style: dashed; }
+.ds-mark-chip.ds-mark-chip-reset { padding-inline: 8px; color: var(--ds-accent, #4176e6); }
 .ds-mark-orphans { position: relative; font-size: 11.5px; }
 .ds-mark-orphans summary { cursor: pointer; white-space: nowrap; }
-.ds-mark-orphan-list { position: absolute; z-index: 30; right: 0; padding: 6px; width: max-content; max-width: 240px; background: var(--dsw-alias-bg-layer-2, #fff); border: 1px solid var(--dsw-alias-border-l3, #ddd); border-radius: 8px; }
+.ds-mark-orphan-list {
+  position: absolute; z-index: 30; right: 0; padding: 6px; width: max-content; max-width: 240px;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 92%, transparent);
+  backdrop-filter: blur(14px) saturate(1.25); -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  box-shadow: var(--dsw-elevation-panel, 0 8px 24px rgba(0, 0, 0, 0.12));
+  animation: ds-float-in 120ms ease-out;
+}
 .ds-mark-orphan-list button { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-import-marks { display: flex; gap: 4px; align-items: center; max-width: 220px; padding: 2px 4px; }
 .ds-import-marks select { flex: 1; min-width: 0; max-width: 100%; font: inherit; font-size: 12px; border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12)); border-radius: 6px; padding: 2px 6px; background: var(--dsw-alias-bg-layer-2, #fff); color: inherit; }
@@ -891,3 +933,46 @@ body[data-ds-dark-theme] .ds-studio, .ds-theme-fallback-dark .ds-studio { --ds-m
 .ds-markcard-error { font-size: 12px; color: var(--ds-danger, #ec1313); }
 .ds-markcard-actions { display: flex; align-items: center; gap: 6px; }
 .ds-btn.ds-btn-danger { color: var(--ds-danger, #ec1313); }
+
+/* ---------- Unified frosted floating surfaces ---------- */
+@keyframes ds-float-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.ds-studio .ds-capsule,
+.ds-context-menu,
+.ds-studio .ds-popover,
+.ds-studio .ds-cmdk,
+.ds-studio .ds-markcard {
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 92%, transparent);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  animation: ds-float-in 120ms ease-out;
+}
+.ds-studio .ds-capsule {
+  border-radius: 10px;
+  padding: 3px;
+  box-shadow: var(--dsw-elevation-panel, 0 8px 24px rgba(0, 0, 0, 0.12));
+}
+.ds-context-menu {
+  border-radius: 10px;
+  box-shadow: var(--dsw-elevation-panel, 0 10px 28px rgba(0, 0, 0, 0.14));
+}
+.ds-studio .ds-popover {
+  border-radius: 12px;
+  box-shadow: var(--dsw-elevation-panel, 0 10px 28px rgba(0, 0, 0, 0.14));
+}
+.ds-studio .ds-cmdk,
+.ds-studio .ds-markcard {
+  border-radius: 14px;
+  box-shadow: var(--dsw-elevation-prominent, 0 16px 44px rgba(0, 0, 0, 0.18));
+}
+@media (prefers-reduced-motion: reduce) {
+  .ds-studio .ds-capsule,
+  .ds-context-menu,
+  .ds-studio .ds-popover,
+  .ds-studio .ds-cmdk,
+  .ds-studio .ds-markcard,
+  .ds-studio .ds-mark-orphan-list { animation: none; }
+}

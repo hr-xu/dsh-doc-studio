@@ -130,7 +130,7 @@
 /* Comment cards: white surface, one hairline, a colored edge only for the active one */
 .ds-card,
 .ds-draft-card { background: var(--dsw-alias-bg-layer-1, #fff); border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); border-left: 2px solid transparent; box-shadow: none; border-radius: 10px; padding: 8px 10px; }
-.ds-card.ds-card-active { border-left-color: rgb(214 142 0); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08); }
+.ds-card.ds-card-active { border-left-color: var(--ds-marker-edge, #b45309); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08); }
 .ds-card.ds-card-resolved { opacity: 0.85; }
 .ds-card-quote { background: transparent; border-left: 2px solid var(--ds-marker-edge); border-radius: 6px; font-style: normal; color: var(--dsw-alias-label-primary, #0f1115); }
 .ds-card-actions .ds-btn { border: 0; }

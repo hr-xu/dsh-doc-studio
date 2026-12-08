@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
-import { marksField, marksExtension, setMarksEffect, setMarksVisibleEffect, type MarkEntry } from "../src/extensions/marks.js";
+import { marksField, marksExtension, setMarksEffect, setMarksVisibleEffect, setMarksVisibleKindsEffect, type MarkEntry } from "../src/extensions/marks.js";
 import { marksForPrompt } from "../src/extensions/cmd-k.js";
 import { buildPointer, buildPointerPrompt } from "../src/pointer.js";
 import type { Mark } from "../src/types.js";
@@ -63,6 +63,10 @@ describe("marksForPrompt", () => {
     const hidden = state.update({ effects: setMarksVisibleEffect.of(false) }).state;
     expect(decos(hidden)).toEqual([]);
     expect(marksForPrompt(hidden, DOC, 0, DOC.length, 35, 50)).toEqual(marksForPrompt(state, DOC, 0, DOC.length, 35, 50));
+    // per-kind filter hides only deselected kinds visually, while keeping all kinds in AI prompts
+    const onlyNote = state.update({ effects: setMarksVisibleKindsEffect.of(["note"]) }).state;
+    expect(decos(onlyNote).map((d) => d.id)).toEqual(["n"]);
+    expect(marksForPrompt(onlyNote, DOC, 0, DOC.length, 35, 50)).toEqual(marksForPrompt(state, DOC, 0, DOC.length, 35, 50));
     // only marks overlapping the context window go out
     expect(marksForPrompt(state, DOC, 0, 20, 0, 5).map((m) => m.quote)).toEqual(["Intro"]);
   });

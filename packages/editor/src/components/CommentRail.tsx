@@ -196,7 +196,16 @@ export function CommentRail(props: CommentRailProps) {
     return () => observer.disconnect();
   }, []);
 
-  const orderedThreads = useMemo(() => [...threads].sort((a, b) => (a.resolvedRange?.from ?? -1) - (b.resolvedRange?.from ?? -1)), [threads]);
+  const orderedThreads = useMemo(
+    () =>
+      [...threads].sort((a, b) => {
+        const rank = (t: CommentThread) => (t.orphaned ? 2 : t.scope === "file" ? 1 : 0);
+        const dr = rank(a) - rank(b);
+        if (dr !== 0) return dr;
+        return (a.resolvedRange?.from ?? Number.MAX_SAFE_INTEGER) - (b.resolvedRange?.from ?? Number.MAX_SAFE_INTEGER);
+      }),
+    [threads],
+  );
   const draftCardId = props.draft ? DRAFT_CARD_ID : null;
   const focusedId = draftCardId ?? activeId;
   const topBoundary = headHeight + 6;
@@ -240,9 +249,21 @@ export function CommentRail(props: CommentRailProps) {
   }, [viewMode, focusedId]);
 
   const orphans = threads.filter((t) => t.orphaned);
-  const openThreads = threads.filter((t) => t.status === "open");
+  const openThreads = orderedThreads.filter((t) => t.status === "open");
   const selected = openThreads.filter((t) => checked.has(t.id));
   const target = multiSelect ? selected : openThreads;
+  const activeOpenIndex = activeId ? openThreads.findIndex((t) => t.id === activeId) : -1;
+
+  const stepOpen = (delta: -1 | 1) => {
+    if (openThreads.length === 0) return;
+    const nextIndex = activeOpenIndex < 0
+      ? (delta > 0 ? 0 : openThreads.length - 1)
+      : (activeOpenIndex + delta + openThreads.length) % openThreads.length;
+    const next = openThreads[nextIndex];
+    if (!next) return;
+    if (!next.resolvedRange && viewMode !== "all") setMode("all");
+    props.onSelect(next.id);
+  };
 
   const run = async (key: string, fn: () => Promise<void> | void) => {
     setBusy(key);
@@ -288,7 +309,18 @@ export function CommentRail(props: CommentRailProps) {
   };
 
   return (
-    <aside ref={asideRef} className={["ds-rail", viewMode === "all" && "ds-rail-list", props.className].filter(Boolean).join(" ")} aria-label="批注">
+    <aside
+      ref={asideRef}
+      className={["ds-rail", viewMode === "all" && "ds-rail-list", props.className].filter(Boolean).join(" ")}
+      aria-label="批注"
+      onKeyDown={(e) => {
+        if (!e.altKey || e.metaKey || e.ctrlKey) return;
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "TEXTAREA" || tag === "INPUT") return;
+        if (e.key === "]") { e.preventDefault(); stepOpen(1); }
+        else if (e.key === "[") { e.preventDefault(); stepOpen(-1); }
+      }}
+    >
       <div className="ds-rail-scroll">
         <div className="ds-rail-header" ref={headRef}>
         <div className="ds-rail-head">
@@ -300,39 +332,34 @@ export function CommentRail(props: CommentRailProps) {
               列表
             </button>
           </span>}
+          {openThreads.length > 0 && (
+            <span className="ds-rail-nav" role="group" aria-label="未解决批注导航">
+              <button type="button" className="ds-btn ds-icon-btn" aria-label="上一条未解决批注" title="上一条未解决批注 (⌥[)" onClick={() => stepOpen(-1)}>
+                ‹
+              </button>
+              <span className="ds-rail-nav-count">
+                {activeOpenIndex >= 0 ? `${activeOpenIndex + 1}/${openThreads.length}` : `${openThreads.length}`}
+              </span>
+              <button type="button" className="ds-btn ds-icon-btn" aria-label="下一条未解决批注" title="下一条未解决批注 (⌥])" onClick={() => stepOpen(1)}>
+                ›
+              </button>
+            </span>
+          )}
           <span className="ds-spacer" />
+          <button type="button" className="ds-btn" onClick={() => { setFileDraftOpen(true); setFileDraftError(null); }} aria-expanded={fileDraftOpen} title="对整篇文档写一条意见">
+            整篇
+          </button>
           {openThreads.length > 0 && !multiSelect && (
             <button type="button" className="ds-btn" onClick={() => setMultiSelect(true)} title="挑选几条再发给对话">
               多选
             </button>
           )}
           {multiSelect && (
-            <button type="button" className="ds-btn" onClick={() => { setMultiSelect(false); setChecked(new Set()); }}>
+            <button type="button" className="ds-btn ds-on" onClick={() => { setMultiSelect(false); setChecked(new Set()); }}>
               取消多选
             </button>
           )}
-          <button type="button" className="ds-btn" onClick={() => { setFileDraftOpen(true); setFileDraftError(null); }} aria-expanded={fileDraftOpen} title="对整篇文档写一条意见">
-            整篇批注
-          </button>
-          {target.length > 0 && (
-            <>
-            <button type="button" className="ds-btn" onClick={() => compose("suggest")} title={multiSelect ? "让 AI 根据勾选的批注生成逐处可审的修改建议" : "让 AI 根据全部待处理批注生成修改建议"}>
-              生成修改建议
-            </button>
-            <button type="button" className="ds-btn ds-btn-primary" onClick={() => compose("discuss")} title={multiSelect ? "把勾选的批注发给左侧对话" : "把全部待处理批注发给左侧对话"}>
-              与 AI 讨论{multiSelect ? `这 ${selected.length} 条` : `这 ${openThreads.length} 条`}
-            </button>
-            </>
-          )}
         </div>
-        {multiSelect && (
-          <div className="ds-card-compose">
-            <span>勾选要讨论的批注（已选 {selected.length}）</span>
-            <button type="button" className="ds-btn" onClick={() => setChecked(new Set(openThreads.map((t) => t.id)))}>
-              全选
-            </button>
-          </div>
-        )}
         {undo && (
           <div className="ds-rail-orphans ds-undo" role="status">
             {undo.label}
@@ -413,6 +440,38 @@ export function CommentRail(props: CommentRailProps) {
             </div>
           )}
         </div>
+        {(openThreads.length > 0 || multiSelect) && (
+          <div className="ds-rail-footer" role="region" aria-label="批注操作">
+            {multiSelect && (
+              <div className="ds-rail-footer-select">
+                <span>已选 {selected.length} / {openThreads.length} 条</span>
+                <button type="button" className="ds-btn" onClick={() => setChecked(new Set(openThreads.map((t) => t.id)))}>
+                  全选
+                </button>
+              </div>
+            )}
+            <div className="ds-rail-footer-actions">
+              <button
+                type="button"
+                className="ds-btn"
+                disabled={target.length === 0}
+                onClick={() => compose("suggest")}
+                title={multiSelect ? "让 AI 根据勾选的批注生成逐处可审的修改建议" : "让 AI 根据全部待处理批注生成修改建议"}
+              >
+                修改建议
+              </button>
+              <button
+                type="button"
+                className="ds-btn ds-btn-primary"
+                disabled={target.length === 0}
+                onClick={() => compose("discuss")}
+                title={multiSelect ? "把勾选的批注发给左侧对话" : "把全部待处理批注发给左侧对话"}
+              >
+                与 AI 讨论{multiSelect ? `这 ${selected.length} 条` : `这 ${openThreads.length} 条`}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </aside>
   );
@@ -442,6 +501,8 @@ export function CommentRail(props: CommentRailProps) {
     const summary = excerptOf(thread.messages[0]?.body ?? "") || excerptOf(thread.anchor?.exact ?? "") || "批注";
     const location = thread.scope === "file" ? "整篇" : thread.resolvedRange ? `第 ${thread.resolvedRange.startLine} 行` : "原文已变化";
     const isFile = thread.scope === "file";
+    const hasDraft = (replyDrafts[thread.id]?.trim().length ?? 0) > 0;
+    const msgCount = thread.messages.length;
     return (
       <div
         key={thread.id}
@@ -476,15 +537,25 @@ export function CommentRail(props: CommentRailProps) {
           )}
           <button type="button" className="ds-card-summary" aria-expanded={isActive} title={`${location} · ${summary}`} onClick={() => props.onSelect(isActive ? null : thread.id)}>
             <span className="ds-card-summary-location">{location}</span>
-            <span className="ds-card-summary-text">{summary}</span>
-            <span aria-hidden="true">{isActive ? "▾" : "›"}</span>
+            {isActive ? (
+              <>
+                {thread.status === "resolved" && <span className="ds-card-badge">已解决</span>}
+                <span className="ds-spacer" />
+              </>
+            ) : (
+              <>
+                <span className="ds-card-summary-text">{summary}</span>
+                {hasDraft && <span className="ds-card-badge ds-card-badge-draft" title="有未发送的回复草稿">草稿</span>}
+                {msgCount > 1 && <span className="ds-card-badge" title={`共 ${msgCount} 条讨论`}>{msgCount}</span>}
+              </>
+            )}
+            <span className="ds-card-summary-chevron" aria-hidden="true">{isActive ? "▴" : "›"}</span>
           </button>
         </div>
         {isActive && (
           <div className="ds-card-detail">
             <div className="ds-card-quote" title={thread.anchor?.exact}>
-              {isFile ? <span className="ds-card-tag">整篇</span> : <span className="ds-card-tag">{thread.resolvedRange ? `第 ${thread.resolvedRange.startLine} 行` : "原文已变化"}</span>}
-              {isFile ? "这篇文档" : `“${excerptOf(thread.anchor?.exact ?? "", 90)}”`}
+              {isFile ? "针对整篇文档" : `“${excerptOf(thread.anchor?.exact ?? "", 90)}”`}
             </div>
             {thread.messages.map((m) => {
               const mine = m.role === "human" && m.author === props.author;
@@ -565,7 +636,22 @@ export function CommentRail(props: CommentRailProps) {
               >
                 回复
               </button>
-              <button type="button" className="ds-btn" disabled={busy === thread.id} onClick={() => void run(thread.id, () => props.onResolve(thread.id, thread.status === "open" ? "resolved" : "open"))}>
+              <button
+                type="button"
+                className="ds-btn"
+                disabled={busy === thread.id}
+                onClick={() =>
+                  void run(thread.id, async () => {
+                    const nextStatus = thread.status === "open" ? "resolved" : "open";
+                    await props.onResolve(thread.id, nextStatus);
+                    if (nextStatus === "resolved" && isActive) {
+                      const remaining = openThreads.filter((t) => t.id !== thread.id);
+                      const next = remaining[Math.min(Math.max(0, activeOpenIndex), remaining.length - 1)] ?? null;
+                      props.onSelect(next?.id ?? null);
+                    }
+                  })
+                }
+              >
                 {thread.status === "open" ? "解决" : "重开"}
               </button>
               {props.onDeleteThread && (

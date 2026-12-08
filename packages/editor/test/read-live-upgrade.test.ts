@@ -163,6 +163,12 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     const caret = frozen
       .update({ selection: { anchor: textStart }, effects: setLivePreviewFrozenEffect.of(false) }).state;
     expect(isHiddenAt(caret, h2LineStart)).toBe(false);
+
+    // 5. Heading lines receive level-specific line classes and margin level badges
+    const h1LineDeco = decorationsOf(away).find((d) => d.from === 0 && d.to === 0 && d.deco.spec.attributes?.class === "ds-cm-h1");
+    const h2LineDeco = decorationsOf(away).find((d) => d.from === h2LineStart && d.to === h2LineStart && d.deco.spec.attributes?.class === "ds-cm-h2");
+    expect(h1LineDeco?.deco.spec.attributes?.["data-heading-level"]).toBe("H1");
+    expect(h2LineDeco?.deco.spec.attributes?.["data-heading-level"]).toBe("H2");
   });
 
   it("unfold state is a pure function of the state (no ViewPlugin provides block widgets)", () => {

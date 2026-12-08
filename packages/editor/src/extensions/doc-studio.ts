@@ -43,7 +43,7 @@ export const studioTheme = EditorView.theme({
     lineHeight: "var(--ds-line-height, 1.78)",
     overflow: "auto",
   },
-  ".cm-content": { padding: "var(--ds-content-padding, 16px 8px 40vh 20px)", caretColor: "var(--dsw-alias-brand-primary, #1f2328)" },
+  ".cm-content": { padding: "var(--ds-content-padding, 16px 10px 40vh 30px)", caretColor: "var(--dsw-alias-brand-primary, #1f2328)" },
   ".cm-line": { padding: "0 4px" },
   ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
     backgroundColor: "var(--dsw-alias-bg-document-selection, rgba(59,130,246,.28))",

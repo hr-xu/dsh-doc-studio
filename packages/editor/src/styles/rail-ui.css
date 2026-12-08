@@ -12,20 +12,71 @@
 
 /* Floating header above the cards (cards whose anchor is under it are pushed just below). */
 .ds-rail .ds-rail-head {
-  min-height: 34px;
-  padding: 4px 8px;
+  min-height: 36px;
+  padding: 5px 8px;
   gap: 4px;
   background: color-mix(in srgb, var(--dsw-alias-bg-base, Canvas) 92%, transparent);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.04));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.05));
   font-size: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   white-space: nowrap;
 }
-.ds-rail .ds-rail-head .ds-btn { padding: 2px 8px; font-size: 12px; }
+.ds-rail .ds-rail-head .ds-btn { padding: 2px 7px; font-size: 11.5px; }
+.ds-rail .ds-rail-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px 2px;
+  border-radius: 7px;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.05));
+}
+.ds-rail .ds-rail-nav .ds-icon-btn { padding: 0 5px; font-size: 13px; line-height: 20px; border-radius: 5px; }
+.ds-rail .ds-rail-nav-count {
+  padding: 0 3px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
 .ds-rail-count { color: var(--dsw-alias-label-secondary, #61666b); overflow: hidden; text-overflow: ellipsis; }
 .ds-btn.ds-rail-mode.ds-on { background: var(--dsw-alias-bg-layer-3, rgba(0, 0, 0, 0.06)); }
+
+/* Sticky bottom CTA bar so primary AI actions never crowd the top controls. */
+.ds-rail .ds-rail-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+  background: color-mix(in srgb, var(--dsw-alias-bg-base, Canvas) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.ds-rail .ds-rail-footer-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.ds-rail .ds-rail-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ds-rail .ds-rail-footer-actions .ds-btn {
+  padding: 5px 9px;
+  font-size: 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+}
+.ds-rail .ds-rail-footer-actions .ds-btn-primary {
+  flex: 1;
+  border-color: transparent;
+  font-weight: 500;
+  text-align: center;
+}
 
 /* Cards move with the text; no fade-in animation that would lag behind fast scrolling. */
 .ds-rail .ds-rail-cards .ds-card { transition: none; }
@@ -33,7 +84,7 @@
 .ds-rail .ds-card.ds-card-active { border-inline-start: 2px solid var(--ds-marker-edge); box-shadow: var(--dsw-elevation-soft); }
 
 /* "全部批注": an independently scrollable, flow-layout list. */
-.ds-rail .ds-rail-list-items { display: flex; flex-direction: column; gap: 8px; padding: 8px 6px 24px; }
+.ds-rail .ds-rail-list-items { display: flex; flex-direction: column; gap: 6px; padding: 8px 6px 20px; }
 .ds-rail .ds-rail-list-items .ds-card { position: relative; inset: auto; }
 
 /* The narrow overlay uses the same flowing list and stays inside the pane. */
@@ -56,11 +107,27 @@
   text-align: start;
   cursor: pointer;
 }
-.ds-card-active .ds-card-summary { padding-inline: 0; }
+.ds-card-active .ds-card-summary { padding: 0 0 4px; border-radius: 6px; }
 .ds-card-summary:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)); }
+.ds-card-active .ds-card-summary:hover { background: transparent; }
 .ds-card-summary:focus-visible { outline: 2px solid var(--ds-accent, #4176e6); outline-offset: -2px; }
-.ds-card-summary-location { flex: none; color: var(--dsw-alias-label-secondary, #61666b); font-size: 11px; }
+.ds-card-summary-location { flex: none; color: var(--dsw-alias-label-secondary, #61666b); font-size: 11px; font-variant-numeric: tabular-nums; }
 .ds-card-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ds-card-detail { margin-top: 4px; }
+.ds-card-summary-chevron { flex: none; color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; }
+.ds-card-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  background: var(--dsw-alias-appearance-selected-fill, rgba(0, 0, 0, 0.06));
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.ds-card-badge-draft {
+  background: color-mix(in srgb, var(--ds-accent, #4176e6) 14%, transparent);
+  color: var(--ds-accent, #4176e6);
+}
+.ds-card-detail { margin-top: 2px; }
 .ds-card-detail .ds-card-compose { position: static; flex-wrap: wrap; margin-inline: 0; }
 .ds-card-detail .ds-card-compose textarea { flex: 1 1 100%; min-width: 0; box-sizing: border-box; }

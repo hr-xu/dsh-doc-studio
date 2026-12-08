@@ -12,7 +12,7 @@ import { buildAnchor, resolveMark, resolveThreads } from "../anchor.js";
 import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
 import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
 import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
-import { setActiveMarkEffect, setMarksEffect, setMarksVisibleEffect, type MarkEntry, type MarkTarget } from "../extensions/marks.js";
+import { setActiveMarkEffect, setMarksEffect, setMarksVisibleKindsEffect, type MarkEntry, type MarkTarget } from "../extensions/marks.js";
 import { CommentDraftController, type DraftSnapshot, type PendingDraft } from "../comment-draft.js";
 import { proposedDocument } from "../thread-suggestion.js";
 import { buildPointer } from "../pointer.js";
@@ -156,8 +156,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [storageMode, setStorage] = useState<StorageMode>("sidecar");
   const [threads, setThreads] = useState<CommentThread[]>([]);
   const [marks, setMarks] = useState<Mark[]>([]);
-  /** False hides every highlighter mark (the marks themselves stay). */
-  const [marksShown, setMarksShown] = useState(true);
+  /** Per-kind visual visibility for highlighter marks (the marks themselves always stay available to AI). */
+  const [visibleMarkKinds, setVisibleMarkKinds] = useState<Record<MarkKind, boolean>>({ keep: true, like: true, note: true });
   /** The kind picker / mark card: `{ target }` creates a mark, `{ markId }` edits one. */
   const [markPop, setMarkPop] = useState<{ target?: MarkTarget; markId?: string; top: number } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -966,10 +966,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const activeThread = threads.find((t) => t.id === activeId);
   reviewStateRef.current = reviewState;
 
-  // highlighter marks: follow the "shown" switch and the open card
+  const activeMarkKinds = useMemo(
+    () => MARK_KINDS.filter((k) => visibleMarkKinds[k]),
+    [visibleMarkKinds],
+  );
+  const allMarksVisible = activeMarkKinds.length === MARK_KINDS.length;
+
+  // highlighter marks: follow the per-kind visibility switches and the open card
   useEffect(() => {
-    editor.current?.view.dispatch({ effects: setMarksVisibleEffect.of(marksShown) });
-  }, [marksShown, adapter, workdir]);
+    editor.current?.view.dispatch({ effects: setMarksVisibleKindsEffect.of(activeMarkKinds) });
+  }, [activeMarkKinds, adapter, workdir]);
   useEffect(() => {
     editor.current?.view.dispatch({ effects: setActiveMarkEffect.of(markPop?.markId ?? null) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1030,13 +1036,33 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   ) : null;
 
   const markLegend = (
-    <span className={`ds-mark-legend${marksShown ? "" : " ds-mark-legend-off"}`} role="group" aria-label="荧光笔标记">
-      {MARK_KINDS.map((k) => (
-        <button key={k} type="button" className={`ds-mark-chip ds-mark-${k}`} title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]}${k === "keep" ? " (⌘⇧1)" : k === "like" ? " (⌘⇧2)" : " (⌘⇧3)"}`} onClick={() => setMarksShown((v) => !v)} aria-pressed={marksShown}>
-          <span className="ds-mark-swatch" />
-          {MARK_LABELS[k]} {markCounts.counts[k]}
+    <span className={`ds-mark-legend${activeMarkKinds.length === 0 ? " ds-mark-legend-off" : ""}`} role="group" aria-label="荧光笔标记">
+      {MARK_KINDS.map((k) => {
+        const shown = visibleMarkKinds[k];
+        return (
+          <button
+            key={k}
+            type="button"
+            className={`ds-mark-chip ds-mark-${k}${shown ? "" : " ds-mark-chip-off"}`}
+            title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]}${k === "keep" ? " (⌘⇧1)" : k === "like" ? " (⌘⇧2)" : " (⌘⇧3)"} · 点击单独${shown ? "隐藏" : "显示"}（不影响发给 AI）`}
+            onClick={() => setVisibleMarkKinds((prev) => ({ ...prev, [k]: !prev[k] }))}
+            aria-pressed={shown}
+          >
+            <span className="ds-mark-swatch" />
+            {MARK_LABELS[k]} {markCounts.counts[k]}
+          </button>
+        );
+      })}
+      {!allMarksVisible && (
+        <button
+          type="button"
+          className="ds-mark-chip ds-mark-chip-reset"
+          title="恢复显示全部三类荧光笔标记"
+          onClick={() => setVisibleMarkKinds({ keep: true, like: true, note: true })}
+        >
+          全部显示
         </button>
-      ))}
+      )}
       {markCounts.orphaned > 0 && (
         <details className="ds-mark-orphans">
           <summary>待定位 {markCounts.orphaned}</summary>
@@ -1338,7 +1364,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               file={file}
               content={markedText ?? getDoc()}
               threads={displayedThreads}
-              marks={marksShown ? displayedMarks : undefined}
+              marks={activeMarkKinds.length > 0 ? displayedMarks?.filter((m) => visibleMarkKinds[m.kind]) : undefined}
               activeId={activeId}
               onOpenMark={reviewState ? undefined : (id) => {
                 const mark = marks.find((m) => m.id === id);

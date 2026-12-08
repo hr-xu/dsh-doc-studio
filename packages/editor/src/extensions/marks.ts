@@ -21,6 +21,8 @@ export interface MarkEntry {
 
 export const setMarksEffect = StateEffect.define<MarkEntry[]>();
 export const setMarksVisibleEffect = StateEffect.define<boolean>();
+/** Choose which mark kinds are visually shown (marks themselves always stay available to AI). */
+export const setMarksVisibleKindsEffect = StateEffect.define<readonly MarkKind[]>();
 /** The mark whose card is open (drawn stronger). */
 export const setActiveMarkEffect = StateEffect.define<string | null>();
 
@@ -49,9 +51,9 @@ export function marksInRange(state: EditorState, from: number, to: number): Mark
     .sort((a, b) => MARK_KINDS.indexOf(a.kind) - MARK_KINDS.indexOf(b.kind) || a.from - b.from);
 }
 
-function buildDecorations(entries: MarkEntry[], active: string | null): DecorationSet {
+function buildDecorations(entries: MarkEntry[], active: string | null, visibleKinds: ReadonlySet<MarkKind>): DecorationSet {
   const ranges = entries
-    .filter((entry) => entry.to > entry.from)
+    .filter((entry) => entry.to > entry.from && visibleKinds.has(entry.kind))
     .sort((a, b) => a.from - b.from || a.to - b.to)
     .map((entry) => {
       const cls = ["ds-mark", `ds-mark-${entry.kind}`, entry.id === active ? "ds-mark-active" : ""].filter(Boolean).join(" ");
@@ -60,17 +62,20 @@ function buildDecorations(entries: MarkEntry[], active: string | null): Decorati
   return Decoration.set(ranges, true);
 }
 
-export const marksField = StateField.define<{ entries: MarkEntry[]; active: string | null; visible: boolean; decorations: DecorationSet }>({
-  create: () => ({ entries: [], active: null, visible: true, decorations: Decoration.none }),
+export const marksField = StateField.define<{ entries: MarkEntry[]; active: string | null; visible: boolean; visibleKinds: Set<MarkKind>; decorations: DecorationSet }>({
+  create: () => ({ entries: [], active: null, visible: true, visibleKinds: new Set<MarkKind>(MARK_KINDS), decorations: Decoration.none }),
   update(value, tr) {
-    let { entries, active, visible } = value;
+    let { entries, active, visibleKinds } = value;
     let rebuild = false;
     for (const effect of tr.effects) {
       if (effect.is(setMarksEffect)) {
         entries = effect.value;
         rebuild = true;
       } else if (effect.is(setMarksVisibleEffect)) {
-        visible = effect.value;
+        visibleKinds = new Set<MarkKind>(effect.value ? MARK_KINDS : []);
+        rebuild = true;
+      } else if (effect.is(setMarksVisibleKindsEffect)) {
+        visibleKinds = new Set<MarkKind>(effect.value);
         rebuild = true;
       } else if (effect.is(setActiveMarkEffect)) {
         active = effect.value;
@@ -88,7 +93,8 @@ export const marksField = StateField.define<{ entries: MarkEntry[]; active: stri
       rebuild = true;
     }
     if (!rebuild) return value;
-    return { entries, active, visible, decorations: visible ? buildDecorations(entries, active) : Decoration.none };
+    const visible = visibleKinds.size > 0;
+    return { entries, active, visible, visibleKinds, decorations: visible ? buildDecorations(entries, active, visibleKinds) : Decoration.none };
   },
   provide: (field) => EditorView.decorations.from(field, (state) => state.decorations),
 });
