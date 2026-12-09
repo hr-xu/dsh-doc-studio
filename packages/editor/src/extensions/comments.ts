@@ -106,12 +106,16 @@ export const commentsField = StateField.define<CommentsState>({
     }
     if (tr.docChanged) {
       const length = tr.newDoc.length;
-      entries = entries.map((entry) => ({
-        ...entry,
-        from: Math.min(tr.changes.mapPos(entry.from, -1), length),
-        to: Math.min(tr.changes.mapPos(entry.to, 1), length),
-      }));
-      if (draft) draft = { from: Math.min(tr.changes.mapPos(draft.from, -1), length), to: Math.min(tr.changes.mapPos(draft.to, 1), length) };
+      entries = entries.flatMap((entry) => {
+        const from = Math.min(tr.changes.mapPos(entry.from, 1), length);
+        const to = Math.min(tr.changes.mapPos(entry.to, -1), length);
+        return to > from ? [{ ...entry, from, to }] : [];
+      });
+      if (draft) {
+        const from = Math.min(tr.changes.mapPos(draft.from, 1), length);
+        const to = Math.min(tr.changes.mapPos(draft.to, -1), length);
+        draft = to > from ? { from, to } : null;
+      }
       rebuild = true;
     }
     if (!rebuild) return value;

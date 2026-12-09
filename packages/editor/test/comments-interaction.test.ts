@@ -16,8 +16,10 @@ import {
   CAPSULE_BUTTONS,
   closeContextMenu,
   commentsExtension,
+  commentsField,
   commentsHandlers,
   pointerHandlers,
+  setCommentsEffect,
   setDraftRangeEffect,
   showContextMenu,
   selectionTooltipField,
@@ -332,5 +334,39 @@ describe("comment draft controller (no empty comment ever reaches the backend)",
     expect(CommentDraftController.keyAction({ ...enter, nativeEvent: { isComposing: true } }, true)).toBeNull();
     expect(CommentDraftController.keyAction({ ...enter, keyCode: 229 }, true)).toBeNull();
     expect(CommentDraftController.keyAction(enter, true)).toBe("submit");
+  });
+});
+
+describe("commentsField range mapping across document replacements", () => {
+  it("never stretches comment or draft highlights across the whole file on a full-document replace", () => {
+    const base = makeState({}).update({
+      effects: [
+        setCommentsEffect.of([{ id: "c1", from: 11, to: 17, status: "open" }]),
+        setDraftRangeEffect.of({ from: 23, to: 28 }),
+      ],
+    }).state;
+    expect(base.field(commentsField).entries).toHaveLength(1);
+    expect(base.field(commentsField).draft).toEqual({ from: 23, to: 28 });
+
+    const replaced = base.update({
+      changes: { from: 0, to: base.doc.length, insert: "brand new full document text\nwith multiple lines\n" },
+    }).state;
+    expect(replaced.field(commentsField).entries).toEqual([]);
+    expect(replaced.field(commentsField).draft).toBeNull();
+  });
+
+  it("shifts comments cleanly on local edits without absorbing adjacent typed text", () => {
+    const base = makeState({}).update({
+      effects: [setCommentsEffect.of([{ id: "c1", from: 11, to: 17, status: "open" }])],
+    }).state;
+    // Insert right before `from`: should shift right without expanding the highlighted span.
+    const before = base.update({ changes: { from: 11, insert: "PREFIX " } }).state;
+    expect(before.field(commentsField).entries[0]).toMatchObject({ from: 18, to: 24 });
+    // Insert right after `to`: should stay unchanged without pulling the suffix in.
+    const after = before.update({ changes: { from: 24, insert: " SUFFIX" } }).state;
+    expect(after.field(commentsField).entries[0]).toMatchObject({ from: 18, to: 24 });
+    // Edit strictly inside the span: grows to track the edited text.
+    const inside = after.update({ changes: { from: 20, insert: "XX" } }).state;
+    expect(inside.field(commentsField).entries[0]).toMatchObject({ from: 18, to: 26 });
   });
 });

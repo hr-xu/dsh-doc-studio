@@ -8,7 +8,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { buildAnchor, resolveMark, resolveThreads } from "../anchor.js";
+import { buildAnchor, resolveAnchor, resolveMark, resolveThreads } from "../anchor.js";
 import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
 import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
 import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
@@ -375,7 +375,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   };
 
   const reanchor = useCallback(() => {
-    applyThreads(threadsRef.current, getDoc());
+    const doc = getDoc();
+    applyThreads(threadsRef.current, doc);
+    const activeDraft = draftCtl.current?.snapshot.draft;
+    const view = editor.current?.view;
+    if (view && activeDraft) {
+      const resolved = resolveAnchor(doc, activeDraft.anchor);
+      view.dispatch({ effects: setDraftRangeEffect.of(resolved ? { from: resolved.from, to: resolved.to } : null) });
+    }
   }, [applyThreads]);
 
   /** Enter review mode: doc := diskText, baseline := baselineText. */
@@ -384,6 +391,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       const merge = editor.current?.mergeDiff;
       if (!merge) return;
       replaceDoc(diskText);
+      reanchor();
       if (modeRef.current === "read") {
         prevModeBeforeReview.current = "read";
         setModeTracked("live");
@@ -391,7 +399,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       merge.enter(baselineText);
       setReview({ remaining: merge.remaining });
     },
-    [replaceDoc, setModeTracked],
+    [replaceDoc, reanchor, setModeTracked],
   );
 
   /** Apply a sync snapshot from the Host: the single place that reacts to disk changes. */
@@ -423,6 +431,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       if (fileKind(state.file) === "md" && modeRef.current !== "source" && !dirtyRef.current && state.mergedText === undefined) {
         const units = buildReview(state.baselineText, state.diskText);
         replaceDoc(state.diskText);
+        reanchor();
         setReview(null);
         if (units.length > 0) setReviewState({ original: state.baselineText, candidate: state.diskText, units, accepted: new Set(), rejected: new Set(), source: "external", baseHash: state.diskHash });
         setBaselineHash(state.baselineHash);
@@ -431,6 +440,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       if (dirtyRef.current && state.mergedText !== undefined) {
         // clean 3-way merge: load merged text and review against the baseline
         replaceDoc(state.mergedText);
+        reanchor();
         if (!merge.isActive) merge.enter(state.baselineText);
         else merge.setOriginal(state.baselineText);
         setReview({ remaining: merge.remaining });
@@ -466,12 +476,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setReviewIndex(0);
         prevModeBeforeReview.current = null;
         setModeTracked("live");
-        replaceDoc(payload.content);
+        const initialDoc = payload.updatedDocText ?? payload.content;
+        replaceDoc(initialDoc);
         if (editor.current) editor.current.setKind(fileKind(path));
-        applyThreads(payload.threads, payload.content, payload.marks ?? []);
+        applyThreads(payload.threads, initialDoc, payload.marks ?? []);
         setMarkPop(null);
         setRelinkId(null);
-        if (payload.updatedDocText) replaceDoc(payload.updatedDocText);
         const state = await adapter.watchSync({ workdir, file: path, editorDirty: false });
         applySync(state);
       } catch (e) {
@@ -627,9 +637,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         const path = fileRef.current;
         if (!path) return;
         const res = await adapter.addComment({ workdir, file: path, scope: "selection", anchor, body, author, role: "human" });
-        applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], getDoc());
-        setActiveId(res.thread.id);
+        const nextDoc = res.updatedDocText ?? getDoc();
         if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], nextDoc);
+        setActiveId(res.thread.id);
         void range;
       },
       onChange: (snap) => {
@@ -832,8 +843,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     try {
       const res = await fn();
       const exists = threadsRef.current.some((t) => t.id === res.thread.id);
-      applyThreads(exists ? threadsRef.current.map((t) => (t.id === res.thread.id ? res.thread : t)) : [...threadsRef.current, res.thread], getDoc());
+      const nextDoc = res.updatedDocText ?? getDoc();
       if (res.updatedDocText) replaceDoc(res.updatedDocText);
+      applyThreads(exists ? threadsRef.current.map((t) => (t.id === res.thread.id ? res.thread : t)) : [...threadsRef.current, res.thread], nextDoc);
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -950,8 +962,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     try {
       const res = await adapter.setStorageMode(workdir, path, target);
       setStorage(res.storageMode);
-      applyThreads(res.threads, res.updatedDocText ?? getDoc());
+      const nextDoc = res.updatedDocText ?? getDoc();
       if (res.updatedDocText) replaceDoc(res.updatedDocText);
+      applyThreads(res.threads, nextDoc);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -1598,8 +1611,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onDeleteMessage={async (threadId, messageId) => {
             try {
               const res = await adapter.deleteMessage({ workdir, file: file ?? "", threadId, messageId });
-              applyThreads(res.threads, res.updatedDocText ?? getDoc());
+              const nextDoc = res.updatedDocText ?? getDoc();
               if (res.updatedDocText) replaceDoc(res.updatedDocText);
+              applyThreads(res.threads, nextDoc);
               // the whole thread went away → restore the thread; otherwise restore just this message
               if (res.removedThread) return { thread: res.removedThread };
               return { message: res.deletedMessage };
@@ -1614,8 +1628,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onDeleteThread={async (threadId) => {
             try {
               const res = await adapter.deleteThread({ workdir, file: file ?? "", threadId });
-              applyThreads(res.threads, res.updatedDocText ?? getDoc());
+              const nextDoc = res.updatedDocText ?? getDoc();
               if (res.updatedDocText) replaceDoc(res.updatedDocText);
+              applyThreads(res.threads, nextDoc);
               if (activeId === threadId) setActiveId(null);
               return res.removed;
             } catch (e) {
