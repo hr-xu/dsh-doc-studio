@@ -90,18 +90,88 @@
   background-color: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 12%, transparent));
 }
 
-/* Review in the article: light red strikethrough / light green underline, no filled blocks */
-.ds-readonly-review del,
-.ds-studio .cm-deletedText { text-decoration: line-through dashed; text-decoration-color: var(--dsw-alias-file-diff-deleted-marker, #b7504b); color: var(--dsw-alias-label-secondary, #61666b); background: color-mix(in srgb, var(--ds-danger) 7%, transparent); opacity: 1; }
-.ds-readonly-review ins,
-.ds-studio .cm-insertedText { text-decoration: underline; text-decoration-color: var(--dsw-alias-file-diff-added-marker, #3b9459); text-decoration-thickness: 2px; text-underline-offset: 3px; background: color-mix(in srgb, var(--ds-success) 8%, transparent); color: var(--dsw-alias-label-primary, #0f1115); font-weight: inherit; }
-.ds-studio .cm-insertedLine,
-.ds-studio .cm-deletedLine { background: transparent; }
+/* Review in the article: light red strikethrough / light green underline for inline diffs only */
+.ds-readonly-review del { text-decoration: line-through dashed; text-decoration-color: var(--dsw-alias-file-diff-deleted-marker, #b7504b); color: var(--dsw-alias-label-secondary, #61666b); background: color-mix(in srgb, var(--ds-danger) 7%, transparent); opacity: 1; }
+.ds-readonly-review ins { text-decoration: underline; text-decoration-color: var(--dsw-alias-file-diff-added-marker, #3b9459); text-decoration-thickness: 2px; text-underline-offset: 3px; background: color-mix(in srgb, var(--ds-success) 8%, transparent); color: var(--dsw-alias-label-primary, #0f1115); font-weight: inherit; }
 .ds-studio .cm-changedLine { padding-right: 0; }
 /* a comment mark inside a review keeps the red/green text and shows a yellow edge */
 .ds-readonly del, .ds-readonly ins { padding: 0; }
 
-/* Decision rows: their own line under the paragraph, never over the text */
+/* Adaptive block-level review cards in preview mode */
+.ds-rcard {
+  margin: 12px 0;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  overflow: hidden;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+.ds-rcard.ds-review-focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--ds-accent, #4176e6) 58%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent, #4176e6) 16%, transparent);
+}
+.ds-rcard-pane {
+  position: relative;
+  padding: 10px 14px;
+}
+.ds-rcard-pane + .ds-rcard-pane {
+  border-top: 1px dashed var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.ds-rcard-old {
+  background: color-mix(in srgb, var(--ds-danger, #dc2626) 6%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--ds-danger, #dc2626) 55%, transparent);
+}
+.ds-rcard-new {
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 6%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--ds-success, #16a34a) 58%, transparent);
+}
+.ds-rcard-inline-pane {
+  border-left: 3px solid color-mix(in srgb, var(--ds-accent, #4176e6) 45%, transparent);
+}
+.ds-rcard-old .ds-rcard-md {
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.ds-rcard-pane :first-child { margin-top: 0; }
+.ds-rcard-pane :last-child { margin-bottom: 0; }
+.ds-rcard-md > :first-child { margin-top: 0; }
+.ds-rcard-md > :last-child { margin-bottom: 0; }
+.ds-rcard-list { margin: 0; padding-left: 1.4em; }
+.ds-rcard-tag {
+  display: inline-block;
+  margin-bottom: 5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+.ds-rcard-tag-del {
+  color: var(--ds-danger, #dc2626);
+  background: color-mix(in srgb, var(--ds-danger, #dc2626) 13%, transparent);
+}
+.ds-rcard-tag-ins {
+  color: var(--ds-success, #16a34a);
+  background: color-mix(in srgb, var(--ds-success, #16a34a) 13%, transparent);
+}
+.ds-rcard-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2, #f8f9fb) 70%, transparent);
+  font-size: 11.5px;
+}
+.ds-rcard-kind {
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  font-size: 11px;
+  user-select: none;
+}
+
+/* Decision rows: legacy hook retained for compatibility */
 .ds-review-actions {
   display: flex;
   flex-wrap: wrap;

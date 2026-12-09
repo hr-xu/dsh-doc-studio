@@ -1,34 +1,34 @@
 /**
- * Right-hand comment rail (Feishu/Notion style).
+ * Right-hand comment rail — fixed, independently scrollable compact list.
  *
- *  - cards align to the quoted text with a greedy anti-overlap layout;
- *  - in anchored (随文) mode, scrolling the mouse wheel over the right rail scrolls the
- *    document scrollport 1:1 so left and right move as one canvas;
- *  - resolved threads are archived out of the main rail and document highlights immediately,
- *    and remain recoverable from the「归档」view;
- *  - open threads whose latest reply is from an AI agent collapse quietly into a single
- *    calm「AI 已处理」bar with one-click「全部归档」(with undo);
- *  - genuine unreplied orphans fold into a single-line collapsible summary so they never
- *    bury the cards below.
+ *  - stays completely steady while the left document scrolls at native 120fps (zero per-frame
+ *    JS layout chasing or momentum desync);
+ *  - cards are collapsed to a single-line summary in document order by default; clicking a
+ *    card expands it in place and scrolls the left document to that line, and clicking a
+ *    highlight in the left document expands and scrolls to its card here;
+ *  - resolved threads are archived immediately into the top-right collapsible「归档」drawer,
+ *    where each item can be restored in one click;
+ *  - AI-replied open threads collapse quietly into a calm「AI 已处理」bar until the next
+ *    round or diff completion archives them automatically.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AnchorY } from "../extensions/comments.js";
 import { readSuggestion, type ThreadSuggestion } from "../thread-suggestion.js";
 import { buildPointer } from "../pointer.js";
 import { CommentDraftController, type PendingDraft } from "../comment-draft.js";
-import { normalizeWheelDeltaY, partitionThreads } from "../thread-state.js";
+import { partitionThreads } from "../thread-state.js";
 import type { CommentMessage, CommentThread, ComposerPointer, Mark } from "../types.js";
-import { layoutRail } from "./rail-layout.js";
 
 export interface CommentRailProps {
   threads: CommentThread[];
   /** Highlighter marks, appended to the「与 AI 讨论」pointer as style/protect signals. */
   marks?: readonly Mark[];
-  anchors: ReadonlyMap<string, AnchorY>;
+  /** Retained optional for API compatibility (rail renders as a fixed steady list). */
+  anchors?: ReadonlyMap<string, AnchorY>;
   activeId: string | null;
   /** Lines of the active thread, for the connector. */
   activeLines?: { from: number; to: number } | null;
-  viewportHeight: number;
+  viewportHeight?: number;
   workdir: string;
   file: string;
   author: string;
@@ -40,6 +40,15 @@ export interface CommentRailProps {
   /** Whether the collapsed「AI 已处理」section is expanded (controlled by DocStudioView). */
   showAiHandled?: boolean;
   onShowAiHandledChange?(open: boolean): void;
+  /** Controlled toggle for the top-right collapsible Archive view. */
+  archiveOpen?: boolean;
+  onArchiveOpenChange?(open: boolean): void;
+  /** True while an external Diff review is active in the editor (keeps comment orphan notices quiet). */
+  reviewActive?: boolean;
+  /** Called with thread IDs handed off to AI via「与 AI 讨论」or「修改建议」. */
+  onHandOff?(threadIds: string[]): void;
+  /** Called when the user initiates a new comment/note for the next round. */
+  onStartNewRound?(): void;
   /** Add a file-level note; return `false` to keep the draft open (the text is never lost). */
   onAddFileNote(body: string): Promise<boolean | void> | void;
   onCompose(pointer: ComposerPointer): void;
@@ -77,7 +86,6 @@ export function DraftCard(props: {
   text: string;
   submitting: boolean;
   error: string | null;
-  top?: number;
   cardRef?(element: HTMLDivElement | null): void;
   onText(text: string): void;
   onSubmit(): void;
@@ -87,21 +95,26 @@ export function DraftCard(props: {
   useEffect(() => {
     ref.current?.focus();
   }, [props.draft.range.from]);
+  const isInsertion = props.draft.text.length === 0;
   const excerpt = props.draft.text.replace(/\s+/g, " ").slice(0, 120) + (props.draft.text.length > 120 ? "…" : "");
   return (
-    <div className="ds-card ds-draft-card" ref={props.cardRef} style={props.top === undefined ? undefined : { top: props.top }} role="form" aria-label="新批注">
+    <div className="ds-card ds-card-list ds-draft-card" ref={props.cardRef} role="form" aria-label="新批注">
       <div className="ds-card-head">
         <span className="ds-card-author">新批注</span>
-        <span className="ds-draft-excerpt" title={props.draft.text}>
-          “{excerpt}”
-        </span>
+        {isInsertion ? (
+          <span className="ds-draft-excerpt ds-draft-insertion">第 {props.draft.range.startLine} 行 · 插入点</span>
+        ) : (
+          <span className="ds-draft-excerpt" title={props.draft.text}>
+            “{excerpt}”
+          </span>
+        )}
       </div>
       <textarea
         ref={ref}
         className="ds-draft-input"
         value={props.text}
         disabled={props.submitting}
-        placeholder="写下你的批注…"
+        placeholder={isInsertion ? "写下要在此处补充的内容或批注…" : "写下你的批注…"}
         rows={3}
         onChange={(e) => props.onText(e.target.value)}
         onKeyDown={(e) => {
@@ -143,38 +156,23 @@ function excerptOf(text: string, max = 100): string {
   return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
+function isLongMessage(text: string): boolean {
+  return text.length > 160 || text.split("\n").length > 5;
+}
+
 /** 「我」for the current user's own messages, otherwise the author / AI name. */
 function speakerOf(m: CommentMessage, author: string): string {
   if (m.role === "human") return m.author === author ? "我" : m.author || "我";
   return m.author || "AI";
 }
 
-function findDocScrollport(host: HTMLElement | null): HTMLElement | null {
-  if (!host) return null;
-  return Array.from(host.querySelectorAll<HTMLElement>(".ds-readonly-host, .cm-scroller")).find((el) => el.getClientRects().length > 0) ?? null;
-}
-
-/** True when a nested scrollable box (textarea or open popover list) can absorb `dy` itself. */
-function canScrollLocally(target: EventTarget | null, boundary: HTMLElement, dy: number): boolean {
-  let el = target instanceof HTMLElement ? target : null;
-  while (el && el !== boundary) {
-    if (el.matches("textarea, .ds-rail-orphan-list, .ds-rail-handled-list")) {
-      const canDown = dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-      const canUp = dy < 0 && el.scrollTop > 0;
-      if (canDown || canUp) return true;
-    }
-    el = el.parentElement;
-  }
-  return false;
-}
-
 export function CommentRail(props: CommentRailProps) {
-  const { threads, anchors, activeId } = props;
-  const [heights, setHeights] = useState<Map<string, number>>(new Map());
+  const { threads, activeId } = props;
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [multiSelect, setMultiSelect] = useState(false);
-  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [localArchiveOpen, setLocalArchiveOpen] = useState(false);
   const [localAiHandledOpen, setLocalAiHandledOpen] = useState(false);
+  const [expandedMsgs, setExpandedMsgs] = useState<Set<string>>(() => new Set());
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [editing, setEditing] = useState<{ threadId: string; messageId: string; body: string } | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -186,16 +184,13 @@ export function CommentRail(props: CommentRailProps) {
   const [fileDraftError, setFileDraftError] = useState<string | null>(null);
   const [undo, setUndo] = useState<UndoAction | null>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const asideRef = useRef<HTMLElement | null>(null);
-  const headRef = useRef<HTMLDivElement | null>(null);
-  /** Document scroll position: cards travel with the text (anchorY − scrollTop). */
-  const [scrollTop, setScroll] = useState(0);
-  /** "anchored": cards next to their text; "all": an independently scrollable list. */
-  const [mode, setMode] = useState<"anchored" | "all">("anchored");
-  const [headHeight, setHeadHeight] = useState(40);
   const cardScrollRef = useRef<HTMLDivElement>(null);
-  const narrow = props.className?.split(" ").includes("ds-rail-overlay") ?? false;
-  const viewMode = narrow || archiveOpen ? "all" : mode;
+
+  const archiveOpen = props.archiveOpen ?? localArchiveOpen;
+  const setArchiveOpen = (open: boolean) => {
+    setLocalArchiveOpen(open);
+    props.onArchiveOpenChange?.(open);
+  };
   const aiHandledOpen = props.showAiHandled ?? localAiHandledOpen;
   const setAiHandledOpen = (open: boolean) => {
     setLocalAiHandledOpen(open);
@@ -203,106 +198,21 @@ export function CommentRail(props: CommentRailProps) {
   };
 
   useEffect(() => {
-    setArchiveOpen(false);
+    setLocalArchiveOpen(false);
+    props.onArchiveOpenChange?.(false);
     setMultiSelect(false);
     setChecked(new Set());
+    setExpandedMsgs(new Set());
     setUndo(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.file]);
-
-  // Capture only the active document scrollport. Also sample when the rail is
-  // first opened on an already scrolled page, or the document mode changes.
-  useLayoutEffect(() => {
-    const host = asideRef.current?.parentElement ?? null;
-    if (!host) return;
-    const sync = () => {
-      const port = findDocScrollport(host);
-      setScroll(port?.scrollTop ?? 0);
-    };
-    const onScroll = (event: Event) => {
-      if (!(event.target instanceof HTMLElement) || !event.target.matches(".ds-readonly-host, .cm-scroller")) return;
-      setScroll(event.target.scrollTop);
-      if (viewMode === "anchored" && cardScrollRef.current) cardScrollRef.current.scrollTop = 0;
-    };
-    sync();
-    const ro = new ResizeObserver(sync);
-    host.querySelectorAll(".ds-editor-pane, .cm-scroller, .ds-readonly-host").forEach((port) => ro.observe(port));
-    host.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    return () => {
-      ro.disconnect();
-      host.removeEventListener("scroll", onScroll, true);
-    };
-  }, [props.file, viewMode]);
-
-  // Synchronized 1:1 scrolling in anchored (随文) mode: wheel over the right rail scrolls
-  // the left document at the exact same speed so both panes move as one sheet.
-  useEffect(() => {
-    const aside = asideRef.current;
-    if (!aside || viewMode !== "anchored") return;
-    const onWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.deltaY === 0) return;
-      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-      const docPort = findDocScrollport(aside.parentElement);
-      if (!docPort) return;
-      const dy = normalizeWheelDeltaY(event.deltaY, event.deltaMode, docPort.clientHeight);
-      if (canScrollLocally(event.target, aside, dy)) return;
-      const before = docPort.scrollTop;
-      docPort.scrollTop += dy;
-      if (docPort.scrollTop !== before) {
-        event.preventDefault();
-      }
-    };
-    aside.addEventListener("wheel", onWheel, { passive: false });
-    return () => aside.removeEventListener("wheel", onWheel);
-  }, [viewMode]);
-
-  useLayoutEffect(() => {
-    const el = headRef.current;
-    if (!el) return;
-    const measure = () => setHeadHeight(el.getBoundingClientRect().height);
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
 
   const { pending, aiHandled, archived, pendingOrphans } = useMemo(() => partitionThreads(threads), [threads]);
   const draftCardId = props.draft ? DRAFT_CARD_ID : null;
   const focusedId = draftCardId ?? activeId;
-  const topBoundary = headHeight + 6;
-  const draftAnchor = Math.max(topBoundary, Math.min((props.draftY ?? scrollTop + topBoundary) - scrollTop, props.viewportHeight)) + scrollTop;
-  const layout = useMemo(() => {
-    const items = pending.map((thread) => {
-      const anchor = anchors.get(thread.id);
-      return { id: thread.id, y: anchor?.y ?? null, above: anchor?.above ?? false };
-    });
-    if (draftCardId) items.push({ id: draftCardId, y: draftAnchor, above: false });
-    return layoutRail({ items, heights, activeId: focusedId, viewportHeight: props.viewportHeight, scrollTop, minTop: topBoundary });
-  }, [pending, anchors, heights, focusedId, props.viewportHeight, scrollTop, topBoundary, draftCardId, draftAnchor]);
+  const shownThreads = archiveOpen ? archived : pending;
 
-  const shownThreads = archiveOpen
-    ? archived
-    : viewMode === "all"
-      ? pending
-      : pending.filter((thread) => layout.visible.has(thread.id));
-  const shownIds = JSON.stringify([draftCardId, archiveOpen, aiHandledOpen, ...shownThreads.map((thread) => thread.id)]);
-
-  useLayoutEffect(() => {
-    const cards = [...cardRefs.current];
-    const measure = () => {
-      const measured = cards.map(([id, el]) => [id, el.getBoundingClientRect().height] as const);
-      setHeights((previous) => {
-        if (measured.every(([id, height]) => previous.get(id) === height)) return previous;
-        return new Map([...previous, ...measured]);
-      });
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    for (const [, card] of cards) observer.observe(card);
-    return () => observer.disconnect();
-  }, [shownIds, activeId, viewMode]);
-
+  // Scroll the right list smoothly only when the focused card changes.
   useEffect(() => {
     const card = focusedId ? cardRefs.current.get(focusedId) : undefined;
     const scroll = cardScrollRef.current;
@@ -311,7 +221,7 @@ export function CommentRail(props: CommentRailProps) {
     if (top < scroll.scrollTop || top + card.offsetHeight > scroll.scrollTop + scroll.clientHeight) {
       scroll.scrollTop = Math.max(0, top - 6);
     }
-  }, [viewMode, focusedId]);
+  }, [focusedId, archiveOpen]);
 
   const selectableThreads = aiHandledOpen ? [...pending, ...aiHandled] : pending;
   const selected = selectableThreads.filter((t) => checked.has(t.id));
@@ -325,9 +235,7 @@ export function CommentRail(props: CommentRailProps) {
       ? (delta > 0 ? 0 : navThreads.length - 1)
       : (activeNavIndex + delta + navThreads.length) % navThreads.length;
     const next = navThreads[nextIndex];
-    if (!next) return;
-    if (!next.resolvedRange && viewMode !== "all") setMode("all");
-    props.onSelect(next.id);
+    if (next) props.onSelect(next.id);
   };
 
   const run = async (key: string, fn: () => Promise<void> | void) => {
@@ -364,9 +272,11 @@ export function CommentRail(props: CommentRailProps) {
 
   const compose = (intent: "discuss" | "suggest" = "discuss") => {
     if (target.length === 0) return;
+    const ids = target.map((t) => t.id);
     const pointer = buildPointer({ workdir: props.workdir, file: props.file, threads: target, marks: props.marks, intent, revision: props.revision });
     if (intent === "suggest" && props.onSuggest) props.onSuggest(pointer);
     else props.onCompose(pointer);
+    props.onHandOff?.(ids);
     setChecked(new Set());
     setMultiSelect(false);
   };
@@ -402,8 +312,7 @@ export function CommentRail(props: CommentRailProps) {
 
   return (
     <aside
-      ref={asideRef}
-      className={["ds-rail", viewMode === "all" && "ds-rail-list", props.className].filter(Boolean).join(" ")}
+      className={["ds-rail", "ds-rail-list", props.className].filter(Boolean).join(" ")}
       aria-label="批注"
       onKeyDown={(e) => {
         if (!e.altKey || e.metaKey || e.ctrlKey || archiveOpen) return;
@@ -414,7 +323,7 @@ export function CommentRail(props: CommentRailProps) {
       }}
     >
       <div className="ds-rail-scroll">
-        <div className="ds-rail-header" ref={headRef}>
+        <div className="ds-rail-header">
           <div className="ds-rail-head">
             {archiveOpen ? (
               <>
@@ -426,17 +335,7 @@ export function CommentRail(props: CommentRailProps) {
               </>
             ) : (
               <>
-                {!narrow && (
-                  <span className="ds-seg ds-rail-mode" role="tablist" aria-label="批注视图">
-                    <button type="button" role="tab" aria-selected={mode === "anchored"} className={mode === "anchored" ? "ds-on" : ""} onClick={() => setMode("anchored")} title="卡片贴在对应原文旁边，与文档同速滚动">
-                      随文
-                    </button>
-                    <button type="button" role="tab" aria-selected={mode === "all"} className={mode === "all" ? "ds-on" : ""} onClick={() => setMode("all")} title="按顺序列出全部批注，可独立滚动">
-                      列表
-                    </button>
-                  </span>
-                )}
-                {navThreads.length > 0 && (
+                {navThreads.length > 0 ? (
                   <span className="ds-rail-nav" role="group" aria-label="未解决批注导航">
                     <button type="button" className="ds-btn ds-icon-btn" aria-label="上一条未解决批注" title="上一条未解决批注 (⌥[)" onClick={() => stepOpen(-1)}>
                       ‹
@@ -448,9 +347,21 @@ export function CommentRail(props: CommentRailProps) {
                       ›
                     </button>
                   </span>
+                ) : (
+                  <span className="ds-rail-archive-title">批注</span>
                 )}
                 <span className="ds-spacer" />
-                <button type="button" className="ds-btn" onClick={() => { setFileDraftOpen(true); setFileDraftError(null); }} aria-expanded={fileDraftOpen} title="对整篇文档写一条意见">
+                <button
+                  type="button"
+                  className="ds-btn"
+                  onClick={() => {
+                    props.onStartNewRound?.();
+                    setFileDraftOpen(true);
+                    setFileDraftError(null);
+                  }}
+                  aria-expanded={fileDraftOpen}
+                  title="对整篇文档写一条意见"
+                >
                   整篇
                 </button>
                 {selectableThreads.length > 0 && !multiSelect && (
@@ -468,9 +379,9 @@ export function CommentRail(props: CommentRailProps) {
                     type="button"
                     className="ds-btn ds-rail-archive-btn"
                     onClick={() => { setArchiveOpen(true); setMultiSelect(false); setChecked(new Set()); }}
-                    title={`查看 ${archived.length} 条已解决并归档的批注`}
+                    title={`展开右上角归档区，查看或恢复 ${archived.length} 条历史批注`}
                   >
-                    归档 {archived.length}
+                    归档 {archived.length} ▾
                   </button>
                 )}
               </>
@@ -507,10 +418,10 @@ export function CommentRail(props: CommentRailProps) {
             </div>
           )}
 
-          {!archiveOpen && pendingOrphans.length > 0 && (
+          {!archiveOpen && !props.reviewActive && pendingOrphans.length > 0 && (
             <details className="ds-rail-orphan-details">
               <summary>
-                <span className="ds-rail-orphan-summary-text">原文已改写 · {pendingOrphans.length} 条待确认</span>
+                <span className="ds-rail-orphan-summary-text">{pendingOrphans.length} 条批注的原文已被改写</span>
                 <span className="ds-rail-orphan-caret" aria-hidden="true">▾</span>
               </summary>
               <div className="ds-rail-orphan-list">
@@ -522,7 +433,6 @@ export function CommentRail(props: CommentRailProps) {
                     title={t.anchor?.exact ?? t.messages[0]?.body ?? ""}
                     onClick={(event) => {
                       event.currentTarget.closest("details")?.removeAttribute("open");
-                      setMode("all");
                       props.onSelect(t.id);
                     }}
                   >
@@ -572,7 +482,7 @@ export function CommentRail(props: CommentRailProps) {
               </div>
               {aiHandledOpen && (
                 <div className={`ds-rail-handled-list${handledOnly ? " ds-rail-handled-list-tall" : ""}`}>
-                  {aiHandled.map((thread) => renderCard(thread, undefined, "handled"))}
+                  {aiHandled.map((thread) => renderCard(thread, "handled"))}
                 </div>
               )}
             </div>
@@ -616,10 +526,10 @@ export function CommentRail(props: CommentRailProps) {
           {!archiveOpen && pending.length === 0 && !props.draft && !fileDraftOpen && (
             <div className="ds-rail-empty">
               {aiHandled.length > 0
-                ? "本轮批注已由 AI 回复；核对修改后点上方「全部归档」即可清场，也可展开逐条复核。"
+                ? "本轮批注已由 AI 回复；开启下一轮批注时会自动归档，也可直接点上方「全部归档」。"
                 : archived.length > 0
                   ? "当前没有待处理批注；历史记录保存在右上角「归档」中。"
-                  : "划选正文后点「批注」，卡片会贴着原文出现；也可以写一条整篇批注。"}
+                  : "划选正文后点「批注」，或在空行按 ⌘⇧M / 右键添加插入点批注；也可以写一条整篇批注。"}
             </div>
           )}
           {archiveOpen && archived.length === 0 && (
@@ -628,17 +538,10 @@ export function CommentRail(props: CommentRailProps) {
         </div>
 
         <div className="ds-rail-card-scroll" ref={cardScrollRef}>
-          {viewMode === "all" ? (
-            <div className="ds-rail-list-items">
-              {!archiveOpen && renderDraft()}
-              {shownThreads.map((thread) => renderCard(thread, undefined, archiveOpen ? "archived" : "pending"))}
-            </div>
-          ) : (
-            <div className="ds-rail-cards" style={{ height: Math.max(0, layout.height - headHeight) }}>
-              {renderDraft((layout.tops.get(DRAFT_CARD_ID) ?? topBoundary) - headHeight)}
-              {shownThreads.map((thread) => renderCard(thread, layout.tops.get(thread.id)! - headHeight, "pending"))}
-            </div>
-          )}
+          <div className="ds-rail-list-items">
+            {!archiveOpen && renderDraft()}
+            {shownThreads.map((thread) => renderCard(thread, archiveOpen ? "archived" : "pending"))}
+          </div>
         </div>
 
         {showFooter && (
@@ -689,7 +592,7 @@ export function CommentRail(props: CommentRailProps) {
     </aside>
   );
 
-  function renderDraft(top?: number) {
+  function renderDraft() {
     if (!props.draft) return null;
     return (
       <DraftCard
@@ -697,7 +600,6 @@ export function CommentRail(props: CommentRailProps) {
         text={props.draftDraftText ?? ""}
         submitting={props.draftSubmitting ?? false}
         error={props.draftError ?? null}
-        top={top}
         cardRef={(el) => {
           if (el) cardRefs.current.set(DRAFT_CARD_ID, el);
           else cardRefs.current.delete(DRAFT_CARD_ID);
@@ -709,13 +611,14 @@ export function CommentRail(props: CommentRailProps) {
     );
   }
 
-  function renderCard(thread: CommentThread, top: number | undefined, bucket: "pending" | "handled" | "archived") {
+  function renderCard(thread: CommentThread, bucket: "pending" | "handled" | "archived") {
     const isActive = thread.id === activeId;
+    const isInsertion = thread.scope === "selection" && thread.anchor?.exact === "";
     const summary = excerptOf(thread.messages[0]?.body ?? "") || excerptOf(thread.anchor?.exact ?? "") || "批注";
     const location = thread.scope === "file"
       ? "整篇"
       : thread.resolvedRange
-        ? `第 ${thread.resolvedRange.startLine} 行`
+        ? (isInsertion ? `第 ${thread.resolvedRange.startLine} 行 · 插入点` : `第 ${thread.resolvedRange.startLine} 行`)
         : bucket === "handled"
           ? "原文已改写"
           : bucket === "archived"
@@ -724,7 +627,6 @@ export function CommentRail(props: CommentRailProps) {
     const isFile = thread.scope === "file";
     const hasDraft = (replyDrafts[thread.id]?.trim().length ?? 0) > 0;
     const msgCount = thread.messages.length;
-    const listLayout = top === undefined;
     return (
       <div
         key={thread.id}
@@ -732,10 +634,9 @@ export function CommentRail(props: CommentRailProps) {
           if (el) cardRefs.current.set(thread.id, el);
           else cardRefs.current.delete(thread.id);
         }}
-        style={top === undefined ? undefined : { top }}
         className={[
           "ds-card",
-          listLayout && "ds-card-list",
+          "ds-card-list",
           isActive ? "ds-card-active" : "ds-card-compact",
           bucket === "archived" && "ds-card-resolved",
           bucket === "handled" && "ds-card-handled",
@@ -782,12 +683,30 @@ export function CommentRail(props: CommentRailProps) {
             )}
             <span className="ds-card-summary-chevron" aria-hidden="true">{isActive ? "▴" : "›"}</span>
           </button>
+          {bucket === "archived" && !isActive && (
+            <button
+              type="button"
+              className="ds-btn ds-card-restore-quick"
+              disabled={busy === thread.id}
+              title="恢复为待处理批注"
+              onClick={(event) => {
+                event.stopPropagation();
+                void run(thread.id, async () => {
+                  await props.onResolve(thread.id, "open");
+                });
+              }}
+            >
+              恢复
+            </button>
+          )}
         </div>
         {isActive && (
           <div className="ds-card-detail">
-            <div className="ds-card-quote" title={thread.anchor?.exact}>
-              {isFile ? "针对整篇文档" : `“${excerptOf(thread.anchor?.exact ?? "", 90)}”`}
-            </div>
+            {!isFile && thread.anchor?.exact && (thread.orphaned || bucket === "archived" || bucket === "handled") && (
+              <div className="ds-card-quote" title={thread.anchor.exact}>
+                “{excerptOf(thread.anchor.exact, 54)}”
+              </div>
+            )}
             {thread.messages.map((m) => {
               const mine = m.role === "human" && m.author === props.author;
               const key = `${thread.id}:${m.id}`;
@@ -849,12 +768,43 @@ export function CommentRail(props: CommentRailProps) {
                         取消
                       </button>
                     </div>
-                  ) : (
-                    <div className="ds-card-body">
-                      {suggestion ? suggestion.text : m.body}
-                      {suggestion && <button type="button" className="ds-btn" onClick={() => props.onReviewSuggestion?.(thread, suggestion.edit)}>审阅这条建议</button>}
-                    </div>
-                  )}
+                  ) : (() => {
+                    const displayText = suggestion ? suggestion.text : m.body;
+                    const longMsg = isLongMessage(displayText);
+                    const msgExpanded = expandedMsgs.has(key);
+                    return (
+                      <div className="ds-card-body-wrap">
+                        <div
+                          className={[
+                            "ds-card-body",
+                            longMsg && !msgExpanded && "ds-card-body-clamped",
+                            longMsg && msgExpanded && "ds-card-body-scroll",
+                          ].filter(Boolean).join(" ")}
+                        >
+                          {displayText}
+                        </div>
+                        {longMsg && (
+                          <button
+                            type="button"
+                            className="ds-card-body-toggle"
+                            aria-expanded={msgExpanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedMsgs((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(key)) next.delete(key);
+                                else next.add(key);
+                                return next;
+                              });
+                            }}
+                          >
+                            {msgExpanded ? "收起 ▴" : `展开全部（${displayText.length} 字） ▾`}
+                          </button>
+                        )}
+                        {suggestion && <button type="button" className="ds-btn" onClick={() => props.onReviewSuggestion?.(thread, suggestion.edit)}>审阅这条建议</button>}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

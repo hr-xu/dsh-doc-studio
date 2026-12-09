@@ -119,7 +119,38 @@ export function fuzzyResolve(doc: string, anchor: TextQuoteAnchor): ResolvedRang
  * Resolve an anchor against `doc` (L1 exact → L2 fuzzy → L3 orphan).
  */
 export function resolveAnchor(doc: string, anchor: TextQuoteAnchor): ResolvedRange | undefined {
-  if (anchor.exact.length === 0) return undefined;
+  if (anchor.exact.length === 0) {
+    // Insertion-point anchor: locate the seam between `prefix` and `suffix`, falling back to either side or hint line.
+    if (anchor.prefix.length > 0 && anchor.suffix.length > 0) {
+      const seam = nearest(allOccurrences(doc, `${anchor.prefix}${anchor.suffix}`), anchor.hintStartOffset, doc.length, anchor.prefix.length);
+      if (seam !== undefined) {
+        const pos = seam + anchor.prefix.length;
+        const line = lineAt(doc, pos);
+        return { from: pos, to: pos, startLine: line, endLine: line };
+      }
+    }
+    if (anchor.prefix.length > 0) {
+      const pHit = nearest(allOccurrences(doc, anchor.prefix), anchor.hintStartOffset, doc.length, anchor.prefix.length);
+      if (pHit !== undefined) {
+        const pos = pHit + anchor.prefix.length;
+        const line = lineAt(doc, pos);
+        return { from: pos, to: pos, startLine: line, endLine: line };
+      }
+    }
+    if (anchor.suffix.length > 0) {
+      const sHit = nearest(allOccurrences(doc, anchor.suffix), anchor.hintStartOffset, doc.length);
+      if (sHit !== undefined) {
+        const line = lineAt(doc, sHit);
+        return { from: sHit, to: sHit, startLine: line, endLine: line };
+      }
+    }
+    if (anchor.hintStartLine !== undefined) {
+      const pos = lineStart(doc, anchor.hintStartLine);
+      const line = lineAt(doc, pos);
+      return { from: pos, to: pos, startLine: line, endLine: line };
+    }
+    return undefined;
+  }
   const full = `${anchor.prefix}${anchor.exact}${anchor.suffix}`;
   let start = nearest(allOccurrences(doc, full), anchor.hintStartOffset, doc.length, anchor.prefix.length);
   let offset = anchor.prefix.length;
@@ -146,7 +177,12 @@ export function resolveThreads(
   threads.forEach((thread, index) => {
     if (!thread.anchor) return;
     const previous = thread.resolvedRange;
-    if (previous && previous.to <= doc.length && doc.slice(previous.from, previous.to) === thread.anchor.exact) {
+    if (
+      previous &&
+      thread.anchor.exact.length > 0 &&
+      previous.to <= doc.length &&
+      doc.slice(previous.from, previous.to) === thread.anchor.exact
+    ) {
       out.push({ index, range: previous });
       return;
     }

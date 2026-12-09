@@ -352,7 +352,12 @@ export function cmdKKeymap(): Extension {
           const { from, to } = view.state.selection.main;
           if (from === to) {
             const line = view.state.doc.lineAt(from);
-            if (line.text.trim().length === 0) return false;
+            if (line.text.trim().length === 0) {
+              // Blank line: trigger 0-length insertion-point Cmd+K (Cursor-style).
+              view.dispatch({ effects: EditorView.scrollIntoView(from, { y: "nearest" }) });
+              view.state.facet(cmdKHandlers).onTrigger(from, from);
+              return true;
+            }
             view.dispatch({ selection: { anchor: line.from, head: line.to }, effects: EditorView.scrollIntoView(line.from, { y: "nearest" }) });
             view.state.facet(cmdKHandlers).onTrigger(line.from, line.to);
           } else {

@@ -12,7 +12,7 @@
  *  - `measureAnchors`: y positions of every thread relative to the scroll content.
  */
 import { Facet, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
-import { Decoration, EditorView, keymap, showTooltip, type DecorationSet, type DOMEventHandlers, type Tooltip, type ViewUpdate } from "@codemirror/view";
+import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, showTooltip, type DecorationSet, type DOMEventHandlers, type Tooltip, type ViewUpdate } from "@codemirror/view";
 import { buildAnchor } from "../anchor.js";
 import type { ResolvedRange, TextQuoteAnchor } from "../types.js";
 import { marksHandlers } from "./marks.js";
@@ -69,11 +69,153 @@ export type CapsuleKind = (typeof CAPSULE_BUTTONS)[number]["kind"];
 /** Within this distance of the editor top the capsule is placed below the selection. */
 export const CAPSULE_FLIP_PX = 44;
 
+class InsertionMarkerWidget extends WidgetType {
+  constructor(
+    readonly id: string | null,
+    readonly kind: "open" | "resolved" | "handled" | "draft",
+    readonly active: boolean,
+  ) {
+    super();
+  }
+  override eq(other: InsertionMarkerWidget): boolean {
+    return this.id === other.id && this.kind === other.kind && this.active === other.active;
+  }
+  override toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    const cls = ["ds-insertion-mark", `ds-insertion-${this.kind}`];
+    if (this.active) cls.push("ds-comment-active");
+    span.className = cls.join(" ");
+    span.contentEditable = "false";
+    if (this.id) {
+      span.dataset.commentId = this.id;
+      span.title = "点击查看此处的插入批注";
+      span.textContent = "插入批注";
+    } else {
+      span.dataset.dsDraft = "1";
+      span.title = "正在此处编写插入批注";
+      span.textContent = "新批注位置";
+    }
+    return span;
+  }
+  override ignoreEvent(): boolean {
+    return false;
+  }
+}
+
+class EmptyLineHintWidget extends WidgetType {
+  constructor(
+    readonly pos: number,
+    readonly hasComment: boolean,
+    readonly hasCmdK: boolean,
+  ) {
+    super();
+  }
+  override eq(other: EmptyLineHintWidget): boolean {
+    return this.pos === other.pos && this.hasComment === other.hasComment && this.hasCmdK === other.hasCmdK;
+  }
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("span");
+    wrap.className = "ds-empty-line-hint";
+    wrap.contentEditable = "false";
+    wrap.setAttribute("aria-hidden", "true");
+    if (this.hasComment) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ds-empty-hint-btn";
+      btn.textContent = "+ 批注";
+      btn.title = "在此空行添加插入点批注 (⌘⇧M)";
+      btn.addEventListener("mousedown", (e) => { e.preventDefault(); e.stopPropagation(); });
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        startInsertionDraft(view, this.pos);
+      });
+      wrap.appendChild(btn);
+    }
+    if (this.hasComment && this.hasCmdK) {
+      const sep = document.createElement("span");
+      sep.className = "ds-empty-hint-sep";
+      sep.textContent = "·";
+      wrap.appendChild(sep);
+    }
+    if (this.hasCmdK) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ds-empty-hint-btn";
+      btn.textContent = "⌘K 插入";
+      btn.title = "在此处让 AI 直接插入内容 (⌘K)";
+      btn.addEventListener("mousedown", (e) => { e.preventDefault(); e.stopPropagation(); });
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        view.state.facet(commentsHandlers).onCmdK?.(this.pos, this.pos, "edit");
+      });
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+  override ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function buildEmptyLineHint(view: EditorView): DecorationSet {
+  if (!view.hasFocus) return Decoration.none;
+  const state = view.state;
+  if (state.readOnly) return Decoration.none;
+  const sel = state.selection.main;
+  if (!sel.empty) return Decoration.none;
+  const handlers = state.facet(commentsHandlers);
+  const hasComment = !!handlers.onStartDraft;
+  const hasCmdK = !!handlers.onCmdK;
+  if (!hasComment && !hasCmdK) return Decoration.none;
+  const pos = sel.head;
+  const line = state.doc.lineAt(pos);
+  if (line.text.trim().length > 0) return Decoration.none;
+  const cState = state.field(commentsField, false);
+  if (cState?.draft) return Decoration.none;
+  if (cState?.entries.some((e) => e.from === e.to && e.from >= line.from && e.from <= line.to)) {
+    return Decoration.none;
+  }
+  return Decoration.set([
+    Decoration.widget({ widget: new EmptyLineHintWidget(pos, hasComment, hasCmdK), side: 1 }).range(pos),
+  ]);
+}
+
+const emptyLineHintPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildEmptyLineHint(view);
+    }
+    update(update: ViewUpdate) {
+      if (
+        update.selectionSet
+        || update.docChanged
+        || update.focusChanged
+        || update.transactions.some((tr) => tr.effects.some((e) => e.is(setDraftRangeEffect) || e.is(setCommentsEffect)))
+      ) {
+        this.decorations = buildEmptyLineHint(update.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
+
 function buildDecorations(entries: CommentEntry[], active: string | null, draft: DraftRange | null): DecorationSet {
   const sorted = [...entries].sort((a, b) => a.from - b.from || a.to - b.to);
   const ranges: { from: number; to: number; deco: Decoration }[] = [];
   for (const entry of sorted) {
-    if (entry.to <= entry.from) continue;
+    if (entry.to < entry.from) continue;
+    if (entry.to === entry.from) {
+      const kind = entry.status === "resolved" ? "resolved" : entry.handled ? "handled" : "open";
+      ranges.push({
+        from: entry.from,
+        to: entry.from,
+        deco: Decoration.widget({ widget: new InsertionMarkerWidget(entry.id, kind, entry.id === active), side: 1 }),
+      });
+      continue;
+    }
     const cls = [
       "ds-comment-mark",
       entry.status === "resolved" ? "ds-comment-resolved" : entry.handled ? "ds-comment-handled" : "ds-comment-open",
@@ -81,10 +223,18 @@ function buildDecorations(entries: CommentEntry[], active: string | null, draft:
     if (entry.id === active) cls.push("ds-comment-active");
     ranges.push({ from: entry.from, to: entry.to, deco: Decoration.mark({ class: cls.join(" "), attributes: { "data-comment-id": entry.id } }) });
   }
-  if (draft && draft.to > draft.from) {
-    ranges.push({ from: draft.from, to: draft.to, deco: Decoration.mark({ class: "ds-comment-draft-mark", attributes: { "data-ds-draft": "1" } }) });
+  if (draft) {
+    if (draft.to > draft.from) {
+      ranges.push({ from: draft.from, to: draft.to, deco: Decoration.mark({ class: "ds-comment-draft-mark", attributes: { "data-ds-draft": "1" } }) });
+    } else if (draft.to === draft.from) {
+      ranges.push({
+        from: draft.from,
+        to: draft.from,
+        deco: Decoration.widget({ widget: new InsertionMarkerWidget(null, "draft", true), side: 1 }),
+      });
+    }
   }
-  return Decoration.set(ranges.map((r) => r.deco.range(r.from, r.to)), true);
+  return Decoration.set(ranges.map((r) => (r.from === r.to ? r.deco.range(r.from) : r.deco.range(r.from, r.to))), true);
 }
 
 export const commentsField = StateField.define<CommentsState>({
@@ -107,14 +257,23 @@ export const commentsField = StateField.define<CommentsState>({
     if (tr.docChanged) {
       const length = tr.newDoc.length;
       entries = entries.flatMap((entry) => {
+        if (entry.from === entry.to) {
+          const pos = Math.min(tr.changes.mapPos(entry.from, 1), length);
+          return [{ ...entry, from: pos, to: pos }];
+        }
         const from = Math.min(tr.changes.mapPos(entry.from, 1), length);
         const to = Math.min(tr.changes.mapPos(entry.to, -1), length);
         return to > from ? [{ ...entry, from, to }] : [];
       });
       if (draft) {
-        const from = Math.min(tr.changes.mapPos(draft.from, 1), length);
-        const to = Math.min(tr.changes.mapPos(draft.to, -1), length);
-        draft = to > from ? { from, to } : null;
+        if (draft.from === draft.to) {
+          const pos = Math.min(tr.changes.mapPos(draft.from, 1), length);
+          draft = { from: pos, to: pos };
+        } else {
+          const from = Math.min(tr.changes.mapPos(draft.from, 1), length);
+          const to = Math.min(tr.changes.mapPos(draft.to, -1), length);
+          draft = to > from ? { from, to } : null;
+        }
       }
       rebuild = true;
     }
@@ -310,24 +469,54 @@ export function closeContextMenu(): void {
   openMenuCleanup = null;
 }
 
+/** Open an insertion-point comment draft at a 0-length caret position (e.g. a blank line). */
+export function startInsertionDraft(view: EditorView, pos: number): boolean {
+  const handlers = view.state.facet(commentsHandlers);
+  if (!handlers.onStartDraft) return false;
+  const at = Math.max(0, Math.min(pos, view.state.doc.length));
+  const { anchor, range } = buildAnchor(view.state.doc.toString(), at, at);
+  handlers.onStartDraft(anchor, range);
+  view.dispatch({
+    selection: { anchor: at },
+    effects: [setDraftRangeEffect.of({ from: at, to: at }), setActiveCommentEffect.of(null)],
+  });
+  return true;
+}
+
 /**
- * In-editor right-click menu for a selection. Always calls `preventDefault` +
- * `stopPropagation` so the system menu never steals focus; the menu closes on
- * an outside `pointerdown`, `Escape` or scroll — never on window `blur`.
+ * In-editor right-click menu for a selection or blank/empty insertion point. Always calls
+ * `preventDefault` + `stopPropagation` so the system menu never steals focus; the menu
+ * closes on an outside `pointerdown`, `Escape` or scroll — never on window `blur`.
  */
 export function showContextMenu(view: EditorView, event: MouseEvent): boolean {
   const handlers = view.state.facet(commentsHandlers);
   // never let the system menu appear: it steals focus and kills ours
   event.preventDefault();
   event.stopPropagation();
-  // Right-clicking without a selection selects the word under the cursor.
+  let insertionPos: number | null = null;
+  // Right-clicking without a selection selects the word under the cursor, or falls back to an insertion point.
   if (view.state.selection.main.empty) {
-    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
-    if (pos === null) return true;
-    view.dispatch({ selection: { anchor: pos, head: view.state.wordAt(pos)?.to ?? pos } });
+    const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
+    const word = view.state.wordAt(pos);
+    if (word && word.to > word.from) {
+      view.dispatch({ selection: { anchor: word.from, head: word.to } });
+    } else {
+      insertionPos = pos;
+      view.dispatch({ selection: { anchor: pos } });
+    }
   }
   const selection = selectionAnchor(view);
-  if (!selection) return true;
+  if (!selection) {
+    const pos = insertionPos ?? view.state.selection.main.head;
+    const items: FloatingMenuItem[] = [];
+    if (handlers.onStartDraft) items.push({ id: "comment", label: "在此处添加批注 (⌘⇧M)", run: () => startInsertionDraft(view, pos) });
+    if (handlers.onCmdK) {
+      items.push({ id: "edit", label: "在此处 AI 插入 (⌘K)", run: () => handlers.onCmdK?.(pos, pos, "edit") });
+      items.push({ id: "ask", label: "针对上下文提问", run: () => handlers.onCmdK?.(pos, pos, "ask") });
+    }
+    showFloatingMenu(items, event.clientX, event.clientY, view.scrollDOM);
+    return true;
+  }
   const items: FloatingMenuItem[] = [];
   if (handlers.onStartDraft) items.push({ id: "comment", label: "添加批注 (⌘⇧M)", run: () => handlers.onStartDraft?.(selection.anchor, selection.range) });
   if (view.state.facet(marksHandlers).onPickMark) items.push({ id: "mark", label: "荧光笔标记… (⌘⇧1/2/3)", run: () => view.state.facet(marksHandlers).onPickMark?.({ anchor: selection.anchor, range: selection.range }) });
@@ -350,12 +539,12 @@ export function rangeOrWord(view: EditorView): { from: number; to: number } | nu
   return { from: word.from, to: word.to };
 }
 
-/** ⌘⇧M: open a comment draft for the selection (or the word under the cursor). */
+/** ⌘⇧M: open a comment draft for the selection, the word under the cursor, or an insertion point on a blank line. */
 export function startDraftFromView(view: EditorView): boolean {
-  const range = rangeOrWord(view);
-  if (!range) return false;
   const handlers = view.state.facet(commentsHandlers);
   if (!handlers.onStartDraft) return false;
+  const range = rangeOrWord(view);
+  if (!range) return startInsertionDraft(view, view.state.selection.main.head);
   const { anchor, range: resolved } = buildAnchor(view.state.doc.toString(), range.from, range.to);
   handlers.onStartDraft(anchor, resolved);
   view.dispatch({ effects: setDraftRangeEffect.of({ from: range.from, to: range.to }) });
@@ -366,6 +555,7 @@ export function startDraftFromView(view: EditorView): boolean {
 export function commentsExtension(): Extension {
   return [
     commentsField,
+    emptyLineHintPlugin,
     selectionTooltipField,
     pointerTracking,
     EditorView.updateListener.of((update: ViewUpdate) => {
@@ -375,7 +565,7 @@ export function commentsExtension(): Extension {
     EditorView.domEventHandlers({
       mousedown(event, view) {
         const target = event.target as HTMLElement | null;
-        const mark = target?.closest?.(".ds-comment-mark") as HTMLElement | null;
+        const mark = target?.closest?.(".ds-comment-mark, .ds-insertion-mark") as HTMLElement | null;
         if (mark?.dataset.commentId) {
           const id = mark.dataset.commentId;
           view.dispatch({ effects: setActiveCommentEffect.of(id) });

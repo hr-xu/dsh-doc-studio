@@ -70,6 +70,8 @@ export interface CmdKPanelProps {
   /** Top offset (px) inside the editor pane. */
   top: number;
   fileKind: "md" | "tex";
+  /** True when opened at a 0-length insertion point (e.g. a blank line) rather than a text selection. */
+  isInsertion?: boolean;
   /** Model picker (ask and edit share one choice). Omitted when the host lists no models. */
   modelPicker?: ModelPickerProps;
   onSubmit(): void;
@@ -86,10 +88,11 @@ const EDIT_PRESETS: Record<"md" | "tex", string[]> = {
   md: ["学术凝练", "语法润色", "精简降重"],
   tex: ["学术凝练", "语法润色", "更严谨的表述"],
 };
+const INSERT_PRESETS = ["补充过渡段", "举一个具体例子", "补充总结要点"];
 const ASK_PRESETS = ["解释这段推导", "检查符号一致性", "这段的论证漏洞？"];
 
 export function CmdKPanel(props: CmdKPanelProps) {
-  const { phase, mode, buffer } = props;
+  const { phase, mode, buffer, isInsertion } = props;
   const inputRef = useRef<HTMLInputElement>(null);
   const streaming = phase === "streaming";
   const done = phase === "done";
@@ -120,10 +123,10 @@ export function CmdKPanel(props: CmdKPanelProps) {
   };
 
   return (
-    <div className={`ds-cmdk ds-cmdk-${phase}`} style={{ top: Math.max(4, props.top) }} onKeyDown={onKeyDown} role="dialog" aria-label="Cmd+K 选区精修">
+    <div className={`ds-cmdk ds-cmdk-${phase}`} style={{ top: Math.max(4, props.top) }} onKeyDown={onKeyDown} role="dialog" aria-label={isInsertion ? "Cmd+K 插入内容" : "Cmd+K 选区精修"}>
       <div className="ds-cmdk-tabs" role="tablist">
         <button type="button" role="tab" aria-selected={mode === "edit"} className={mode === "edit" ? "ds-on" : ""} onClick={() => props.onModeChange("edit")} disabled={streaming || done}>
-          改写
+          {isInsertion ? "插入" : "改写"}
         </button>
         <button type="button" role="tab" aria-selected={mode === "ask"} className={mode === "ask" ? "ds-on" : ""} onClick={() => props.onModeChange("ask")} disabled={streaming || done}>
           提问
@@ -131,7 +134,7 @@ export function CmdKPanel(props: CmdKPanelProps) {
         <span className="ds-spacer" />
         {props.modelPicker && <ModelPicker {...props.modelPicker} disabled={streaming || done} />}
         {props.meta && (
-          <span className="ds-cmdk-meta" title="单次请求包含你的指令、选中文字及前后文。当前聊天记录不会随请求发送。">
+          <span className="ds-cmdk-meta" title="单次请求包含你的指令、当前内容及前后文。当前聊天记录不会随请求发送。">
             {props.meta.backend === "dsh" ? "宿主模型" : "自配模型"} · {props.meta.model}
           </span>
         )}
@@ -145,7 +148,11 @@ export function CmdKPanel(props: CmdKPanelProps) {
           <input
             ref={inputRef}
             value={props.instruction}
-            placeholder={mode === "edit" ? "一句话指令，如：改得更学术凝练 / 降重 / 检查推导" : "针对选中片段提问…"}
+            placeholder={
+              mode === "edit"
+                ? (isInsertion ? "描述要在此处插入的内容，如：补一段过渡 / 举一个具体例子" : "一句话指令，如：改得更学术凝练 / 降重 / 检查推导")
+                : (isInsertion ? "结合当前位置上下文提问…" : "针对选中片段提问…")
+            }
             onChange={(e) => props.onInstructionChange(e.target.value)}
             onKeyDown={onKeyDown}
           />
@@ -158,7 +165,7 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
       {!streaming && !done && (
         <div className="ds-cmdk-presets">
-          {(mode === "edit" ? EDIT_PRESETS[props.fileKind] : ASK_PRESETS).map((p) => (
+          {(mode === "edit" ? (isInsertion ? INSERT_PRESETS : EDIT_PRESETS[props.fileKind]) : ASK_PRESETS).map((p) => (
             <button key={p} type="button" className="ds-cmdk-chip" onClick={() => props.onInstructionChange(p)}>
               {p}
             </button>
@@ -175,10 +182,10 @@ export function CmdKPanel(props: CmdKPanelProps) {
               复制回答
             </button>
             <button type="button" className="ds-btn" onClick={() => props.onInsertBelow(buffer)}>
-              插入选区下方
+              {isInsertion ? "插入此处" : "插入选区下方"}
             </button>
             <button type="button" className="ds-btn" onClick={() => props.onSaveAsComment(buffer)}>
-              存为该选区批注
+              {isInsertion ? "存为此处批注" : "存为该选区批注"}
             </button>
             <button type="button" className="ds-btn" onClick={props.onClose}>
               关闭 <kbd>Esc</kbd>
@@ -189,7 +196,7 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
       {mode === "edit" && streaming && (
         <div className="ds-cmdk-status">
-          <span className="ds-cmdk-cursor" aria-hidden="true" /> 正在把改写流式汇入下方红绿 Diff… <kbd>Esc</kbd> 放弃
+          <span className="ds-cmdk-cursor" aria-hidden="true" /> {isInsertion ? "正在把生成内容流式插入下方红绿 Diff…" : "正在把改写流式汇入下方红绿 Diff…"} <kbd>Esc</kbd> 放弃
         </div>
       )}
       {mode === "edit" && done && (

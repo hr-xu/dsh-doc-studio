@@ -107,6 +107,12 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     importMarks: (workdir, file, sourceFile) => post("marks/import", { workdir, file, sourceFile }),
     watchSync: (input: SyncWatchInput) => post("sync/watch", input),
     resolveSync: (input: SyncResolveInput) => post("sync/resolve", input),
+    resolveAssetUrl: (workdir, file, src) => {
+      const clean = src.trim().replace(/^<|>$/g, "");
+      if (!clean) return null;
+      if (/^(https?:|data:image\/)/i.test(clean)) return clean;
+      return url(`asset?${q({ workdir, file, src: clean })}`).toString();
+    },
     async listInlineModels() {
       const catalog = await get<{ default: { backend: string; provider?: string; model: string; label: string } | null; models: InlineModelsResult['models']; unavailable?: Array<{ provider: string }> }>("inline-models");
       const selected = catalog.default;

@@ -544,7 +544,11 @@ export class CommentService {
       finalText = adapters.inline.render(stripped, rel, ranged);
       if (finalText !== options.content) updatedDocText = finalText;
     }
-    const snap = await sync.resolve(root, rel, { ...options, content: finalText });
+    const nextBaseline =
+      options.remainingChunks <= 0 && options.baselineContent === options.content
+        ? finalText
+        : options.baselineContent;
+    const snap = await sync.resolve(root, rel, { ...options, content: finalText, baselineContent: nextBaseline });
     sync.publishComments(root, rel, "mutation", {
       threads: await this.resolveThreads(root, rel, finalText, await adapters[mode].load(rel, finalText), mode),
       storageMode: mode,

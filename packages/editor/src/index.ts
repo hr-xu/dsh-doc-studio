@@ -41,7 +41,7 @@ export { InlineEditSession, cmdKKeymap, cmdKHandlers, contextWindows, CMD_K_USER
 export type { InlineRun, InlineSessionPhase, InlineEditSessionSnapshot, InlineEditSessionDeps, CmdKHandlers } from "./extensions/cmd-k.js";
 export { CommentRail } from "./components/CommentRail.js";
 export type { CommentRailProps } from "./components/CommentRail.js";
-export { isAgentHandledThread, sortThreadsForDisplay, partitionThreads, visibleEditorThreads, normalizeWheelDeltaY } from "./thread-state.js";
+export { isAgentHandledThread, sortThreadsForDisplay, partitionThreads, visibleEditorThreads, previousRoundThreadIds, normalizeWheelDeltaY } from "./thread-state.js";
 export type { PartitionedThreads } from "./thread-state.js";
 export { CmdKPanel } from "./components/CmdKPanel.js";
 export type { CmdKPanelProps, CmdKMode } from "./components/CmdKPanel.js";
@@ -58,8 +58,8 @@ export type { Mark, MarkKind, MarkMutationResult, SetMarkInput, RemoveMarkInput,
 export type { FloatingMenuItem } from "./extensions/comments.js";
 export { isRailOverlay } from "./components/DocStudioView.js";
 export type { ReviewState } from "./components/DocStudioView.js";
-export { buildReview, applyReview, reviewMarkdown, wordSegments } from "./review-model.js";
-export type { ReviewUnit, Segment } from "./review-model.js";
+export { buildReview, applyReview, reviewMarkdown, wordSegments, splitBlocks, cleanupInlineSegments } from "./review-model.js";
+export type { ReviewUnit, ReviewUnitMode, Segment, DocBlock, BlockKind } from "./review-model.js";
 export { pointAtRaw } from "./components/ReadOnlyView.js";
 export { renderMarkdownHtml } from "./components/ReadOnlyView.js";
 export { mockInlineAnswer } from "./api.js";

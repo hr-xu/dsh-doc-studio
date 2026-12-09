@@ -4,9 +4,9 @@
  */
 import { z } from "zod";
 
-/** W3C TextQuoteSelector-style anchor resolved against the raw plain text. */
+/** W3C TextQuoteSelector-style anchor resolved against the raw plain text (`exact: ""` marks an insertion point). */
 export const TextQuoteAnchorSchema = z.object({
-  exact: z.string().min(1),
+  exact: z.string(),
   prefix: z.string(),
   suffix: z.string(),
   hintStartOffset: z.number().int().nonnegative().optional(),
@@ -73,7 +73,7 @@ export const MarkSchema = z.object({
   /** Workspace-relative path. */
   file: z.string().min(1),
   kind: MarkKindSchema,
-  anchor: TextQuoteAnchorSchema,
+  anchor: TextQuoteAnchorSchema.extend({ exact: z.string().min(1) }),
   originalQuote: z.string().min(1).optional(),
   candidate: z.object({ quote: z.string(), range: ResolvedRangeSchema }).optional(),
   /** Optional one-line reason from the human; the most valuable part for a model. */

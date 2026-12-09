@@ -253,6 +253,8 @@ export interface DocStudioAdapter {
   streamInlineEdit(input: InlineEditInput, callbacks: InlineEditCallbacks, signal: AbortSignal): Promise<void>;
   /** Models the Cmd+K panel may pick from (host default first). */
   listInlineModels(): Promise<InlineModelsResult>;
+  /** Resolve a Markdown image path (relative or local absolute) into a browser-loadable URL. */
+  resolveAssetUrl?(workdir: string, file: string, src: string): string | null;
 }
 
 export interface InlineEditInput {

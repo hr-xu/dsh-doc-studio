@@ -67,6 +67,22 @@ export function visibleEditorThreads(
   });
 }
 
+/**
+ * Threads from the previous round that should be auto-archived when finishing an external
+ * diff review or starting a new round of comments:
+ *  - open threads already replied to by AI (`aiHandled`),
+ *  - open threads whose quoted text was rewritten (`orphaned`), or
+ *  - open threads already handed off to AI in an earlier `compose` (`sentIds`).
+ */
+export function previousRoundThreadIds(
+  threads: readonly CommentThread[],
+  sentIds: ReadonlySet<string> = new Set(),
+): string[] {
+  return threads
+    .filter((t) => t.status === "open" && (isAgentHandledThread(t) || t.orphaned || sentIds.has(t.id)))
+    .map((t) => t.id);
+}
+
 /** Convert a WheelEvent deltaY into CSS pixels across pixel / line / page modes. */
 export function normalizeWheelDeltaY(deltaY: number, deltaMode: number, pageHeight: number): number {
   if (deltaMode === 1) return deltaY * 16;

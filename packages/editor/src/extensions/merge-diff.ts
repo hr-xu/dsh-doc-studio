@@ -108,17 +108,159 @@ export class MergeDiffController {
   }
 
   private mergeExtension(): Extension {
-    return unifiedMergeView({
-      original: this.lastOriginal,
-      highlightChanges: true,
-      // decisions come from the plugin's own review bar: no built-in (English) buttons, no gutter
-      gutter: false,
-      allowInlineDiffs: true,
-      mergeControls: false,
-      syntaxHighlightDeletions: false,
-      // unchanged text is never collapsed unless the human asks for it
-      collapseUnchanged: this.collapse ? { margin: 3, minSize: 4 } : undefined,
-    });
+    return [
+      unifiedMergeView({
+        original: this.lastOriginal,
+        highlightChanges: true,
+        gutter: false,
+        allowInlineDiffs: true,
+        mergeControls: (type, action) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.mergeAction = type;
+          btn.className = `ds-chunk-btn ds-chunk-${type}`;
+          btn.textContent = type === "accept" ? "✓ 接受" : "✕ 放弃";
+          btn.title = type === "accept" ? "接受此处修改" : "放弃此处修改并恢复原文";
+          btn.addEventListener("mousedown", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            action(event);
+          });
+          return btn;
+        },
+        syntaxHighlightDeletions: false,
+        // unchanged text is never collapsed unless the human asks for it
+        collapseUnchanged: this.collapse ? { margin: 3, minSize: 4 } : undefined,
+      }),
+      // Higher precedence than `@codemirror/merge`'s `baseTheme`:
+      // 1) Keep chunk controls static & styled as a DSH segmented pill (never overlapping headings).
+      // 2) Stacked block diffs (`.cm-deletedChunk` + `.cm-changedLine`) use GitHub/Cursor-style
+      //    two-tone soft backgrounds with NO strikethrough or underlines; single-line inline diffs
+      //    (`.cm-inlineChangedLine`) keep crisp inline strikethrough + green underline.
+      EditorView.theme({
+        ".cm-deletedChunk": {
+          position: "relative",
+          zIndex: "3",
+          padding: "5px 8px 6px 10px",
+          margin: "8px 0 0",
+          borderLeft: "2.5px solid color-mix(in srgb, var(--ds-danger, #dc2626) 52%, transparent)",
+          borderRadius: "6px 6px 0 0",
+          backgroundColor: "color-mix(in srgb, var(--ds-danger, #dc2626) 6%, transparent)",
+        },
+        ".cm-deletedChunk:has(.cm-deletedLine)::before": {
+          content: '"原文"',
+          position: "absolute",
+          top: "7px",
+          left: "10px",
+          padding: "0 6px",
+          borderRadius: "999px",
+          fontSize: "10.5px",
+          fontWeight: "600",
+          lineHeight: "17px",
+          letterSpacing: "0.02em",
+          color: "var(--ds-danger, #dc2626)",
+          backgroundColor: "color-mix(in srgb, var(--ds-danger, #dc2626) 13%, transparent)",
+          pointerEvents: "none",
+          userSelect: "none",
+        },
+        ".cm-deletedChunk:has(> .cm-chunkButtons:only-child)": {
+          padding: "2px 0 0",
+          margin: "4px 0 2px",
+          backgroundColor: "transparent",
+          borderLeftColor: "transparent",
+        },
+        ".cm-deletedChunk .cm-deletedLine, .cm-deletedChunk .cm-deletedLine del": {
+          textDecoration: "none",
+          backgroundColor: "transparent",
+          color: "var(--dsw-alias-label-secondary, #5c6370)",
+        },
+        "&.cm-merge-b .cm-deletedChunk .cm-deletedText, .cm-deletedChunk .cm-deletedText": {
+          textDecoration: "none",
+          background: "color-mix(in srgb, var(--ds-danger, #dc2626) 16%, transparent)",
+          color: "var(--dsw-alias-label-primary, #14171f)",
+          borderRadius: "3px",
+          padding: "0 1px",
+        },
+        "&.cm-merge-b .cm-changedLine": {
+          backgroundColor: "color-mix(in srgb, var(--ds-success, #16a34a) 6.5%, transparent)",
+          borderLeft: "2.5px solid color-mix(in srgb, var(--ds-success, #16a34a) 55%, transparent)",
+          paddingLeft: "8px",
+        },
+        "&.cm-merge-b .cm-changedLine .cm-changedText": {
+          textDecoration: "none",
+          background: "color-mix(in srgb, var(--ds-success, #16a34a) 16%, transparent)",
+          borderRadius: "3px",
+          padding: "0 1px",
+        },
+        "&.cm-merge-b .cm-inlineChangedLine": {
+          backgroundColor: "color-mix(in srgb, var(--ds-success, #16a34a) 4%, transparent)",
+          borderLeft: "2.5px solid color-mix(in srgb, var(--ds-accent, #4176e6) 45%, transparent)",
+          paddingLeft: "8px",
+        },
+        "&.cm-merge-b .cm-inlineChangedLine .cm-deletedText": {
+          textDecoration: "line-through dashed",
+          textDecorationColor: "color-mix(in srgb, var(--ds-danger, #dc2626) 65%, transparent)",
+          background: "color-mix(in srgb, var(--ds-danger, #dc2626) 11%, transparent)",
+          color: "var(--dsw-alias-label-secondary, #61666b)",
+          borderRadius: "3px",
+          padding: "0 2px",
+        },
+        "&.cm-merge-b .cm-inlineChangedLine .cm-changedText": {
+          background: "color-mix(in srgb, var(--ds-success, #16a34a) 13%, transparent)",
+          textDecoration: "underline",
+          textDecorationColor: "color-mix(in srgb, var(--ds-success, #16a34a) 65%, transparent)",
+          textDecorationThickness: "1.5px",
+          textUnderlineOffset: "3px",
+          borderRadius: "3px",
+          padding: "0 1px",
+        },
+        ".cm-deletedChunk .cm-chunkButtons": {
+          position: "static",
+          insetInlineEnd: "auto",
+          display: "flex",
+          width: "fit-content",
+          marginLeft: "auto",
+          marginBottom: "4px",
+          padding: "0",
+          borderRadius: "8px",
+          overflow: "hidden",
+          border: "0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))",
+          background: "color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 94%, transparent)",
+          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.05)",
+          fontFamily: "var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif)",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button": {
+          margin: "0",
+          padding: "3px 10px",
+          border: "0",
+          borderRadius: "0",
+          background: "transparent",
+          fontSize: "11.5px",
+          fontWeight: "500",
+          lineHeight: "1.35",
+          cursor: "pointer",
+          transition: "background-color 0.12s, color 0.12s",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button + button": {
+          borderLeft: "0.5px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08))",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button.ds-chunk-accept": {
+          color: "var(--ds-success, #16a34a)",
+          background: "transparent",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button.ds-chunk-accept:hover": {
+          background: "color-mix(in srgb, var(--ds-success, #16a34a) 12%, transparent)",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button.ds-chunk-reject": {
+          color: "var(--dsw-alias-label-secondary, #61666b)",
+          background: "transparent",
+        },
+        ".cm-deletedChunk .cm-chunkButtons button.ds-chunk-reject:hover": {
+          color: "var(--ds-danger, #dc2626)",
+          background: "color-mix(in srgb, var(--ds-danger, #dc2626) 10%, transparent)",
+        },
+      }),
+    ];
   }
 
   /** Enter review mode: `original` = approved baseline, current doc = disk text. */

@@ -114,8 +114,9 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers twenty-four exact routes, five flat tools and the bundled skill", () => {
+  it("registers twenty-five exact routes, five flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
+      "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
       "GET /api/doc-studio/doc",
       "GET /api/doc-studio/events",
@@ -390,6 +391,40 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     expect(final.json.baselineHash).toBe(final.json.diskHash);
     const bad = await call("POST", "/api/doc-studio/sync/resolve", { file: "paper.md" });
     expect(bad.status).toBe(400);
+  });
+
+  it("asset route serves local relative and absolute images and blocks non-image extensions", async () => {
+    const imgDir = join(root, "assets");
+    await mkdir(imgDir, { recursive: true });
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngPath = join(imgDir, "chart.png");
+    const svgPath = join(imgDir, "diagram.svg");
+    await writeFile(pngPath, pngBytes);
+    await writeFile(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+    const assetRoute = fake.routes.get("GET /api/doc-studio/asset")!;
+    const relRes = await assetRoute.fetch(
+      new Request(`http://127.0.0.1/api/doc-studio/asset?file=paper.md&src=${encodeURIComponent("./assets/chart.png")}`),
+    );
+    expect(relRes.status).toBe(200);
+    expect(relRes.headers.get("content-type")).toBe("image/png");
+
+    const absRes = await assetRoute.fetch(
+      new Request(`http://127.0.0.1/api/doc-studio/asset?src=${encodeURIComponent(svgPath)}`),
+    );
+    expect(absRes.status).toBe(200);
+    expect(absRes.headers.get("content-type")).toBe("image/svg+xml");
+    expect(absRes.headers.get("content-security-policy")).toBe("sandbox");
+
+    const forbidden = await assetRoute.fetch(
+      new Request(`http://127.0.0.1/api/doc-studio/asset?file=paper.md&src=${encodeURIComponent("paper.md")}`),
+    );
+    expect(forbidden.status).toBe(403);
+
+    const missing = await assetRoute.fetch(
+      new Request(`http://127.0.0.1/api/doc-studio/asset?file=paper.md&src=${encodeURIComponent("./assets/nope.png")}`),
+    );
+    expect(missing.status).toBe(404);
   });
 
   it("events: rotates gracefully after the configured period and streams live sync events", async () => {

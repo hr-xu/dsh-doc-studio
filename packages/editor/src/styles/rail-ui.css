@@ -238,6 +238,18 @@
 .ds-card-summary-location { flex: none; color: var(--dsw-alias-label-secondary, #61666b); font-size: 11px; font-variant-numeric: tabular-nums; }
 .ds-card-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-card-summary-chevron { flex: none; color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; }
+.ds-rail .ds-card-restore-quick {
+  flex: none;
+  margin-right: 4px;
+  padding: 1px 7px;
+  font-size: 11px;
+  color: var(--ds-accent, #4176e6);
+  border: 1px solid color-mix(in srgb, var(--ds-accent, #4176e6) 28%, transparent);
+  background: color-mix(in srgb, var(--ds-accent, #4176e6) 8%, transparent);
+}
+.ds-rail .ds-card-restore-quick:hover {
+  background: color-mix(in srgb, var(--ds-accent, #4176e6) 16%, transparent);
+}
 .ds-card-badge {
   flex: none;
   padding: 0 5px;
@@ -254,4 +266,30 @@
 }
 .ds-card-detail { margin-top: 2px; }
 .ds-card-detail .ds-card-compose { position: static; flex-wrap: wrap; margin-inline: 0; }
-.ds-card-detail .ds-card-compose textarea { flex: 1 1 100%; min-width: 0; box-sizing: border-box; }
+.ds-card-detail .ds-card-compose textarea { flex: 1 1 100%; min-width: 0; box-sizing: border-box; max-height: 220px; overflow-y: auto; }
+.ds-card-body-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.ds-card-body-wrap .ds-card-body { width: 100%; }
+.ds-card-body.ds-card-body-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ds-card-body.ds-card-body-scroll {
+  max-height: 45vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+.ds-card-body-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--ds-accent, #4176e6);
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 0;
+  cursor: pointer;
+  opacity: 0.88;
+}
+.ds-card-body-toggle:hover { opacity: 1; text-decoration: underline; }
+.ds-draft-excerpt.ds-draft-insertion { font-style: normal; color: var(--ds-marker-edge); }

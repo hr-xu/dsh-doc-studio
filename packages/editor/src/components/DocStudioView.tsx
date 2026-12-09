@@ -23,9 +23,10 @@ import type { ResolveProgress } from "../extensions/merge-diff.js";
 import type { TextQuoteAnchor, ResolvedRange, CommentThread, ComposerPointer, DocStudioAdapter, StorageMode, StudioEvent, SyncState } from "../types.js";
 import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type Mark, type MarkKind } from "../types.js";
 import { CommentRail } from "./CommentRail.js";
+import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
-import { isAgentHandledThread, partitionThreads, visibleEditorThreads } from "../thread-state.js";
+import { isAgentHandledThread, partitionThreads, previousRoundThreadIds, visibleEditorThreads } from "../thread-state.js";
 
 export type ViewMode = EditorMode | "read";
 
@@ -163,12 +164,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [markPop, setMarkPop] = useState<{ target?: MarkTarget; markId?: string; top: number } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [aiHandledOpen, setAiHandledOpen] = useState(false);
-  const [postReviewPrompt, setPostReviewPrompt] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [autoArchiveNotice, setAutoArchiveNotice] = useState<{ ids: string[]; label: string } | null>(null);
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
   const aiHandledOpenRef = useRef(false);
   aiHandledOpenRef.current = aiHandledOpen;
   const prevMergeActiveRef = useRef(false);
+  const sentRoundIdsRef = useRef<Set<string>>(new Set());
+  const autoArchiveRef = useRef<(labelPrefix: string) => Promise<void>>(async () => {});
   const [anchors, setAnchors] = useState<Map<string, AnchorY>>(new Map());
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -181,8 +185,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [cmdk, setCmdk] = useState<CmdKState>(CMDK_IDLE);
   const [draftSnap, setDraftSnap] = useState<DraftSnapshot>({ draft: null, text: "", submitting: false, error: null });
   const [draftY, setDraftY] = useState<number | null>(null);
-  /** The rail is shown while there is something to show, or after the user opened it. */
+  /** The rail is shown only when the user opens it; single comments float beside the text when closed. */
   const [railPinned, setRailPinned] = useState(false);
+  /** Vertical offset (px) inside `.ds-editor-pane` for the Notion-style floating comment popover. */
+  const [commentPopTop, setCommentPopTop] = useState(8);
   /** Width of the OUTER `.ds-body` (independent of the rail being docked or floating). */
   const [bodyWidth, setBodyWidth] = useState(1200);
   const [reviewState, setReviewState] = useState<ReviewState | null>(null);
@@ -213,6 +219,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const candidateStart = useRef({ dirty: false, baseHash: "" });
   const eventsAbort = useRef<AbortController | null>(null);
   const anchorTopRef = useRef<(pos: number) => number>(() => 8);
+  const saveRef = useRef<() => Promise<void>>(async () => {});
+  const resolveAssetUrl = useCallback(
+    (src: string): string | null => {
+      const currentFile = fileRef.current;
+      if (!currentFile || !adapter.resolveAssetUrl) return null;
+      return adapter.resolveAssetUrl(workdir, currentFile, src);
+    },
+    [adapter, workdir],
+  );
+  const resolveAssetUrlRef = useRef(resolveAssetUrl);
+  resolveAssetUrlRef.current = resolveAssetUrl;
   fileRef.current = file;
   threadsRef.current = threads;
   marksRef.current = marks;
@@ -259,13 +276,27 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   );
 
   const getDoc = () => editor.current?.view.state.doc.toString() ?? "";
-  const replaceDoc = useCallback((text: string) => {
+  const replaceDoc = useCallback((text: string, options?: { preserveScroll?: boolean }) => {
     const view = editor.current?.view;
     if (!view) return;
     if (view.state.doc.toString() === text) return;
+    const preserve = options?.preserveScroll !== false;
+    const prevScroll = preserve ? view.scrollDOM.scrollTop : 0;
+    const prevSel = preserve ? view.state.selection.main : null;
+    const nextAnchor = prevSel ? Math.min(prevSel.anchor, text.length) : 0;
+    const nextHead = prevSel ? Math.min(prevSel.head, text.length) : 0;
     suppressDirty.current = true;
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: text },
+      ...(preserve ? { selection: { anchor: nextAnchor, head: nextHead } } : {}),
+    });
     suppressDirty.current = false;
+    if (preserve) {
+      view.scrollDOM.scrollTop = prevScroll;
+      requestAnimationFrame(() => {
+        if (editor.current?.view === view) view.scrollDOM.scrollTop = prevScroll;
+      });
+    }
   }, []);
 
   const pushEntries = useCallback((list: CommentThread[]) => {
@@ -426,9 +457,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setBaselineHash(state.baselineHash);
         return;
       }
-      // Read view: an external change becomes a word-level review IN the preview (no switch to the editor).
-      // The file already changed on disk, so the editor text follows the disk; "恢复此处原文" writes back.
-      if (fileKind(state.file) === "md" && modeRef.current !== "source" && !dirtyRef.current && state.mergedText === undefined) {
+      // Read view: an external change becomes a block-level review IN the preview (editor modes stay in mergeDiff).
+      if (fileKind(state.file) === "md" && modeRef.current === "read" && !dirtyRef.current && state.mergedText === undefined) {
         const units = buildReview(state.baselineText, state.diskText);
         replaceDoc(state.diskText);
         reanchor();
@@ -468,7 +498,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         dirtyRef.current = false;
         setActiveId(null);
         setAiHandledOpen(false);
-        setPostReviewPrompt(false);
+        setArchiveOpen(false);
+        setAutoArchiveNotice(null);
+        sentRoundIdsRef.current.clear();
         setConflict(null);
         editor.current?.mergeDiff.exit();
         setReview(null);
@@ -477,7 +509,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         prevModeBeforeReview.current = null;
         setModeTracked("live");
         const initialDoc = payload.updatedDocText ?? payload.content;
-        replaceDoc(initialDoc);
+        replaceDoc(initialDoc, { preserveScroll: false });
         if (editor.current) editor.current.setKind(fileKind(path));
         applyThreads(payload.threads, initialDoc, payload.marks ?? []);
         setMarkPop(null);
@@ -503,6 +535,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       doc: "",
       kind: "md",
       mode: "live",
+      resolveAssetUrl: (src) => resolveAssetUrlRef.current(src),
       markHandlers: {
         onPickMark: (target, kind) => {
           const actions = markActionsRef.current;
@@ -523,7 +556,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         },
       },
       handlers: {
-        onSave: () => void save(),
+        onSave: () => void saveRef.current(),
         onDocChanged: (doc) => {
           if (suppressDirty.current) return;
           setDirty(true);
@@ -537,7 +570,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           }, DIRTY_SYNC_DEBOUNCE);
         },
         onStartDraft: (anchor: TextQuoteAnchor, range: ResolvedRange) => startDraft(anchor, range),
-        onSelect: (id) => { setActiveId(id); setRailPinned(true); },
+        onSelect: (id) => {
+          setMarkPop(null);
+          setActiveId(id);
+          if (!railPinnedRef.current) {
+            const t = threadsRef.current.find((item) => item.id === id);
+            setCommentPopTop(Math.max(8, anchorTopRef.current(t?.resolvedRange?.from ?? 0)));
+          }
+        },
         onCmdK: (from, to, mode) => {
           session.current?.dismiss();
           setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: mode ?? "edit", top: anchorTopRef.current(from) });
@@ -569,14 +609,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           prevMergeActiveRef.current = active;
           setReview(active ? { remaining } : null);
           if (active) {
-            setPostReviewPrompt(false);
+            setAutoArchiveNotice(null);
             if (modeRef.current === "read") {
               prevModeBeforeReview.current = "read";
               setModeTracked("live");
             }
           } else {
-            if (wasActive && remaining === 0 && threadsRef.current.some(isAgentHandledThread)) {
-              setPostReviewPrompt(true);
+            if (wasActive && remaining === 0) {
+              void autoArchiveRef.current("审阅完成，已自动归档");
             }
             if (prevModeBeforeReview.current === "read") {
               prevModeBeforeReview.current = null;
@@ -640,14 +680,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         const nextDoc = res.updatedDocText ?? getDoc();
         if (res.updatedDocText) replaceDoc(res.updatedDocText);
         applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], nextDoc);
-        setActiveId(res.thread.id);
+        // Auto-collapse newly submitted comments back to compact 1-line cards so long notes never hog the rail.
+        setActiveId(null);
         void range;
       },
       onChange: (snap) => {
         setDraftSnap(snap);
         const view = editor.current?.view;
         if (view) view.dispatch({ effects: setDraftRangeEffect.of(snap.draft ? { from: snap.draft.range.from, to: snap.draft.range.to } : null) });
-        if (snap.draft) setRailPinned(true);
       },
     });
     const scroll = instance.view.scrollDOM;
@@ -659,21 +699,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       return Math.max(4, coords.top - pane.top - 8);
     };
     anchorTopRef.current = anchorTop;
-    const schedule = () =>
+    const schedule = () => {
+      if (!cmdkRef.current.open) return;
       instance.view.requestMeasure({
-        read: (v) => {
-          const d = draftCtl.current?.snapshot.draft;
-          const anchors = measureAnchors(v, d ? [{ id: DRAFT_ANCHOR_ID, from: d.range.from, to: d.range.to }] : []);
-          return { anchors, top: cmdkRef.current.open ? anchorTop(cmdkRef.current.from) : null, draftY: anchors.find((x) => x.id === DRAFT_ANCHOR_ID)?.y ?? null };
-        },
-        write: ({ anchors: a, top, draftY: dy }) => {
-          setAnchors(new Map(a.filter((x) => x.id !== DRAFT_ANCHOR_ID).map((x) => [x.id, x])));
-          setDraftY(dy);
-          if (top !== null) setCmdk((c) => (c.open && Math.abs(c.top - top) > 1 ? { ...c, top } : c));
+        read: () => anchorTop(cmdkRef.current.from),
+        write: (top) => {
+          setCmdk((c) => (c.open && Math.abs(c.top - top) > 1 ? { ...c, top } : c));
         },
       });
+    };
     measureEditor.current = schedule;
-    schedule();
     scroll.addEventListener("scroll", schedule, { passive: true });
     const ro = new ResizeObserver(() => {
       if (scroll.clientHeight) setViewportHeight(scroll.clientHeight);
@@ -772,14 +807,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     const view = editor.current?.view;
     if (view) view.dispatch({ effects: setActiveCommentEffect.of(activeId) });
-    if (activeId) {
-      const thread = threads.find((t) => t.id === activeId);
+    if (activeId && railPinnedRef.current) {
+      const thread = threadsRef.current.find((t) => t.id === activeId);
       const range = thread?.resolvedRange;
       if (view && range && modeRef.current !== "read") {
         view.dispatch({ effects: EditorView.scrollIntoView(Math.min(range.from, view.state.doc.length), { y: "nearest" }) });
       }
     }
-  }, [activeId, threads]);
+  }, [activeId]);
 
   const save = useCallback(async () => {
     const path = fileRef.current;
@@ -799,6 +834,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setBusy(false);
     }
   }, [adapter, workdir, busy, reanchor, replaceDoc]);
+  saveRef.current = save;
 
   /** A human Accept/Reject happened in the merge view → write the decision to disk. */
   const onResolveProgress = useCallback(
@@ -825,10 +861,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     [adapter, workdir, replaceDoc, reanchor],
   );
 
-  /** 💬 批注: open a local draft (no request yet); the range stays highlighted in the editor. */
-  const startDraft = (anchor: TextQuoteAnchor, range: ResolvedRange) => {
+  /** 💬 批注: open a local draft (no request yet); floats beside the text when the rail is closed. */
+  const startDraft = (anchor: TextQuoteAnchor, range: ResolvedRange, top?: number) => {
+    void autoArchiveRef.current("已自动归档上一轮");
+    setArchiveOpen(false);
     setActiveId(null);
-    setRailPinned(true);
+    setMarkPop(null);
+    if (!railPinnedRef.current) {
+      session.current?.dismiss();
+      setCmdk(CMDK_IDLE);
+      setCommentPopTop(Math.max(8, top ?? anchorTopRef.current(range.from)));
+    }
     draftCtl.current?.start(anchor, range);
   };
   const cancelDraft = () => {
@@ -867,7 +910,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         }
         if (latestDoc !== getDoc()) replaceDoc(latestDoc);
         applyThreads(nextList, latestDoc);
-        if (status === "resolved") setPostReviewPrompt(false);
+        if (status === "resolved" && activeIdRef.current && threadIds.includes(activeIdRef.current)) {
+          setActiveId(null);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         throw e;
@@ -876,33 +921,43 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     [adapter, workdir, applyThreads, replaceDoc],
   );
 
-  // ---- read-view review (candidate draft) ----
-  const decide = (unit: ReviewUnit, kind: "accepted" | "rejected") =>
-    setReviewState((r) => {
-      if (!r) return r;
-      const next = { ...r, accepted: new Set(r.accepted), rejected: new Set(r.rejected) };
-      next.accepted.delete(unit.id);
-      next.rejected.delete(unit.id);
-      next[kind].add(unit.id);
-      return next;
-    });
+  const autoArchivePreviousRound = useCallback(
+    async (labelPrefix: string) => {
+      const ids = previousRoundThreadIds(threadsRef.current, sentRoundIdsRef.current);
+      if (ids.length === 0) return;
+      for (const id of ids) sentRoundIdsRef.current.delete(id);
+      try {
+        await batchResolve(ids, "resolved");
+        setAutoArchiveNotice({ ids, label: `${labelPrefix} ${ids.length} 条批注` });
+      } catch {
+        // batchResolve already surfaces the error banner
+      }
+    },
+    [batchResolve],
+  );
+  autoArchiveRef.current = autoArchivePreviousRound;
+
+  // ---- read-view review (candidate draft / external preview review) ----
+  const [finishingReview, setFinishingReview] = useState(false);
+
   /**
    * Write the decisions back — once. The review (and its selections) stays on screen until the
    * write succeeded, so a conflict never loses what the human decided.
    */
-  const finishReview = async () => {
-    if (!reviewState || !file || finishingRef.current || reviewState.units.some(u => !reviewState.accepted.has(u.id) && !reviewState.rejected.has(u.id))) return;
-    const { source, baseHash } = reviewState;
-    const accepted = reviewState.units.filter((u) => reviewState.accepted.has(u.id));
+  const finishReview = async (stateOverride?: ReviewState) => {
+    const activeReview = stateOverride ?? reviewStateRef.current;
+    if (!activeReview || !file || finishingRef.current || activeReview.units.some((u) => !activeReview.accepted.has(u.id) && !activeReview.rejected.has(u.id))) return;
+    const { source, baseHash } = activeReview;
+    const accepted = activeReview.units.filter((u) => activeReview.accepted.has(u.id));
     // concurrency guard: the text the review was built from must still be what we hold
     const current = getDoc();
-    const base = source === "external" ? reviewState.candidate : reviewState.original;
+    const base = source === "external" ? activeReview.candidate : activeReview.original;
     if (current !== base) {
       setError("正文在审阅期间发生了变化，请重新打开文档后再审阅。");
       return;
     }
-    const finalText = applyReview(reviewState.original, reviewState.candidate, reviewState.units, reviewState.accepted);
-    if (reviewState.localDraft) {
+    const finalText = applyReview(activeReview.original, activeReview.candidate, activeReview.units, activeReview.accepted);
+    if (activeReview.localDraft) {
       replaceDoc(finalText);
       setDirty(true);
       dirtyRef.current = true;
@@ -911,13 +966,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       return;
     }
     finishingRef.current = true;
+    setFinishingReview(true);
     try {
       if (source === "external") {
-        // The file already changed on disk. EVERY decision — including "keep the current
-        // version" everywhere — is written back in one call so the approved baseline moves
-        // on; expectedHash (the disk text the human saw) refuses to overwrite a newer disk.
+        // The file already changed on disk. EVERY decision — including accepting everything —
+        // is written back in one call so the approved baseline moves on immediately.
         const res = await adapter.resolveSync({ workdir, file, content: finalText, baselineContent: finalText, remainingChunks: 0, expectedHash: baseHash });
-        replaceDoc(finalText);
+        replaceDoc(res.updatedDocText ?? finalText);
         setBaselineHash(res.baselineHash);
       } else {
         // hunk by hunk onto the base the candidate was produced from; a stale base (409) is refused
@@ -925,7 +980,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           workdir,
           file,
           baseHash,
-          edits: accepted.map((u) => ({ from: u.origFrom, to: u.origTo, insert: reviewState.candidate.slice(u.candFrom, u.candTo) })),
+          edits: accepted.map((u) => ({ from: u.origFrom, to: u.origTo, insert: activeReview.candidate.slice(u.candFrom, u.candTo) })),
         });
         replaceDoc(res.content ?? finalText);
         setBaselineHash(res.baselineHash);
@@ -934,15 +989,42 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setDirty(false);
       dirtyRef.current = false;
       reanchor();
-      if (source === "external" && threadsRef.current.some(isAgentHandledThread)) {
-        setPostReviewPrompt(true);
+      if (source === "external") {
+        void autoArchiveRef.current("审阅完成，已自动归档");
       }
     } catch (e) {
       // keep the review and its selections; the human can retry or re-open the document
       setError(`${source === "external" ? "写回决定失败" : "保存修改失败"}${e instanceof Error ? `：${e.message}` : ""}`);
     } finally {
       finishingRef.current = false;
+      setFinishingReview(false);
     }
+  };
+
+  const decide = (unit: ReviewUnit, kind: "accepted" | "rejected") => {
+    const cur = reviewStateRef.current;
+    if (!cur) return;
+    const next: ReviewState = { ...cur, accepted: new Set(cur.accepted), rejected: new Set(cur.rejected) };
+    next.accepted.delete(unit.id);
+    next.rejected.delete(unit.id);
+    next[kind].add(unit.id);
+    setReviewState(next);
+    if (next.units.every((u) => next.accepted.has(u.id) || next.rejected.has(u.id))) {
+      void finishReview(next);
+    }
+  };
+
+  const decideAll = (kind: "accepted" | "rejected") => {
+    const cur = reviewStateRef.current;
+    if (!cur) return;
+    const next: ReviewState = { ...cur, accepted: new Set(cur.accepted), rejected: new Set(cur.rejected) };
+    for (const u of cur.units) {
+      if (!next.accepted.has(u.id) && !next.rejected.has(u.id)) {
+        next[kind].add(u.id);
+      }
+    }
+    setReviewState(next);
+    void finishReview(next);
   };
   const markedText = useMemo(() => reviewState ? reviewMarkdown(reviewState.original, reviewState.units, reviewState.accepted, reviewState.rejected) : null, [reviewState]);
   const displayedMarks = markedText === null ? marks : undefined;
@@ -1010,17 +1092,20 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     if (cmdk.open) void loadInlineModels();
   }, [cmdk.open, loadInlineModels]);
 
-  /** Ask → insert the answer right below the selection's last line. */
+  /** Ask → insert the answer right at an empty insertion point or below the selection's last line. */
   const insertAnswerBelow = (text: string) => {
     const view = editor.current?.view;
     const c = cmdkRef.current;
     if (!view) return;
     const line = view.state.doc.lineAt(Math.min(Math.max(c.from, c.to - 1), view.state.doc.length));
+    const isBlankInsert = c.from === c.to && line.text.trim().length === 0;
+    const insertAt = isBlankInsert ? c.from : line.to;
+    const insertText = isBlankInsert ? `${text.trim()}` : `\n\n${text.trim()}\n`;
     suppressDirty.current = true;
     view.dispatch({
-      changes: { from: line.to, insert: `\n\n${text.trim()}\n` },
+      changes: { from: insertAt, insert: insertText },
       annotations: Transaction.userEvent.of("input.cmdk"),
-      selection: { anchor: line.to + 2 },
+      selection: { anchor: insertAt + (isBlankInsert ? insertText.length : 2) },
     });
     suppressDirty.current = false;
     setDirty(true);
@@ -1161,12 +1246,101 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const pendingCount = partitioned.pending.length;
   const aiHandledCount = partitioned.aiHandled.length;
   const openCount = pendingCount + aiHandledCount;
-  useEffect(() => {
-    if (aiHandledCount === 0) setPostReviewPrompt(false);
-  }, [aiHandledCount]);
-  // the rail stays collapsed by default (even with comments); open it on demand or while a draft is being written
-  const railVisible = draftSnap.draft !== null || railPinned;
+  // Right list rail stays collapsed by default; single highlights & drafts float cleanly beside the text.
+  const railVisible = railPinned;
   const railOverlay = isRailOverlay(bodyWidth);
+
+  // Dismiss the Notion-style floating comment popover on Escape or outside click (never discards typed draft text).
+  const hasFloatingComment = !railVisible && !reviewState && (draftSnap.draft !== null || activeThread !== undefined);
+  useEffect(() => {
+    if (!hasFloatingComment) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (draftSnap.draft) draftCtl.current?.cancel();
+      else setActiveId(null);
+    };
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.(".ds-float-comment, .ds-comment-mark, .ds-insertion-mark, .ds-capsule, .ds-context-menu, .ds-empty-line-hint")) {
+        return;
+      }
+      if (activeIdRef.current !== null) setActiveId(null);
+      if (draftSnap.draft && draftSnap.text.trim().length === 0) {
+        draftCtl.current?.cancel();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    document.addEventListener("mousedown", onDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("mousedown", onDown, true);
+    };
+  }, [hasFloatingComment, draftSnap.draft, draftSnap.text]);
+
+  const floatingComment = hasFloatingComment && file ? (
+    <FloatingCommentPopover
+      key={draftSnap.draft ? `draft-${draftSnap.draft.range.from}` : activeThread?.id ?? "none"}
+      top={commentPopTop}
+      author={author}
+      openCount={openCount}
+      thread={draftSnap.draft ? null : activeThread ?? null}
+      draft={draftSnap.draft}
+      draftText={draftSnap.text}
+      draftSubmitting={draftSnap.submitting}
+      draftError={draftSnap.error}
+      onDraftText={(t) => draftCtl.current?.updateText(t)}
+      onDraftSubmit={() => void submitDraft()}
+      onDraftCancel={cancelDraft}
+      onReply={async (threadId, body) => {
+        await mutate(() => adapter.replyComment({ workdir, file: file ?? "", threadId, body, author, role: "human" }));
+      }}
+      onResolve={async (threadId, status) => {
+        await mutate(() => adapter.resolveComment({ workdir, file: file ?? "", threadId, status }));
+      }}
+      onEditMessage={async (threadId, messageId, body) => {
+        await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));
+      }}
+      onDeleteMessage={async (threadId, messageId) => {
+        try {
+          const res = await adapter.deleteMessage({ workdir, file: file ?? "", threadId, messageId });
+          const nextDoc = res.updatedDocText ?? getDoc();
+          if (res.updatedDocText) replaceDoc(res.updatedDocText);
+          applyThreads(res.threads, nextDoc);
+          if (res.removedThread && activeIdRef.current === threadId) setActiveId(null);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }}
+      onDeleteThread={async (threadId) => {
+        try {
+          const res = await adapter.deleteThread({ workdir, file: file ?? "", threadId });
+          const nextDoc = res.updatedDocText ?? getDoc();
+          if (res.updatedDocText) replaceDoc(res.updatedDocText);
+          applyThreads(res.threads, nextDoc);
+          if (activeIdRef.current === threadId) setActiveId(null);
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }}
+      onReviewSuggestion={file && fileKind(file) === "md" ? (thread, edit) => {
+        if (dirtyRef.current || reviewState || review || conflict || cmdk.open) {
+          setError("请先保存当前编辑或完成进行中的审阅，再打开这条建议。");
+          return;
+        }
+        const original = getDoc();
+        const candidate = proposedDocument(original, thread, edit);
+        if (candidate === null) { setError("建议引用的原文已经改变或有多个匹配，请在讨论中重新核对。"); return; }
+        setModeTracked("read");
+        setRailPinned(false);
+        setReviewState({ original, candidate, units: buildReview(original, candidate), accepted: new Set(), rejected: new Set(), source: "candidate", baseHash: baselineHashRef.current });
+      } : undefined}
+      onOpenRail={() => setRailPinned(true)}
+      onClose={() => {
+        if (draftSnap.draft) cancelDraft();
+        else setActiveId(null);
+      }}
+    />
+  ) : null;
   const [moreOpen, setMoreOpen] = useState(false);
   const [importFiles, setImportFiles] = useState<string[] | null>(null);
   const [importSource, setImportSource] = useState("");
@@ -1335,56 +1509,32 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     </div>
   );
 
-  // Chunk-level review of the editor merge view (used when the human has unsaved edits and the
-  // disk changed): the inline controls are OFF, every decision is made from this bar.
-  const [chunkIndex, setChunkIndex] = useState(0);
+  // Chunk-level review of the editor merge view: each chunk carries inline「✓ 接受 / ✕ 放弃」controls;
+  // this bar provides an overview, prev/next chunk jump, and bulk accept/reject.
   const total = review?.remaining ?? 0;
   const goChunk = (dir: -1 | 1) => {
     if (!merge) return;
-    if (dir > 0) {
-      if (merge.next()) setChunkIndex((i) => Math.min(total - 1, i + 1));
-    } else if (merge.prev()) setChunkIndex((i) => Math.max(0, i - 1));
+    if (dir > 0) merge.next();
+    else merge.prev();
   };
-  const decideChunk = (kind: "accept" | "reject") => {
-    if (!merge) return;
-    if (kind === "accept") merge.accept();
-    else merge.reject();
-    setChunkIndex((i) => Math.max(0, Math.min(total - 2, i)));
-  };
-  const [reviewMore, setReviewMore] = useState(false);
   const reviewBar = review && merge && (
     <div className="ds-review-bar" role="region" aria-label="外部变更审阅">
       <span className="ds-review-title">
-        外部变更 · 第 {Math.min(chunkIndex + 1, total)} / {total} 处{stashedDraft.current !== null ? " · 本地草稿已暂存" : ""}
+        外部变更 · 剩余 {total} 处{stashedDraft.current !== null ? " · 本地草稿已暂存" : ""}
       </span>
       <span className="ds-spacer" />
-      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(-1)} title="上一处" aria-label="上一处">
+      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(-1)} title="跳到上一处修改" aria-label="上一处">
         ‹
       </button>
-      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(1)} title="下一处" aria-label="下一处">
+      <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(1)} title="跳到下一处修改" aria-label="下一处">
         ›
       </button>
-      <button type="button" className="ds-btn ds-btn-accept" onClick={() => decideChunk("accept")} title="接受当前这一处修改">
-        接受
+      <button type="button" className="ds-btn ds-btn-accept" onClick={() => merge.acceptAll()} title="接受全部剩余修改">
+        全部接受
       </button>
-      <button type="button" className="ds-btn ds-btn-reject" onClick={() => decideChunk("reject")} title="把当前这一处恢复为原文">
-        保留原文
+      <button type="button" className="ds-btn ds-btn-reject" onClick={() => merge.rejectAll()} title="放弃全部剩余修改并恢复原文">
+        全部放弃
       </button>
-      <span className="ds-more">
-        <button type="button" className={`ds-btn ds-icon-btn ${reviewMore ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setReviewMore((v) => !v)}>
-          <MoreIcon />
-        </button>
-        {reviewMore && (
-          <div className="ds-popover ds-popover-menu" role="menu">
-            <button type="button" role="menuitem" className="ds-btn" onClick={() => { merge.acceptAll(); setReviewMore(false); }}>
-              全部接受
-            </button>
-            <button type="button" role="menuitem" className="ds-btn" onClick={() => { merge.rejectAll(); setReviewMore(false); }}>
-              全部保留原文
-            </button>
-          </div>
-        )}
-      </span>
     </div>
   );
 
@@ -1414,6 +1564,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               error={cmdk.error}
               top={cmdk.top}
               fileKind={kind}
+              isInsertion={cmdk.from === cmdk.to}
               modelPicker={{
                 value: inlineModel,
                 current: inlineModels?.current ?? null,
@@ -1439,32 +1590,34 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             />
   ) : null;
 
-  const postReviewBar = postReviewPrompt && aiHandledCount > 0 && !review && !reviewState && (
-    <div className="ds-post-review-bar" role="status" aria-label="批注归档提示">
-      <span className="ds-post-review-text">
-        审阅已完成 · AI 已回复本轮 {aiHandledCount} 条批注
-      </span>
+  const postReviewBar = autoArchiveNotice && !review && !reviewState && (
+    <div className="ds-post-review-bar" role="status" aria-label="批注自动归档提示">
+      <span className="ds-post-review-text">{autoArchiveNotice.label}</span>
       <span className="ds-spacer" />
-      <button
-        type="button"
-        className="ds-btn ds-btn-primary"
-        onClick={() => void batchResolve(partitioned.aiHandled.map((t) => t.id), "resolved")}
-      >
-        全部归档
-      </button>
       <button
         type="button"
         className="ds-btn"
         onClick={() => {
           setRailPinned(true);
-          setAiHandledOpen(true);
-          setPostReviewPrompt(false);
+          setArchiveOpen(true);
+          setAutoArchiveNotice(null);
         }}
       >
-        逐条查看
+        查看归档
       </button>
-      <button type="button" className="ds-btn" onClick={() => setPostReviewPrompt(false)}>
-        稍后
+      <button
+        type="button"
+        className="ds-btn"
+        onClick={() => {
+          const ids = autoArchiveNotice.ids;
+          setAutoArchiveNotice(null);
+          void batchResolve(ids, "open");
+        }}
+      >
+        撤销
+      </button>
+      <button type="button" className="ds-btn" onClick={() => setAutoArchiveNotice(null)}>
+        知道了
       </button>
     </div>
   );
@@ -1488,12 +1641,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           <div ref={editorHost} className="ds-editor-mount" />
           {cmdk.open && file && mode !== "read" && cmdkPanel}
           {mode !== "read" && !reviewState && markCard}
+          {mode !== "read" && !reviewState && floatingComment}
         </div>
         {(mode === "read" || (reviewState !== null && !review)) && file && (
           <div className="ds-editor-pane">
             <ReadOnlyView
               file={file}
               content={markedText ?? getDoc()}
+              resolveAssetUrl={resolveAssetUrl}
               threads={displayedThreads}
               marks={activeMarkKinds.length > 0 ? displayedMarks?.filter((m) => visibleMarkKinds[m.kind]) : undefined}
               activeId={activeId}
@@ -1508,6 +1663,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               review={
                 reviewState
                   ? {
+                      original: reviewState.original,
+                      candidate: reviewState.candidate,
                       units: reviewState.units,
                       accepted: reviewState.accepted,
                       rejected: reviewState.rejected,
@@ -1523,11 +1680,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               }
               draftRange={draftSnap.draft?.range ?? null}
               onStartDraft={reviewState ? undefined : startDraft}
-              onSelectThread={(id) => { setActiveId(id); setRailPinned(true); }}
-              onMeasureAnchors={(list) => {
-                setAnchors(new Map(list.filter((x) => x.id !== DRAFT_ANCHOR_ID).map((x) => [x.id, x])));
-                const dy = list.find((x) => x.id === DRAFT_ANCHOR_ID)?.y ?? null;
-                setDraftY(dy);
+              onSelectThread={(id, panelTop) => {
+                setMarkPop(null);
+                setActiveId(id);
+                if (!railPinnedRef.current && panelTop !== undefined) {
+                  setCommentPopTop(Math.max(8, panelTop));
+                }
               }}
               onHeight={(h) => setViewportHeight(h)}
               onCmdK={reviewState ? undefined : (from, to, mode: CmdKMode, top) => {
@@ -1537,6 +1695,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             />
             {cmdk.open && cmdkPanel}
             {!reviewState && markCard}
+            {!reviewState && floatingComment}
             {reviewState && (
               <div className="ds-review-bar ds-review-inline" role="region" aria-label="修改审阅">
                 <span className="ds-review-title">
@@ -1549,24 +1708,29 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 <button type="button" className="ds-btn ds-icon-btn" aria-label="下一处" title="下一处" disabled={reviewIndex >= pendingUnits.length - 1} onClick={() => setReviewIndex((i) => Math.min(pendingUnits.length - 1, i + 1))}>
                   ›
                 </button>
-                <span className="ds-more">
-                  <button type="button" className={`ds-btn ds-icon-btn ${reviewMore ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setReviewMore((v) => !v)}>
-                    <MoreIcon />
-                  </button>
-                  {reviewMore && (
-                    <div className="ds-popover ds-popover-menu" role="menu">
-                      <button type="button" role="menuitem" className="ds-btn" onClick={() => { setReviewState((r) => (r ? { ...r, accepted: new Set(r.units.map((u) => u.id)), rejected: new Set() } : r)); setReviewMore(false); }}>
-                        {reviewState.source === "external" ? "全部保留当前版本" : "全部接受"}
-                      </button>
-                      <button type="button" role="menuitem" className="ds-btn" onClick={() => { setReviewState((r) => (r ? { ...r, accepted: new Set(), rejected: new Set(r.units.map((u) => u.id)) } : r)); setReviewMore(false); }}>
-                        {reviewState.source === "external" ? "全部恢复原文" : "全部保留原文"}
-                      </button>
-                    </div>
-                  )}
-                </span>
-                <button type="button" className="ds-btn ds-btn-primary" disabled={pendingUnits.length > 0} onClick={() => void finishReview()}>
-                  完成
+                <button
+                  type="button"
+                  className="ds-btn ds-btn-accept"
+                  disabled={pendingUnits.length === 0 || finishingReview}
+                  title="接受全部剩余修改并立即完成合并"
+                  onClick={() => decideAll("accepted")}
+                >
+                  全部接受
                 </button>
+                <button
+                  type="button"
+                  className="ds-btn ds-btn-reject"
+                  disabled={pendingUnits.length === 0 || finishingReview}
+                  title="放弃全部剩余修改并立即恢复原文"
+                  onClick={() => decideAll("rejected")}
+                >
+                  全部放弃
+                </button>
+                {pendingUnits.length === 0 && (
+                  <button type="button" className="ds-btn ds-btn-primary" disabled={finishingReview} onClick={() => void finishReview()}>
+                    {finishingReview ? "保存中…" : "重试保存"}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1604,6 +1768,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onBatchResolve={batchResolve}
           showAiHandled={aiHandledOpen}
           onShowAiHandledChange={setAiHandledOpen}
+          archiveOpen={archiveOpen}
+          onArchiveOpenChange={setArchiveOpen}
+          reviewActive={review !== null || reviewState !== null}
+          onHandOff={(ids) => {
+            for (const id of ids) sentRoundIdsRef.current.add(id);
+          }}
+          onStartNewRound={() => {
+            void autoArchiveRef.current("已自动归档上一轮");
+          }}
           onAddFileNote={async (body) => mutate(() => adapter.addComment({ workdir, file: file ?? "", scope: "file", body, author, role: "human" }))}
           onEditMessage={async (threadId, messageId, body) => {
             await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));

@@ -11,7 +11,12 @@
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
-import { RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Facet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+
+/** Resolves a local relative/absolute Markdown image path into a browser-loadable URL. */
+export const assetUrlResolver = Facet.define<((src: string) => string | null) | null, ((src: string) => string | null) | null>({
+  combine: (values) => values[values.length - 1] ?? null,
+});
 import MarkdownIt from "markdown-it";
 import { buildDomSourceMap, domRangeOf, sourceRangeForSelection } from "../dom-source-map.js";
 import { widgetCommentRanges, commentsField, commentsHandlers, setCommentsEffect, setActiveCommentEffect, type CommentEntry } from "./comments.js";
@@ -89,19 +94,28 @@ class ImageWidget extends WidgetType {
   constructor(
     readonly src: string,
     readonly alt: string,
+    readonly rawSrc: string,
   ) {
     super();
   }
   override eq(other: ImageWidget): boolean {
-    return other.src === this.src && other.alt === this.alt;
+    return other.src === this.src && other.alt === this.alt && other.rawSrc === this.rawSrc;
   }
   override toDOM(): HTMLElement {
+    const wrap = document.createElement("span");
+    wrap.className = "ds-image-wrap";
     const img = document.createElement("img");
     img.src = this.src;
     img.alt = this.alt;
+    img.title = this.alt || this.rawSrc;
     img.className = "ds-image";
     img.loading = "lazy";
-    return img;
+    img.addEventListener("error", () => {
+      wrap.textContent = `图片无法加载：${this.alt || this.rawSrc}`;
+      wrap.classList.add("ds-image-broken");
+    });
+    wrap.appendChild(img);
+    return wrap;
   }
   override ignoreEvent(event: Event): boolean {
     return event.type !== "mousedown";
@@ -285,11 +299,16 @@ export function buildLivePreview(state: EditorState): DecorationSet {
       }
       if (name === "Image") {
         const urlNode = node.node.getChild("URL");
-        const labelNode = node.node.getChild("LinkLabel");
-        const url = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to) : "";
-        const label = labelNode ? state.doc.sliceString(labelNode.from, labelNode.to) : "";
-        const renderable = /^(https?:|data:image\/)/.test(url);
-        if (renderable && !nodeTouched(node)) builder.add(node.from, node.to, Decoration.widget({ widget: new ImageWidget(url, label), side: -1, inline: true }));
+        const rawUrl = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to).trim().replace(/^<|>$/g, "") : "";
+        const rawImage = state.doc.sliceString(node.from, node.to);
+        const label = rawImage.match(/^!\[([^\]]*)\]/)?.[1] ?? "";
+        const resolver = state.facet(assetUrlResolver);
+        const resolved = rawUrl
+          ? (/^(https?:|data:image\/)/i.test(rawUrl) ? rawUrl : resolver?.(rawUrl) ?? null)
+          : null;
+        if (resolved && !nodeTouched(node)) {
+          builder.add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, label, rawUrl) }));
+        }
         return false;
       }
       if (name === "Table") {

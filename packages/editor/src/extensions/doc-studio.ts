@@ -9,7 +9,7 @@ import { EditorView, keymap } from "@codemirror/view";
 import { searchKeymap } from "@codemirror/search";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { syntaxHighlighting } from "@codemirror/language";
-import { markdownLivePreview, mdHighlightStyle } from "./md-live-preview.js";
+import { assetUrlResolver, markdownLivePreview, mdHighlightStyle } from "./md-live-preview.js";
 import { texMode } from "./tex-mode.js";
 import { commentsExtension, commentsHandlers, type CommentsHandlers } from "./comments.js";
 import { marksExtension, marksHandlers, type MarksHandlers } from "./marks.js";
@@ -61,6 +61,8 @@ export interface DocStudioEditorOptions {
   handlers?: DocStudioEditorHandlers;
   /** Highlighter-mark reactions (kind picker, mark card). */
   markHandlers?: MarksHandlers;
+  /** Resolve relative or local absolute image paths for Live Preview rendering. */
+  resolveAssetUrl?: (src: string) => string | null;
 }
 
 export interface DocStudioEditor {
@@ -118,6 +120,7 @@ export function createDocStudioEditor(parent: HTMLElement, options: DocStudioEdi
       commentsExtension(),
       marksHandlers.computeN([], () => [markHandlers()]),
       marksExtension(),
+      assetUrlResolver.of(options.resolveAssetUrl ?? null),
       cmdKKeymap(),
       cmdKHandlers.computeN([], () => [
         {

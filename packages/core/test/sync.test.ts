@@ -98,8 +98,11 @@ describe("DocSyncEngine · steps 1–5 (watch, debounce, hash, echo filter)", ()
     expect(await readFile(join(root, "a.md"), "utf8")).toBe(approved);
     await service.resolveSync(undefined, "a.md", { content: approved, baselineContent: approved, remainingChunks: 0 });
     await sleep(250);
-    // The reject echo produced no sync event (self-write filter), and no diff remains.
-    expect(syncEvents().length).toBe(1);
+    // Final resolve broadcasts hasExternalDiff: false and evicts stale diff events from replay,
+    // while the self-write echo produces no spurious hasExternalDiff: true event.
+    expect(syncEvents().filter((e) => e.hasExternalDiff)).toHaveLength(1);
+    expect(syncEvents().at(-1)).toMatchObject({ hasExternalDiff: false, diskText: approved });
+    expect(engine.replay(root, 0).some((e) => e.type === "sync" && e.file === "a.md" && e.hasExternalDiff)).toBe(false);
     expect(await service.watchSync(undefined, "a.md")).toMatchObject({ hasExternalDiff: false, hasConflict: false, diskText: approved });
   });
 });

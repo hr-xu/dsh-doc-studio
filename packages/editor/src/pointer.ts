@@ -21,8 +21,10 @@ function threadLocation(thread: CommentThread): string {
   if (thread.orphaned) return " (原文位置已变化)";
   if (thread.scope === "file") return " (整篇文档)";
   const range = thread.resolvedRange;
-  if (!range) return "";
-  return range.startLine === range.endLine ? ` (L${range.startLine})` : ` (L${range.startLine}–L${range.endLine})`;
+  const isInsertion = thread.anchor?.exact === "";
+  if (!range) return isInsertion ? " (插入点)" : "";
+  const lines = range.startLine === range.endLine ? `L${range.startLine}` : `L${range.startLine}–L${range.endLine}`;
+  return isInsertion ? ` (${lines} 插入点)` : ` (${lines})`;
 }
 
 export function buildPointerPrompt(options: PointerOptions): string {
@@ -38,7 +40,14 @@ export function buildPointerPrompt(options: PointerOptions): string {
     if (index >= limit) { lines.push(label); continue; }
     const [first, ...replies] = thread.messages;
     lines.push(`${label}: ${excerpt(first?.body ?? "", 400)}`);
-    if (thread.anchor?.exact) lines.push(`  原文：${excerpt(thread.anchor.exact, 240)}`);
+    if (thread.anchor?.exact) {
+      lines.push(`  原文：${excerpt(thread.anchor.exact, 240)}`);
+    } else if (thread.anchor && thread.anchor.exact === "") {
+      const before = excerpt(thread.anchor.prefix, 60);
+      const after = excerpt(thread.anchor.suffix, 60);
+      const locParts = [before ? `「${before}」之后` : "", after ? `「${after}」之前` : ""].filter(Boolean);
+      if (locParts.length > 0) lines.push(`  插入位置：位于${locParts.join("、")}`);
+    }
     for (const reply of replies) lines.push(`  ${reply.author} 回复：${excerpt(reply.body, 240)}`);
   }
   if (marks.length > 0 && intent !== "suggest") {

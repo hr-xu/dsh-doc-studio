@@ -4,8 +4,83 @@
  * `ctx.connection.fetch.register` matches exact paths only (docs/STEP0-HOST-CONTRACT.md §2.1),
  * so every endpoint is its own route; methods are limited to GET / HEAD / POST.
  */
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, extname, isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { API_PREFIX, type CommentService, PathError, ServiceError } from "@dsh-doc-studio/core";
 import type { InlineEditRequest } from "./llm-bridge.js";
+
+const IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".svg": "image/svg+xml",
+};
+const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+
+async function serveLocalImageAsset(service: CommentService, query: URLSearchParams): Promise<Response> {
+  const rawSrc = str(query.get("src"), "src").trim().replace(/^<|>$/g, "");
+  const withoutFragment = rawSrc.split(/[?#]/, 1)[0] ?? "";
+  let targetText = withoutFragment;
+  if (/^file:\/\//i.test(targetText)) {
+    try {
+      targetText = fileURLToPath(targetText);
+    } catch {
+      throw new ServiceError("invalid file URL", 400, "BAD_REQUEST");
+    }
+  } else {
+    try {
+      targetText = decodeURIComponent(targetText);
+    } catch {
+      // keep raw path if not valid percent-encoding
+    }
+  }
+  if (targetText.startsWith("~/")) {
+    targetText = resolve(homedir(), targetText.slice(2));
+  }
+  let absPath: string;
+  if (isAbsolute(targetText)) {
+    absPath = resolve(targetText);
+  } else {
+    const root = await service.workdir(query.get("workdir") || undefined);
+    const relFile = query.get("file") || "";
+    const baseDir = relFile ? dirname(resolve(root, relFile)) : root;
+    absPath = resolve(baseDir, targetText);
+  }
+  const ext = extname(absPath).toLowerCase();
+  const mime = IMAGE_MIME[ext];
+  if (!mime) {
+    throw new ServiceError(`unsupported image asset type: ${ext || "(none)"}`, 403, "FORBIDDEN");
+  }
+  let info;
+  try {
+    info = await stat(absPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new ServiceError("image asset not found", 404, "NOT_FOUND");
+    }
+    throw err;
+  }
+  if (!info.isFile()) throw new ServiceError("image asset is not a file", 404, "NOT_FOUND");
+  if (info.size > MAX_ASSET_BYTES) throw new ServiceError("image asset exceeds size limit", 413, "PAYLOAD_TOO_LARGE");
+  const bytes = await readFile(absPath);
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      "content-type": mime,
+      "cache-control": "no-cache",
+      "x-content-type-options": "nosniff",
+      ...(ext === ".svg" ? { "content-security-policy": "sandbox" } : {}),
+    },
+  });
+}
 
 export interface RouteOptions {
   /** SSE rotation period; the production default of 6s keeps DSH Desktop drain locks short. */
@@ -56,6 +131,7 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
     } },
     { method: "GET", path: `${API_PREFIX}/doc`, handler: async ({ query }) =>
       service.loadDoc(query.get("workdir") || undefined, str(query.get("file"), "file")).then((doc) => ({ ...doc, seq: service.currentSeq() })) },
+    { method: "GET", path: `${API_PREFIX}/asset`, respond: ({ query }) => serveLocalImageAsset(service, query) },
     { method: "POST", path: `${API_PREFIX}/sync/watch`, handler: async ({ body }) =>
       service.watchSync(typeof body.workdir === "string" ? body.workdir : undefined, str(typeof body.file === "string" ? body.file : null, "file"), {
         editorDirty: body.editorDirty === true,

@@ -142,30 +142,27 @@ const fence: RenderRule = (tokens, idx, options, env, self) => {
 };
 md.renderer.rules.fence = fence;
 
+const origImage = md.renderer.rules.image;
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const token = tokens[idx]!;
+  const rawSrc = token.attrGet("src");
+  const resolveUrl = (env as { resolveAssetUrl?: (src: string) => string | null } | undefined)?.resolveAssetUrl;
+  if (typeof rawSrc === "string" && rawSrc && resolveUrl) {
+    const next = resolveUrl(rawSrc);
+    if (next) token.attrSet("src", next);
+  }
+  token.attrJoin("class", "ds-image");
+  token.attrSet("loading", "lazy");
+  return origImage ? origImage(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options);
+};
+
 /** Render inline markdown (math via KaTeX; mermaid fences stay as code) — for the Cmd+K Ask bubble. */
 export function renderMarkdownHtml(text: string): string {
   return md.render(text);
 }
 
-/** Pending review units: `~~deleted~~` (strikethrough) and our own `++inserted++` marker. */
-md.enable("strikethrough");
-md.inline.ruler.after("strikethrough", "ds_insert", (state, silent) => {
-  const start = state.pos;
-  if (state.src[start] !== "+" || state.src[start + 1] !== "+") return false;
-  const scan = state.src.slice(start + 2);
-  const close = scan.indexOf("++");
-  if (close <= 0) return false;
-  const content = scan.slice(0, close);
-  if (/\s/.test(content[0]!) || /\s/.test(content.at(-1)!) || content.includes("+")) return false;
-  if (!silent) {
-    const token = state.push("ds_insert", "ins", 0);
-    token.content = content;
-  }
-  state.pos = start + 2 + close + 2;
-  return true;
-});
-md.renderer.rules.ds_insert = (tokens, idx) => `<ins>${md.utils.escapeHtml(tokens[idx]!.content)}</ins>`;
 // markdown-it renders strikethrough as <s>; a review deletion is a <del>
+md.enable("strikethrough");
 md.renderer.rules.s_open = () => "<del>";
 md.renderer.rules.s_close = () => "</del>";
 
@@ -199,8 +196,8 @@ function renderMermaidBlocks(root: HTMLElement): () => void {
 export interface ReadOnlyViewProps {
   file: string;
   content: string;
-  /** 批注 over a selection in the read view (same capsule as the editor). */
-  onStartDraft?(anchor: TextQuoteAnchor, range: ResolvedRange): void;
+  /** 批注 over a selection in the read view (same capsule as the editor); `panelTop` anchors the floating draft card. */
+  onStartDraft?(anchor: TextQuoteAnchor, range: ResolvedRange, panelTop?: number): void;
   /** `panelTop` is relative to the visible host (for the panel anchor). */
   onCmdK?(from: number, to: number, mode: "edit" | "ask", panelTop: number): void;
   /** Highlight the draft range (CSS Custom Highlight API when available). */
@@ -208,7 +205,7 @@ export interface ReadOnlyViewProps {
   /** Threads to highlight on the preview. */
   threads?: readonly CommentThread[];
   activeId?: string | null;
-  onSelectThread?(id: string): void;
+  onSelectThread?(id: string, panelTop?: number): void;
   /** Highlighter marks drawn on the preview (keep = solid underline, like = highlighter, note = dotted underline). */
   marks?: readonly Mark[];
   onOpenMark?(id: string): void;
@@ -217,8 +214,12 @@ export interface ReadOnlyViewProps {
   /** Reports highlight y positions (relative to the scroll content) after each layout. */
   onMeasureAnchors?(anchors: AnchorY[]): void;
   onHeight?(height: number): void;
-  /** Word-level review rendered in place: per-unit decisions get their own row under the paragraph. */
+  /** Resolve relative or local absolute image paths into browser-loadable URLs. */
+  resolveAssetUrl?: (src: string) => string | null;
+  /** Adaptive block-level review rendered structurally in place (zero `~~`/`++` markdown hacks). */
   review?: {
+    original: string;
+    candidate: string;
     units: ReviewUnit[];
     accepted: Set<string>;
     rejected: Set<string>;
@@ -242,45 +243,76 @@ interface ReadCapsule {
 export const DRAFT_HIGHLIGHT = "ds-draft";
 const HIGHLIGHT_NS = "ds-comment";
 
-/** Decision row under a paragraph: takes its own line so it never covers the text. */
-function renderUnitActions(units: ReviewUnit[], external: boolean, onDecide: (unitId: string, kind: "accepted" | "rejected") => void): HTMLElement {
-  const row = document.createElement("div");
-  row.className = "ds-review-actions";
-  row.setAttribute("role", "group");
-  row.setAttribute("aria-label", "修改决定");
-  row.dataset.unitIds = units.map((u) => u.id).join(" ");
-  for (const u of units) {
-    const summary = document.createElement("span");
-    summary.className = "ds-review-actions-summary";
-    summary.textContent = u.summary;
-    summary.title = u.summary;
-    row.appendChild(summary);
-    const accept = document.createElement("button");
-    accept.type = "button";
-    accept.className = "ds-btn ds-btn-accept";
-    accept.textContent = external ? "保留当前版本" : "接受";
-    accept.addEventListener("mousedown", (e) => e.preventDefault());
-    accept.addEventListener("click", () => onDecide(u.id, "accepted"));
-    const reject = document.createElement("button");
-    reject.type = "button";
-    reject.className = "ds-btn ds-btn-reject";
-    reject.textContent = external ? "恢复原文" : "保留原文";
-    reject.addEventListener("mousedown", (e) => e.preventDefault());
-    reject.addEventListener("click", () => onDecide(u.id, "rejected"));
-    row.appendChild(accept);
-    row.appendChild(reject);
+type ReviewChunk =
+  | { kind: "html"; key: string; html: string }
+  | { kind: "unit"; key: string; unit: ReviewUnit };
+
+function renderInlineUnitHtml(unit: ReviewUnit, env: { resolveAssetUrl?: (src: string) => string | null }): string {
+  const inner = unit.segments
+    .map((s) => {
+      const rendered = md.renderInline(s.text, env);
+      if (s.type === "del") return `<del>${rendered}</del>`;
+      if (s.type === "ins") return `<ins>${rendered}</ins>`;
+      return rendered;
+    })
+    .join("");
+  const prefix = unit.blockPrefix ?? "";
+  const heading = prefix.match(/^(#{1,6})\s+/);
+  if (heading) {
+    const level = heading[1]!.length;
+    return `<h${level}>${inner}</h${level}>`;
   }
-  return row;
+  if (/^\s*>/.test(prefix)) {
+    return `<blockquote><p>${inner}</p></blockquote>`;
+  }
+  if (/^\s*\d+[.)]\s+/.test(prefix)) {
+    return `<ol class="ds-rcard-list"><li>${inner}</li></ol>`;
+  }
+  if (/^\s*[-*+]\s+/.test(prefix)) {
+    return `<ul class="ds-rcard-list"><li>${inner}</li></ul>`;
+  }
+  return `<p>${inner}</p>`;
 }
 
-/** The outermost block element whose source lines contain `line`, or null. */
-function blockOfLine(article: HTMLElement, line: number): HTMLElement | null {
-  for (const el of Array.from(article.querySelectorAll<HTMLElement>("[data-source-lines]"))) {
-    if (el.parentElement?.closest("[data-source-lines]")) continue;
-    const [s, e] = (el.dataset.sourceLines ?? "").split(":").map(Number) as [number, number];
-    if (Number.isFinite(s) && Number.isFinite(e) && s <= line && line < e) return el;
+const MODE_LABEL: Record<ReviewUnit["mode"], string> = {
+  inline: "局部微调",
+  block: "整段改写",
+  insert: "新增内容",
+  delete: "删除内容",
+};
+
+function buildReviewChunks(
+  review: NonNullable<ReadOnlyViewProps["review"]>,
+  env: { resolveAssetUrl?: (src: string) => string | null },
+): ReviewChunk[] {
+  const sorted = [...review.units].sort((a, b) => a.origFrom - b.origFrom);
+  const chunks: ReviewChunk[] = [];
+  let pos = 0;
+  let plainBuf = "";
+  let htmlIdx = 0;
+
+  const flushPlain = () => {
+    if (plainBuf.trim().length > 0) {
+      chunks.push({ kind: "html", key: `h-${htmlIdx++}`, html: md.render(plainBuf, env) });
+    }
+    plainBuf = "";
+  };
+
+  for (const u of sorted) {
+    plainBuf += review.original.slice(pos, u.origFrom);
+    if (review.accepted.has(u.id)) {
+      plainBuf += review.candidate.slice(u.candFrom, u.candTo);
+    } else if (review.rejected.has(u.id)) {
+      plainBuf += review.original.slice(u.origFrom, u.origTo);
+    } else {
+      flushPlain();
+      chunks.push({ kind: "unit", key: u.id, unit: u });
+    }
+    pos = u.origTo;
   }
-  return null;
+  plainBuf += review.original.slice(pos);
+  flushPlain();
+  return chunks;
 }
 
 export function ReadOnlyView({
@@ -297,6 +329,7 @@ export function ReadOnlyView({
   onPickMark,
   onMeasureAnchors,
   onHeight,
+  resolveAssetUrl,
   review,
 }: ReadOnlyViewProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -304,12 +337,15 @@ export function ReadOnlyView({
   const [capsule, setCapsule] = useState<ReadCapsule | null>(null);
   const pointsRef = useRef<DomRawPoint[]>([]);
   const kind = fileKind(file);
-  const html = useMemo(() => (kind === "md" ? md.render(content) : ""), [content, kind]);
+  const mdEnv = useMemo(() => ({ resolveAssetUrl }), [resolveAssetUrl]);
+  const html = useMemo(() => (kind === "md" && !review ? md.render(content, mdEnv) : ""), [content, kind, review, mdEnv]);
+  const reviewKey = review ? `${review.units.map((u) => u.id).join(",")}|${[...review.accepted].join(",")}|${[...review.rejected].join(",")}|${review.focusId ?? ""}|${review.external}` : "";
+  const reviewChunks = useMemo(() => (kind === "md" && review ? buildReviewChunks(review, mdEnv) : null), [kind, review, reviewKey, mdEnv]);
   useEffect(() => {
     if (!ref.current || kind !== "md") return;
     return renderMermaidBlocks(ref.current);
-  }, [html, kind]);
-  useEffect(() => setCapsule(null), [content, html]);
+  }, [html, reviewKey, kind]);
+  useEffect(() => setCapsule(null), [content, html, reviewKey]);
 
   const measurable = useMemo(() => threads.filter((t) => t.scope === "selection" && !t.orphaned && t.resolvedRange), [threads]);
   const markables = useMemo(() => marks.filter((m) => !m.orphaned && m.resolvedRange && m.resolvedRange.to > m.resolvedRange.from), [marks]);
@@ -318,7 +354,6 @@ export function ReadOnlyView({
     () => `${measurable.map((t) => `${t.id}:${t.resolvedRange!.from}-${t.resolvedRange!.to}:${t.status}`).join(",")}|${activeId ?? ""}|${draftRange ? `${draftRange.from}-${draftRange.to}` : ""}|${markables.map((m) => `${m.id}:${m.resolvedRange!.from}-${m.resolvedRange!.to}:${m.kind}`).join(",")}`,
     [measurable, markables, activeId, draftRange],
   );
-  const reviewKey = review ? `${review.units.map((u) => u.id).join(",")}|${[...review.accepted].join(",")}|${[...review.rejected].join(",")}|${review.focusId ?? ""}|${review.external}` : "";
   const measureRef = useRef({ onMeasureAnchors, onHeight });
   measureRef.current = { onMeasureAnchors, onHeight };
   const lastSentRef = useRef("");
@@ -326,10 +361,11 @@ export function ReadOnlyView({
   const markup = useMemo(() => ({ __html: html }), [html]);
   useEffect(() => {
     const article = articleRef.current;
-    pointsRef.current = article && kind === "md" ? buildDomSourceMap(article, content) : [];
-  }, [html, content, kind]);
+    pointsRef.current = article && kind === "md" && !review ? buildDomSourceMap(article, content) : [];
+  }, [html, content, kind, review]);
 
   useEffect(() => {
+    if (review) return;
     const api = typeof CSS !== "undefined" ? (CSS as unknown as { highlights?: Map<string, Highlight> }) : undefined;
     const highlights = api?.highlights;
     if (highlights) {
@@ -372,32 +408,10 @@ export function ReadOnlyView({
 
   useEffect(() => {
     const article = articleRef.current;
-    if (!article) return;
-    const rows: HTMLElement[] = [];
-    if (review) {
-      // one decision row per block that holds pending units, inserted BELOW the block (never over the text)
-      const pending = review.units.filter((u) => !review.accepted.has(u.id) && !review.rejected.has(u.id));
-      const byBlock = new Map<HTMLElement, ReviewUnit[]>();
-      for (const u of pending) {
-        const block = blockOfLine(article, u.origLines[0]);
-        if (block) byBlock.set(block, [...(byBlock.get(block) ?? []), u]);
-      }
-      for (const [block, units] of byBlock) {
-        const row = renderUnitActions(units, review.external, review.onDecide);
-        const after = block.closest("table") ?? block;
-        after.insertAdjacentElement("afterend", row);
-        rows.push(row);
-      }
-      article.querySelectorAll(".ds-review-focus").forEach((el) => el.classList.remove("ds-review-focus"));
-      if (review.focusId) {
-        const target = review.units.find((u) => u.id === review.focusId);
-        const block = target ? blockOfLine(article, target.origLines[0]) : null;
-        block?.classList.add("ds-review-focus");
-        block?.scrollIntoView({ block: "center", behavior: "smooth" });
-      }
-    }
-    return () => { for (const row of rows) row.remove(); article.querySelectorAll(".ds-review-focus").forEach(el => el.classList.remove("ds-review-focus")); };
-  }, [html, reviewKey]);
+    if (!article || !review?.focusId) return;
+    const el = article.querySelector<HTMLElement>(`[data-review-unit="${review.focusId}"]`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [review?.focusId, reviewKey]);
 
   // measurement (scroll / resize / layout) is separate from mapping and only reports real changes
   useEffect(() => {
@@ -494,7 +508,7 @@ export function ReadOnlyView({
     const from = resolved.from;
     const to = resolved.to;
     const items: FloatingMenuItem[] = [];
-    if (onStartDraft) items.push({ id: "comment", label: "添加批注", run: () => onStartDraft(buildAnchor(content, from, to).anchor, { from, to, startLine: 0, endLine: 0 }) });
+    if (onStartDraft) items.push({ id: "comment", label: "添加批注", run: () => onStartDraft(buildAnchor(content, from, to).anchor, { from, to, startLine: 0, endLine: 0 }, resolved.panelTop) });
     if (onPickMark) items.push({ id: "mark", label: "荧光笔标记…", run: () => onPickMark({ anchor: buildAnchor(content, from, to).anchor, range: { from, to, startLine: 0, endLine: 0 } }, resolved.panelTop) });
     if (onCmdK) {
       items.push({ id: "edit", label: "改写选区 (⌘K)", run: () => onCmdK(from, to, "edit", resolved.panelTop) });
@@ -525,7 +539,11 @@ export function ReadOnlyView({
       return;
     }
     const thread = measurable.find((t) => t.resolvedRange!.from <= hit.raw && hit.raw < t.resolvedRange!.to);
-    if (thread) onSelectThread?.(thread.id);
+    if (thread) {
+      const hostRect = ref.current?.getBoundingClientRect();
+      const panelTop = hostRect ? Math.max(8, event.clientY - hostRect.top - 12) : 8;
+      onSelectThread?.(thread.id, panelTop);
+    }
   };
 
   if (kind === "tex") {
@@ -545,7 +563,7 @@ export function ReadOnlyView({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               const { anchor, range } = buildAnchor(content, capsule.from, capsule.to);
-              onStartDraft?.(anchor, range);
+              onStartDraft?.(anchor, range, capsule.panelTop);
               window.getSelection()?.removeAllRanges();
               setCapsule(null);
             }}
@@ -565,7 +583,73 @@ export function ReadOnlyView({
           </button>
         </div>
       )}
-      <article className={["ds-readonly", review ? "ds-readonly-review" : ""].join(" ")} ref={articleRef} dangerouslySetInnerHTML={markup} />
+      {review && reviewChunks ? (
+        <article className="ds-readonly ds-readonly-review" ref={articleRef}>
+          {reviewChunks.map((chunk) => {
+            if (chunk.kind === "html") {
+              return <div key={chunk.key} className="ds-review-plain" dangerouslySetInnerHTML={{ __html: chunk.html }} />;
+            }
+            const u = chunk.unit;
+            const focused = review.focusId === u.id;
+            return (
+              <section
+                key={chunk.key}
+                className={["ds-rcard", `ds-rcard-${u.mode}`, focused ? "ds-review-focus" : ""].filter(Boolean).join(" ")}
+                data-review-unit={u.id}
+                aria-label={MODE_LABEL[u.mode]}
+              >
+                {u.mode === "inline" ? (
+                  <div
+                    className="ds-rcard-pane ds-rcard-inline-pane"
+                    dangerouslySetInnerHTML={{ __html: renderInlineUnitHtml(u, mdEnv) }}
+                  />
+                ) : (
+                  <>
+                    {(u.mode === "block" || u.mode === "delete") && u.origText && (
+                      <div className="ds-rcard-pane ds-rcard-old">
+                        <span className="ds-rcard-tag ds-rcard-tag-del">{u.mode === "delete" ? "删除" : "原文"}</span>
+                        <div className="ds-rcard-md" dangerouslySetInnerHTML={{ __html: md.render(u.origText, mdEnv) }} />
+                      </div>
+                    )}
+                    {(u.mode === "block" || u.mode === "insert") && u.candText && (
+                      <div className="ds-rcard-pane ds-rcard-new">
+                        <span className="ds-rcard-tag ds-rcard-tag-ins">{u.mode === "insert" ? "新增" : "新版"}</span>
+                        <div className="ds-rcard-md" dangerouslySetInnerHTML={{ __html: md.render(u.candText, mdEnv) }} />
+                      </div>
+                    )}
+                  </>
+                )}
+                <div className="ds-rcard-bar" role="group" aria-label="修改决定">
+                  <span className="ds-rcard-kind">{MODE_LABEL[u.mode]}</span>
+                  <span className="ds-spacer" />
+                  <span className="ds-chunk-pill">
+                    <button
+                      type="button"
+                      className="ds-chunk-btn ds-chunk-accept"
+                      title="接受这处修改"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => review.onDecide(u.id, "accepted")}
+                    >
+                      ✓ 接受
+                    </button>
+                    <button
+                      type="button"
+                      className="ds-chunk-btn ds-chunk-reject"
+                      title="放弃这处修改并保留原文"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => review.onDecide(u.id, "rejected")}
+                    >
+                      ✕ 放弃
+                    </button>
+                  </span>
+                </div>
+              </section>
+            );
+          })}
+        </article>
+      ) : (
+        <article className="ds-readonly" ref={articleRef} dangerouslySetInnerHTML={markup} />
+      )}
     </div>
   );
 }

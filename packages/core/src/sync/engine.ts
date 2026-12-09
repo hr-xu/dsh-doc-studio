@@ -12,7 +12,7 @@
 import chokidar, { type FSWatcher } from "chokidar";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { diff3Merge } from "node-diff3";
 import { isInside, resolveDocPath, toPosix } from "../paths.js";
 import { SIDECAR_DIR } from "../comments/schema.js";
@@ -165,6 +165,8 @@ export class DocSyncEngine {
       entry = { state, directory: dirname(abs), watcher: await this.watchDirectory(dirname(abs), root), running: null };
       this.files.set(key, entry);
     } else {
+      entry.state.workdir = root;
+      entry.state.relFile = rel;
       if (options.editorDirty !== undefined) entry.state.editorDirty = options.editorDirty;
       if (options.localDraftText !== undefined) entry.state.localDraftText = options.localDraftText;
     }
@@ -194,6 +196,7 @@ export class DocSyncEngine {
     if (options.updateBaseline) {
       this.setBaseline(entry, text);
       entry.state.pendingConflict = undefined;
+      this.dropStaleSyncEvents(entry.state.filePath);
     }
   }
 
@@ -223,7 +226,14 @@ export class DocSyncEngine {
     entry.state.pendingConflict = undefined;
     entry.state.diskShadowText = finalText;
     entry.state.diskShadowHash = sha(finalText);
-    return this.snapshot(entry, finalText, options.remainingChunks <= 0 ? false : true, 0);
+    const snap = this.snapshot(entry, finalText, options.remainingChunks <= 0 ? false : true, 0);
+    // Evict older buffered `sync` events for this file and publish the resolved state so
+    // newly mounted tabs replaying from `lastEventId=0` never revive a stale diff.
+    this.dropStaleSyncEvents(entry.state.filePath);
+    if (options.remainingChunks <= 0) {
+      this.publish({ type: "sync", ...snap });
+    }
+    return snap;
   }
 
   /** Broadcast a comments change for a document (from Host mutations or external sidecar writes). */
@@ -278,8 +288,18 @@ export class DocSyncEngine {
     for (const listener of this.listeners) listener(full);
   }
 
+  private dropStaleSyncEvents(absFilePath: string): void {
+    const target = toPosix(resolve(absFilePath));
+    for (let i = this.buffer.length - 1; i >= 0; i--) {
+      const ev = this.buffer[i]!;
+      if (ev.type === "sync" && toPosix(resolve(ev.workdir, ev.file)) === target) {
+        this.buffer.splice(i, 1);
+      }
+    }
+  }
+
   private keyOf(workdir: string, file: string): string {
-    return `${workdir}::${toPosix(file).replace(/^\.\//, "")}`;
+    return toPosix(resolve(workdir, file));
   }
 
   private setBaseline(entry: WatchedFile, text: string): void {

@@ -35,8 +35,8 @@ const stageDir = join(releaseRoot, "dsh-doc-studio");
 const tarStageRoot = join(releaseRoot, ".tar-stage");
 const tarPkgDir = join(tarStageRoot, "package");
 
-// Rebuild staging directories while retaining earlier versioned release archives.
-rmSync(stageDir, { recursive: true, force: true });
+// Update stageDir in-place (preserving its directory inode for DSH `link:` installs)
+// while rebuilding the temporary tarball staging tree cleanly.
 rmSync(tarStageRoot, { recursive: true, force: true });
 mkdirSync(stageDir, { recursive: true });
 mkdirSync(tarPkgDir, { recursive: true });

@@ -193,7 +193,10 @@ describe("selection capsule", () => {
     const state = makeState({});
     const withDraft = state.update({ effects: setDraftRangeEffect.of({ from: 11, to: 17 }) }).state;
     let found = false;
-    const sets = (state: EditorState) => ([] as DecorationSet[]).concat(state.facet(EditorView.decorations) as DecorationSet[]);
+    const sets = (s: EditorState) =>
+      ([] as unknown[]).concat(s.facet(EditorView.decorations) as unknown[]).filter(
+        (item): item is DecorationSet => typeof item === "object" && item !== null && "between" in item,
+      );
     for (const set of sets(withDraft)) set.between(11, 17, (from: number, to: number, value: { spec?: { class?: string } }) => {
       if (value.spec?.class?.includes("ds-comment-draft-mark") && from <= 11 && to >= 17) found = true;
     });

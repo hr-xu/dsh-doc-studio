@@ -160,7 +160,36 @@ export class FuzzyAnchorEngine {
     const starts = lineStartOffsets(docText);
     if (anchor === undefined) return this.wholeDoc(docText, starts);
     const exact = anchor.exact;
-    if (exact.length === 0) return this.wholeDoc(docText, starts);
+    if (exact.length === 0) {
+      // Insertion-point anchor: locate the seam between `prefix` and `suffix` (fallback to either side or hint line).
+      if (anchor.prefix.length > 0 && anchor.suffix.length > 0) {
+        const seamHits = findAll(docText, anchor.prefix + anchor.suffix);
+        if (seamHits.length > 0) {
+          const pos = pickExact(docText, seamHits, anchor) + anchor.prefix.length;
+          return this.hit(docText, starts, pos, pos, "exact", seamHits.length === 1 ? 1 : 0.9);
+        }
+      }
+      if (anchor.prefix.length > 0) {
+        const pHits = findAll(docText, anchor.prefix);
+        if (pHits.length > 0) {
+          const pos = pickExact(docText, pHits, anchor) + anchor.prefix.length;
+          return this.hit(docText, starts, pos, pos, "exact", 0.85);
+        }
+      }
+      if (anchor.suffix.length > 0) {
+        const sHits = findAll(docText, anchor.suffix);
+        if (sHits.length > 0) {
+          const pos = pickExact(docText, sHits, anchor);
+          return this.hit(docText, starts, pos, pos, "exact", 0.85);
+        }
+      }
+      if (anchor.hintStartLine !== undefined) {
+        const lineIdx = Math.max(0, Math.min(starts.length - 1, anchor.hintStartLine - 1));
+        const pos = starts[lineIdx] ?? 0;
+        return this.hit(docText, starts, pos, pos, "fuzzy", 0.5);
+      }
+      return this.wholeDoc(docText, starts);
+    }
 
     // L1 — exact
     if (anchor.prefix.length > 0 || anchor.suffix.length > 0) {
