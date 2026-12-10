@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { Context } from "@deepseek-ai/cordis";
 import { CommentService, DocSyncEngine, PLUGIN_NAME, CORE_VERSION, agentWorkdir, createCommentTools, toDshTool, validateTools } from "@dsh-doc-studio/core";
 import { registerRoutes } from "./routes.js";
+import { createTexRuntime } from "./tex-routes.js";
 import { createInlineClient, type LlmBridgeConfig, listInlineModels, streamInlineEdit } from "./llm-bridge.js";
 import { SKILL_NAME, registerSkill } from "./skill.js";
 
@@ -37,15 +38,20 @@ export async function apply(ctx: Context, config: HostConfig = {}): Promise<void
   const service = new CommentService({ defaultWorkdir: config.workdir });
   const sync = new DocSyncEngine();
   service.attachSync(sync);
+  const tex = createTexRuntime();
 
-  // 0) Every watcher, timer and listener dies with the plugin fiber.
-  ctx.effect(() => () => sync.dispose(), "dsh-doc-studio: sync engine");
+  // 0) Every watcher, timer, active TeX build and listener dies with the plugin fiber.
+  ctx.effect(() => () => {
+    tex.dispose();
+    sync.dispose();
+  }, "dsh-doc-studio: sync & tex runtime");
 
-  // 1) /api/doc-studio/* exact Fetch routes (REST + events SSE).
+  // 1) /api/doc-studio/* exact Fetch routes (REST + events SSE + LaTeX PDF/SyncTeX).
   registerRoutes(ctx, service, {
     ...(config.eventsRotationMs !== undefined ? { eventsRotationMs: config.eventsRotationMs } : {}),
     inlineEdit: async (request, signal) => streamInlineEdit(await createInlineClient(ctx, config, request), request, signal),
     inlineModels: () => listInlineModels(ctx, config),
+    tex,
   });
 
   // 2) The four atomic tools — identical definitions to the stdio MCP server.

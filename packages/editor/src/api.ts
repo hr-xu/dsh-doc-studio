@@ -4,7 +4,8 @@
  */
 import { createMockStore, SAMPLE_FILES, type MockStore } from "./samples.js";
 import { merge3 } from "./merge3.js";
-import { resolveMark } from "./anchor.js";
+import { buildAnchor, resolveMark } from "./anchor.js";
+import { buildMockPdfFromTex } from "./mock-pdf.js";
 import { subscribeSse } from "./sse.js";
 import type {
   AddCommentInput,
@@ -113,6 +114,16 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
       if (/^(https?:|data:image\/)/i.test(clean)) return clean;
       return url(`asset?${q({ workdir, file, src: clean })}`).toString();
     },
+    texProject: (workdir, file, rootFile) =>
+      get(`tex/project?${q({ workdir, file, ...(rootFile ? { root: rootFile } : {}) })}`),
+    texCompile: (input) => post("tex/compile", input),
+    texPdfUrl: (workdir, file, rootFile, version) =>
+      url(`tex/pdf?${q({ workdir, file, ...(rootFile ? { root: rootFile } : {}), ...(version ? { v: version } : {}) })}`).toString(),
+    texWorkerUrl: () => url("tex/pdf-worker.mjs").toString(),
+    texForwardSync: (input) => post("tex/synctex/forward", input),
+    texInverseSync: (input) => post("tex/synctex/inverse", input),
+    texProjectAnnotations: (workdir, file, rootFile) =>
+      post("tex/project-annotations", { workdir, file, ...(rootFile ? { rootFile } : {}) }),
     async listInlineModels() {
       const catalog = await get<{ default: { backend: string; provider?: string; model: string; label: string } | null; models: InlineModelsResult['models']; unavailable?: Array<{ provider: string }> }>("inline-models");
       const selected = catalog.default;
@@ -242,6 +253,7 @@ export type MockDocStudioAdapter = DocStudioAdapter & MockAdapterExtras;
 /** In-memory adapter: same semantics as the Host, no network. */
 export function createMockAdapter(store: MockStore = createMockStore(), latencyMs = 120): MockDocStudioAdapter {
   const wait = () => new Promise<void>((resolve) => setTimeout(resolve, latencyMs));
+  const mockPdfCache = new Map<string, { url: string; version: string; lineRects: Map<number, { x: number; y: number; w: number; h: number }> }>();
   const doc = (file: string) => {
     const entry = store.docs.get(file);
     if (!entry) throw new HttpError(404, `no such document: ${file}`);
@@ -561,6 +573,133 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       };
       signal.addEventListener("abort", onAbort, { once: true });
       return () => onAbort();
+    },
+    async texProject(workdir, file) {
+      await wait();
+      const texFiles = [...store.docs.keys()].filter((f) => f.toLowerCase().endsWith(".tex"));
+      const rootFile = texFiles.includes(file) ? file : texFiles[0] ?? file;
+      const built = mockPdfCache.get(rootFile);
+      return {
+        workdir,
+        currentFile: file,
+        rootFile,
+        candidateRoots: texFiles.length > 0 ? texFiles : [rootFile],
+        projectFiles: texFiles.length > 0 ? texFiles : [rootFile],
+        detectedEngine: "pdflatex",
+        availableToolchains: ["latexmk"],
+        recommendedToolchain: "latexmk",
+        hasCachedPdf: !!built,
+        hasExistingPdf: false,
+        pdfVersion: built?.version ?? null,
+        synctexReady: !!built,
+      };
+    },
+    async texCompile(input) {
+      await wait();
+      const target = input.rootFile ?? input.file;
+      const content = doc(target).content;
+      const { bytes, lineRects } = buildMockPdfFromTex(content);
+      const prev = mockPdfCache.get(target);
+      if (prev && typeof URL !== "undefined" && prev.url.startsWith("blob:")) {
+        try { URL.revokeObjectURL(prev.url); } catch { /* ignore */ }
+      }
+      const blobUrl = typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+        ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }))
+        : `data:application/pdf;base64,${btoa(String.fromCharCode(...bytes))}`;
+      const version = `mock-${Date.now()}`;
+      mockPdfCache.set(target, { url: blobUrl, version, lineRects });
+      return {
+        compiled: true,
+        rootFile: target,
+        engine: input.engine && input.engine !== "auto" ? input.engine : "pdflatex",
+        toolchain: "latexmk",
+        pdfVersion: version,
+        hasPdf: true,
+        durationMs: 120,
+        errors: [],
+        warnings: [],
+        logTail: "Mock PDF compiled cleanly.",
+        synctexReady: true,
+      };
+    },
+    texPdfUrl(_workdir, file, rootFile) {
+      return mockPdfCache.get(rootFile ?? file)?.url ?? null;
+    },
+    texWorkerUrl() {
+      return null;
+    },
+    async texForwardSync(input) {
+      const target = input.rootFile ?? input.file;
+      const built = mockPdfCache.get(target);
+      if (!built) return { synctexReady: false, hits: input.targets.map(() => []) };
+      const hits = input.targets.map((t) => {
+        const direct = built.lineRects.get(t.startLine);
+        if (direct) return [{ page: 1, rects: [direct] }];
+        let bestRect: { x: number; y: number; w: number; h: number } | null = null;
+        let bestDist = Infinity;
+        for (const [ln, r] of built.lineRects.entries()) {
+          const d = Math.abs(ln - t.startLine);
+          if (d < bestDist) { bestDist = d; bestRect = r; }
+        }
+        return bestRect ? [{ page: 1, rects: [bestRect] }] : [];
+      });
+      return { synctexReady: true, pageCount: 1, hits };
+    },
+    async texInverseSync(input) {
+      const target = input.rootFile ?? input.file;
+      const built = mockPdfCache.get(target);
+      const content = doc(target).content;
+      if (!built) return { synctexReady: false, hit: null };
+      let bestLine = 1;
+      let bestDist = Infinity;
+      for (const [ln, r] of built.lineRects.entries()) {
+        const cy = r.y + r.h / 2;
+        const d = Math.abs(cy - input.y);
+        if (d < bestDist) { bestDist = d; bestLine = ln; }
+      }
+      if (input.kind === "jump" || !input.kind) {
+        return { synctexReady: true, hit: { file: target, line: bestLine, page: input.page } };
+      }
+      const lines = content.split("\n");
+      const query = (input.selectedText ?? "").trim();
+      let from = 0;
+      let to = Math.min(content.length, 40);
+      const idx = query.length >= 2 ? content.indexOf(query) : -1;
+      if (idx >= 0) {
+        from = idx;
+        to = idx + query.length;
+      } else {
+        let offset = 0;
+        for (let i = 0; i < Math.min(bestLine - 1, lines.length); i++) offset += lines[i]!.length + 1;
+        const lnText = lines[Math.min(bestLine - 1, lines.length - 1)] ?? "";
+        from = offset;
+        to = Math.min(content.length, offset + Math.max(1, lnText.length));
+      }
+      const builtAnchor = buildAnchor(content, from, to);
+      const rects = input.rects ?? (input.rect ? [input.rect] : []);
+      if (rects.length > 0) {
+        builtAnchor.anchor.pdfHint = { page: input.page, rects, kind: input.kind === "region" ? "region" : "text" };
+      }
+      return {
+        synctexReady: true,
+        hit: {
+          file: target,
+          line: builtAnchor.range.startLine,
+          startLine: builtAnchor.range.startLine,
+          endLine: builtAnchor.range.endLine,
+          page: input.page,
+          anchor: builtAnchor.anchor,
+        },
+      };
+    },
+    async texProjectAnnotations(_workdir, file, rootFile) {
+      await wait();
+      const texFiles = [...store.docs.keys()].filter((f) => f.toLowerCase().endsWith(".tex"));
+      const root = rootFile ?? file;
+      const files = texFiles.length > 0 ? texFiles : [root];
+      const threads = files.flatMap((f) => structuredClone(threadsOf(f)));
+      const marks = files.flatMap((f) => structuredClone(resolveMarks(f, sync.get(f)?.disk ?? doc(f).content)));
+      return { rootFile: root, projectFiles: files, threads, marks, seq: 0 };
     },
   };
 

@@ -19,6 +19,7 @@ const REQUIRED_FILES = [
   "cordis.patch.yml",
   "dist/host/index.js",
   "dist/mcp/index.js",
+  "dist/tex/pdf.worker.min.mjs",
   "bin/dsh-doc-studio-mcp.mjs",
   "skills/doc-review/SKILL.md",
 ];

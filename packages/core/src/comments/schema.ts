@@ -4,6 +4,21 @@
  */
 import { z } from "zod";
 
+/** Scale-independent normalized `[0..1]` rectangle on a PDF page (origin top-left). */
+export const PdfRectSchema = z.object({
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+  w: z.number().min(0).max(1),
+  h: z.number().min(0).max(1),
+});
+
+/** Optional PDF visual hint stored alongside a `.tex` anchor (for PDF word/region overlays). */
+export const PdfAnchorHintSchema = z.object({
+  page: z.number().int().positive(),
+  rects: z.array(PdfRectSchema),
+  kind: z.enum(["text", "region"]),
+});
+
 /** W3C TextQuoteSelector-style anchor resolved against the raw plain text (`exact: ""` marks an insertion point). */
 export const TextQuoteAnchorSchema = z.object({
   exact: z.string(),
@@ -12,6 +27,7 @@ export const TextQuoteAnchorSchema = z.object({
   hintStartOffset: z.number().int().nonnegative().optional(),
   hintStartLine: z.number().int().positive().optional(),
   hintEndLine: z.number().int().positive().optional(),
+  pdfHint: PdfAnchorHintSchema.optional(),
 });
 export type TextQuoteAnchor = z.infer<typeof TextQuoteAnchorSchema>;
 

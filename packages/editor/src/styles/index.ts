@@ -8,3 +8,4 @@ import "./typography.css";
 import "./rail-ui.css";
 import "./playground-theme.css";
 import "./review-ui.css";
+import "./pdf-review.css";

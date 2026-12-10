@@ -20,11 +20,27 @@ import { loadInlineModelPreference, observeSharedModel, updateSharedModel, type 
 import type { InlineModelsResult } from "../types.js";
 import { applyReview, buildReview, reviewMarkdown, type ReviewUnit } from "../review-model.js";
 import type { ResolveProgress } from "../extensions/merge-diff.js";
-import type { TextQuoteAnchor, ResolvedRange, CommentThread, ComposerPointer, DocStudioAdapter, StorageMode, StudioEvent, SyncState } from "../types.js";
+import type {
+  TextQuoteAnchor,
+  ResolvedRange,
+  CommentThread,
+  ComposerPointer,
+  DocStudioAdapter,
+  StorageMode,
+  StudioEvent,
+  SyncState,
+  TexProjectInfo,
+  TexCompileResponse,
+  TexDiagnostic,
+  TexEngineChoice,
+  TexForwardSyncHit,
+  PdfRect,
+} from "../types.js";
 import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type Mark, type MarkKind } from "../types.js";
 import { CommentRail } from "./CommentRail.js";
 import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
+import { PdfReviewView, type PdfRegionPayload, type PdfSelectionPayload } from "./PdfReviewView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
 import { isAgentHandledThread, partitionThreads, previousRoundThreadIds, visibleEditorThreads } from "../thread-state.js";
 
@@ -237,6 +253,49 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const kind: DocKind = file ? fileKind(file) : "md";
 
+  // ---- LaTeX PDF review, isolated compilation & SyncTeX state ----
+  type TexViewMode = "pdf" | "source" | "split";
+  const texSupported = typeof adapter.texCompile === "function" && typeof adapter.texProject === "function";
+  const [texViewMode, setTexViewMode] = useState<TexViewMode>(texSupported ? "pdf" : "source");
+  const texViewModeRef = useRef<TexViewMode>(texViewMode);
+  texViewModeRef.current = texViewMode;
+  const [texProject, setTexProject] = useState<TexProjectInfo | null>(null);
+  const [texRoot, setTexRoot] = useState<string>("");
+  const texRootRef = useRef<string>("");
+  texRootRef.current = texRoot;
+  const [texEngine, setTexEngine] = useState<TexEngineChoice>("auto");
+  const texEngineRef = useRef<TexEngineChoice>(texEngine);
+  texEngineRef.current = texEngine;
+  const [texCompiling, setTexCompiling] = useState(false);
+  const [texCompileResult, setTexCompileResult] = useState<TexCompileResponse | null>(null);
+  const [texPdfVersion, setTexPdfVersion] = useState<string | null>(null);
+  const [texProjectThreads, setTexProjectThreads] = useState<CommentThread[]>([]);
+  const texProjectThreadsRef = useRef<CommentThread[]>([]);
+  texProjectThreadsRef.current = texProjectThreads;
+  const [texProjectMarks, setTexProjectMarks] = useState<Mark[]>([]);
+  const [threadPdfBoxes, setThreadPdfBoxes] = useState<Map<string, TexForwardSyncHit[]>>(() => new Map());
+  const [markPdfBoxes, setMarkPdfBoxes] = useState<Map<string, TexForwardSyncHit[]>>(() => new Map());
+  const [texFlash, setTexFlash] = useState<{ page: number; rects: PdfRect[]; seq: number } | null>(null);
+  const texPageSizesRef = useRef<Record<string, { width: number; height: number }>>({});
+  const pendingJumpLineRef = useRef<{ file: string; line: number; openCmdK?: { from: number; to: number; mode: CmdKMode } } | null>(null);
+  const draftTargetFileRef = useRef<string | null>(null);
+  const markTargetFileRef = useRef<string | null>(null);
+  const texRecompileTimerRef = useRef(0);
+  const scheduleTexCompileRef = useRef<(opts?: { rootOverride?: string; engineOverride?: TexEngineChoice; immediate?: boolean }) => void>(() => {});
+  const refreshTexAnnotationsRef = useRef<() => Promise<void>>(async () => {});
+
+  const canTexSplit = bodyWidth >= 1040;
+  const effectiveTexView: TexViewMode =
+    kind !== "tex"
+      ? "source"
+      : !texSupported
+        ? "source"
+        : texViewMode === "split" && !canTexSplit
+          ? "pdf"
+          : texViewMode;
+  const showTexPdf = kind === "tex" && texSupported && (effectiveTexView === "pdf" || effectiveTexView === "split");
+  const showTexSource = kind === "tex" && (effectiveTexView === "source" || effectiveTexView === "split");
+
   useEffect(() => {
     onFileChange?.(file);
   }, [file, onFileChange]);
@@ -353,14 +412,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   });
   markActionsRef.current = {
     save: async (input) => {
-      const path = fileRef.current;
+      const path = markTargetFileRef.current ?? fileRef.current;
+      markTargetFileRef.current = null;
       if (!path) return;
       setMarkBusy(true);
       setMarkError(null);
       try {
         const res = await adapter.setMark({ workdir, file: path, kind: input.kind, anchor: input.target.anchor, ...(input.note !== undefined ? { note: input.note } : {}) });
-        if (fileRef.current !== path) return;
-        applyMarks(res.marks, getDoc());
+        if (fileRef.current === path) applyMarks(res.marks, getDoc());
+        if (fileRef.current && fileKind(fileRef.current) === "tex") void refreshTexAnnotationsRef.current();
         setRelinkId(null);
         setMarkPop(null);
       } catch (e) {
@@ -370,15 +430,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
     },
     update: async (id, patch) => {
-      const path = fileRef.current;
+      const targetMark = texProjectMarks.find((m) => m.id === id) ?? marksRef.current.find((m) => m.id === id);
+      const path = targetMark?.file ?? fileRef.current;
       if (!path) return;
       setMarkBusy(true);
       setMarkError(null);
       try {
         if (patch.anchor && dirtyRef.current) throw new Error("请先保存正文，再重新关联标记。");
         const res = await adapter.setMark({ workdir, file: path, id, ...patch, ...(patch.anchor ? { expectedHash: baselineHash } : {}) });
-        if (fileRef.current !== path) return;
-        applyMarks(res.marks, getDoc());
+        if (fileRef.current === path) applyMarks(res.marks, getDoc());
+        if (fileRef.current && fileKind(fileRef.current) === "tex") void refreshTexAnnotationsRef.current();
         setRelinkId(null);
         setMarkPop(null);
       } catch (e) {
@@ -388,14 +449,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
     },
     remove: async (id) => {
-      const path = fileRef.current;
+      const targetMark = texProjectMarks.find((m) => m.id === id) ?? marksRef.current.find((m) => m.id === id);
+      const path = targetMark?.file ?? fileRef.current;
       if (!path) return;
       setMarkBusy(true);
       setMarkError(null);
       try {
         const res = await adapter.removeMark({ workdir, file: path, id });
-        if (fileRef.current !== path) return;
-        applyMarks(res.marks, getDoc());
+        if (fileRef.current === path) applyMarks(res.marks, getDoc());
+        if (fileRef.current && fileKind(fileRef.current) === "tex") void refreshTexAnnotationsRef.current();
         setRelinkId(null);
         setMarkPop(null);
       } catch (e) {
@@ -517,6 +579,29 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setRelinkId(null);
         const state = await adapter.watchSync({ workdir, file: path, editorDirty: false });
         applySync(state);
+        // Honor pending SyncTeX / error line jump queued before switching `.tex` subfiles
+        const jump = pendingJumpLineRef.current;
+        if (jump && jump.file === path && editor.current) {
+          pendingJumpLineRef.current = null;
+          const view = editor.current.view;
+          const lineNo = Math.max(1, Math.min(view.state.doc.lines, jump.line));
+          const ln = view.state.doc.line(lineNo);
+          if (jump.openCmdK) {
+            const from = Math.max(0, Math.min(view.state.doc.length, jump.openCmdK.from));
+            const to = Math.max(from, Math.min(view.state.doc.length, jump.openCmdK.to));
+            view.dispatch({
+              selection: { anchor: from, head: to },
+              effects: EditorView.scrollIntoView(from, { y: "center" }),
+            });
+            setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: jump.openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
+          } else {
+            view.dispatch({
+              selection: { anchor: ln.from },
+              effects: EditorView.scrollIntoView(ln.from, { y: "center" }),
+            });
+            view.focus();
+          }
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -646,6 +731,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setDirty(false);
         dirtyRef.current = false;
         reanchor();
+        if (fileKind(run.file) === "tex") scheduleTexCompileRef.current();
       },
       onChange: (snap) => {
         setCmdk((c) => ({ ...c, phase: snap.phase, buffer: snap.buffer, thinking: snap.thinking, meta: snap.meta, error: snap.error }));
@@ -678,12 +764,18 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     // Local comment draft: nothing is persisted until Enter with non-empty text.
     draftCtl.current = new CommentDraftController({
       addComment: async ({ anchor, range, body }) => {
-        const path = fileRef.current;
+        const path = draftTargetFileRef.current ?? fileRef.current;
+        draftTargetFileRef.current = null;
         if (!path) return;
         const res = await adapter.addComment({ workdir, file: path, scope: "selection", anchor, body, author, role: "human" });
-        const nextDoc = res.updatedDocText ?? getDoc();
-        if (res.updatedDocText) replaceDoc(res.updatedDocText);
-        applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], nextDoc);
+        if (fileRef.current === path) {
+          const nextDoc = res.updatedDocText ?? getDoc();
+          if (res.updatedDocText) replaceDoc(res.updatedDocText);
+          applyThreads([...threadsRef.current.filter((t) => t.id !== res.thread.id), res.thread], nextDoc);
+        }
+        if (fileRef.current && fileKind(fileRef.current) === "tex") {
+          void refreshTexAnnotationsRef.current();
+        }
         // Auto-collapse newly submitted comments back to compact 1-line cards so long notes never hog the rail.
         setActiveId(null);
         void range;
@@ -750,10 +842,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (event.type === "rotate") return;
         if (event.type === "sync") {
           applySync(event.state);
+          if (event.state.file && fileKind(event.state.file) === "tex" && fileRef.current && fileKind(fileRef.current) === "tex") {
+            scheduleTexCompileRef.current();
+          }
         } else if (event.type === "comments") {
-          if (event.file !== fileRef.current) return;
-          applyThreads(event.threads, getDoc(), event.marks);
-          setStorage(event.storageMode);
+          if (event.file === fileRef.current) {
+            applyThreads(event.threads, getDoc(), event.marks);
+            setStorage(event.storageMode);
+          }
+          if (fileRef.current && fileKind(fileRef.current) === "tex") {
+            void refreshTexAnnotationsRef.current();
+          }
         }
       },
       ac.signal,
@@ -831,6 +930,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setDirty(false);
       dirtyRef.current = false;
       reanchor();
+      if (fileKind(path) === "tex") scheduleTexCompileRef.current();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -860,6 +960,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (progress.remainingChunks === 0 && session.current?.isActive) {
           session.current.finishExternal();
           setCmdk(CMDK_IDLE);
+        }
+        if (progress.remainingChunks === 0 && fileKind(path) === "tex") {
+          scheduleTexCompileRef.current();
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -892,10 +995,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const mutate = async (fn: () => Promise<{ thread: CommentThread; updatedDocText?: string }>): Promise<boolean> => {
     try {
       const res = await fn();
-      const exists = threadsRef.current.some((t) => t.id === res.thread.id);
-      const nextDoc = res.updatedDocText ?? getDoc();
-      if (res.updatedDocText) replaceDoc(res.updatedDocText);
-      applyThreads(exists ? threadsRef.current.map((t) => (t.id === res.thread.id ? res.thread : t)) : [...threadsRef.current, res.thread], nextDoc);
+      if (res.thread.file === fileRef.current) {
+        const exists = threadsRef.current.some((t) => t.id === res.thread.id);
+        const nextDoc = res.updatedDocText ?? getDoc();
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        applyThreads(exists ? threadsRef.current.map((t) => (t.id === res.thread.id ? res.thread : t)) : [...threadsRef.current, res.thread], nextDoc);
+      }
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -910,13 +1015,21 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       try {
         let nextList = threadsRef.current;
         let latestDoc = getDoc();
+        let touchedCurrent = false;
         for (const threadId of threadIds) {
-          const res = await adapter.resolveComment({ workdir, file: path, threadId, status });
-          nextList = nextList.map((t) => (t.id === res.thread.id ? res.thread : t));
-          if (res.updatedDocText !== undefined) latestDoc = res.updatedDocText;
+          const tf: string = texProjectThreadsRef.current.find((t) => t.id === threadId)?.file ?? path;
+          const res = await adapter.resolveComment({ workdir, file: tf, threadId, status });
+          if (tf === path) {
+            touchedCurrent = true;
+            nextList = nextList.map((t) => (t.id === res.thread.id ? res.thread : t));
+            if (res.updatedDocText !== undefined) latestDoc = res.updatedDocText;
+          }
         }
-        if (latestDoc !== getDoc()) replaceDoc(latestDoc);
-        applyThreads(nextList, latestDoc);
+        if (touchedCurrent) {
+          if (latestDoc !== getDoc()) replaceDoc(latestDoc);
+          applyThreads(nextList, latestDoc);
+        }
+        if (fileKind(path) === "tex") void refreshTexAnnotationsRef.current();
         if (status === "resolved" && activeIdRef.current && threadIds.includes(activeIdRef.current)) {
           setActiveId(null);
         }
@@ -1132,8 +1245,369 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   };
 
   const merge = editor.current?.mergeDiff;
-  const activeThread = threads.find((t) => t.id === activeId);
+  const effectiveThreads = showTexPdf && texProjectThreads.length > 0 ? texProjectThreads : threads;
+  const effectiveMarks = showTexPdf && texProjectMarks.length > 0 ? texProjectMarks : marks;
+  const activeThread = effectiveThreads.find((t) => t.id === activeId);
+  const threadFileOf = (threadId: string): string => effectiveThreads.find((t) => t.id === threadId)?.file ?? file ?? "";
   reviewStateRef.current = reviewState;
+
+  // ---- LaTeX project discovery, incremental compile, SyncTeX & PDF-native interactions ----
+  const refreshTexAnnotations = useCallback(async () => {
+    const current = fileRef.current;
+    if (!current || fileKind(current) !== "tex" || !adapter.texProjectAnnotations) return;
+    try {
+      const res = await adapter.texProjectAnnotations(workdir, current, texRootRef.current || undefined);
+      setTexProjectThreads(res.threads);
+      setTexProjectMarks(res.marks);
+    } catch {
+      // keep existing current-file threads
+    }
+  }, [adapter, workdir]);
+  refreshTexAnnotationsRef.current = refreshTexAnnotations;
+
+  const runTexCompile = useCallback(
+    async (opts?: { rootOverride?: string; engineOverride?: TexEngineChoice }) => {
+      const current = fileRef.current;
+      if (!current || fileKind(current) !== "tex" || !adapter.texCompile) return;
+      setTexCompiling(true);
+      try {
+        const res = await adapter.texCompile({
+          workdir,
+          file: current,
+          rootFile: opts?.rootOverride ?? (texRootRef.current || undefined),
+          engine: opts?.engineOverride ?? texEngineRef.current,
+        });
+        if (fileRef.current !== current) return;
+        setTexCompileResult(res);
+        if (res.rootFile) setTexRoot(res.rootFile);
+        if (res.pdfVersion) setTexPdfVersion(res.pdfVersion);
+      } catch (e) {
+        setTexCompileResult({
+          compiled: false,
+          rootFile: texRootRef.current || current,
+          engine: texEngineRef.current,
+          toolchain: "none",
+          pdfVersion: texPdfVersion,
+          hasPdf: !!texPdfVersion,
+          durationMs: 0,
+          errors: [{ severity: "error", message: e instanceof Error ? e.message : String(e) }],
+          warnings: [],
+          logTail: "",
+          synctexReady: false,
+        });
+      } finally {
+        setTexCompiling(false);
+      }
+    },
+    [adapter, workdir, texPdfVersion],
+  );
+
+  const scheduleTexCompile = useCallback(
+    (opts?: { rootOverride?: string; engineOverride?: TexEngineChoice; immediate?: boolean }) => {
+      window.clearTimeout(texRecompileTimerRef.current);
+      if (opts?.immediate) {
+        void runTexCompile(opts);
+        return;
+      }
+      texRecompileTimerRef.current = window.setTimeout(() => {
+        void runTexCompile(opts);
+      }, 400);
+    },
+    [runTexCompile],
+  );
+  scheduleTexCompileRef.current = scheduleTexCompile;
+
+  // Discover LaTeX project when opening a `.tex` file and trigger initial build if no cached PDF yet
+  useEffect(() => {
+    window.clearTimeout(texRecompileTimerRef.current);
+    if (!file || fileKind(file) !== "tex" || !adapter.texProject) {
+      setTexProject(null);
+      setTexCompileResult(null);
+      setTexPdfVersion(null);
+      setTexProjectThreads([]);
+      setTexProjectMarks([]);
+      setThreadPdfBoxes(new Map());
+      setMarkPdfBoxes(new Map());
+      return;
+    }
+    let alive = true;
+    void (async () => {
+      try {
+        const proj = await adapter.texProject!(workdir, file);
+        if (!alive || fileRef.current !== file) return;
+        setTexProject(proj);
+        setTexRoot(proj.rootFile);
+        if (proj.pdfVersion) setTexPdfVersion(proj.pdfVersion);
+        void refreshTexAnnotations();
+        if (!proj.hasCachedPdf && proj.recommendedToolchain !== "none") {
+          void runTexCompile({ rootOverride: proj.rootFile });
+        }
+      } catch {
+        // leave source mode usable even if project inspection fails
+      }
+    })();
+    return () => {
+      alive = false;
+      window.clearTimeout(texRecompileTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter, workdir, file]);
+
+  // Batch forward-SyncTeX all project threads & marks whenever PDF refreshes or annotations change
+  const [texPageSizesVersion, setTexPageSizesVersion] = useState(0);
+  useEffect(() => {
+    if (!showTexPdf || !file || !texPdfVersion || !adapter.texForwardSync) return;
+    const threadList = effectiveThreads.filter((t) => t.scope === "selection");
+    const markList = effectiveMarks;
+    const targets: Array<{ file: string; startLine: number; endLine?: number }> = [];
+    const metaKeys: Array<{ kind: "thread" | "mark"; id: string }> = [];
+    for (const t of threadList) {
+      const start = t.resolvedRange?.startLine ?? t.anchor?.hintStartLine;
+      const end = t.resolvedRange?.endLine ?? t.anchor?.hintEndLine;
+      if (start) {
+        targets.push({ file: t.file, startLine: start, ...(end ? { endLine: end } : {}) });
+        metaKeys.push({ kind: "thread", id: t.id });
+      }
+    }
+    for (const m of markList) {
+      const start = m.resolvedRange?.startLine ?? m.anchor.hintStartLine;
+      const end = m.resolvedRange?.endLine ?? m.anchor.hintEndLine;
+      if (start) {
+        targets.push({ file: m.file, startLine: start, ...(end ? { endLine: end } : {}) });
+        metaKeys.push({ kind: "mark", id: m.id });
+      }
+    }
+    if (targets.length === 0) {
+      setThreadPdfBoxes(new Map());
+      setMarkPdfBoxes(new Map());
+      return;
+    }
+    let alive = true;
+    void adapter
+      .texForwardSync({
+        workdir,
+        file,
+        rootFile: texRoot || undefined,
+        targets,
+        ...(Object.keys(texPageSizesRef.current).length > 0 ? { pageSizes: texPageSizesRef.current } : {}),
+      })
+      .then((res) => {
+        if (!alive || !res.synctexReady) return;
+        const tMap = new Map<string, TexForwardSyncHit[]>();
+        const mMap = new Map<string, TexForwardSyncHit[]>();
+        for (let i = 0; i < metaKeys.length; i++) {
+          const item = metaKeys[i]!;
+          const hits = res.hits[i] ?? [];
+          if (hits.length === 0) continue;
+          if (item.kind === "thread") tMap.set(item.id, hits);
+          else mMap.set(item.id, hits);
+        }
+        setThreadPdfBoxes(tMap);
+        setMarkPdfBoxes(mMap);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [showTexPdf, file, texRoot, texPdfVersion, effectiveThreads, effectiveMarks, adapter, workdir, texPageSizesVersion]);
+
+  const jumpToSourceLine = useCallback(
+    (targetFile: string, line: number, openCmdK?: { from: number; to: number; mode: CmdKMode }) => {
+      if (effectiveTexView === "pdf") {
+        setTexViewMode(canTexSplit ? "split" : "source");
+      }
+      if (targetFile && targetFile !== fileRef.current) {
+        pendingJumpLineRef.current = { file: targetFile, line, ...(openCmdK ? { openCmdK } : {}) };
+        void openFile(targetFile);
+        return;
+      }
+      const view = editor.current?.view;
+      if (!view) return;
+      const lineNo = Math.max(1, Math.min(view.state.doc.lines, line));
+      const ln = view.state.doc.line(lineNo);
+      if (openCmdK) {
+        const from = Math.max(0, Math.min(view.state.doc.length, openCmdK.from));
+        const to = Math.max(from, Math.min(view.state.doc.length, openCmdK.to));
+        view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
+        setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
+      } else {
+        view.dispatch({ selection: { anchor: ln.from }, effects: EditorView.scrollIntoView(ln.from, { y: "center" }) });
+        view.focus();
+      }
+    },
+    [effectiveTexView, canTexSplit, openFile],
+  );
+
+  const jumpSourceToPdf = useCallback(async () => {
+    const current = fileRef.current;
+    const view = editor.current?.view;
+    if (!current || fileKind(current) !== "tex" || !view || !adapter.texForwardSync) return;
+    const head = view.state.selection.main.head;
+    const line = view.state.doc.lineAt(head).number;
+    if (effectiveTexView === "source") setTexViewMode(canTexSplit ? "split" : "pdf");
+    try {
+      const res = await adapter.texForwardSync({
+        workdir,
+        file: current,
+        rootFile: texRootRef.current || undefined,
+        targets: [{ file: current, startLine: line, endLine: line }],
+        ...(Object.keys(texPageSizesRef.current).length > 0 ? { pageSizes: texPageSizesRef.current } : {}),
+      });
+      const hit = res.hits[0]?.[0];
+      if (hit && hit.rects.length > 0) {
+        setTexFlash({ page: hit.page, rects: hit.rects, seq: Date.now() });
+      }
+    } catch {
+      // ignore if synctex not ready yet
+    }
+  }, [adapter, workdir, effectiveTexView, canTexSplit]);
+
+  // Shortcut `⌘⇧J` in LaTeX source mode → SyncTeX jump to PDF
+  useEffect(() => {
+    if (kind !== "tex" || !texSupported) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        void jumpSourceToPdf();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [kind, texSupported, jumpSourceToPdf]);
+
+  const handlePdfJumpToSource = useCallback(
+    async (page: number, x: number, y: number, pageSize: { width: number; height: number }) => {
+      const current = fileRef.current;
+      if (!current || !adapter.texInverseSync) return;
+      try {
+        const res = await adapter.texInverseSync({
+          workdir,
+          file: current,
+          rootFile: texRootRef.current || undefined,
+          page,
+          x,
+          y,
+          kind: "jump",
+          pageSize,
+        });
+        if (res.hit) jumpToSourceLine(res.hit.file, res.hit.line);
+      } catch {
+        // ignore
+      }
+    },
+    [adapter, workdir, jumpToSourceLine],
+  );
+
+  const handlePdfTextAction = useCallback(
+    async (action: "comment" | "mark" | "edit" | "ask", payload: PdfSelectionPayload) => {
+      const current = fileRef.current;
+      if (!current || !adapter.texInverseSync) return;
+      try {
+        const res = await adapter.texInverseSync({
+          workdir,
+          file: current,
+          rootFile: texRootRef.current || undefined,
+          page: payload.page,
+          x: payload.x,
+          y: payload.y,
+          rects: payload.rects,
+          selectedText: payload.selectedText,
+          kind: "text",
+          pageSize: payload.pageSize,
+        });
+        const hit = res.hit;
+        const targetFile = hit?.file ?? current;
+        const anchor: TextQuoteAnchor = hit?.anchor ?? {
+          exact: payload.selectedText,
+          prefix: "",
+          suffix: "",
+          hintStartLine: hit?.line ?? 1,
+          hintEndLine: hit?.line ?? 1,
+          pdfHint: { page: payload.page, rects: payload.rects, kind: "text" },
+        };
+        const range: ResolvedRange = {
+          from: anchor.hintStartOffset ?? 0,
+          to: (anchor.hintStartOffset ?? 0) + anchor.exact.length,
+          startLine: hit?.startLine ?? hit?.line ?? 1,
+          endLine: hit?.endLine ?? hit?.line ?? 1,
+        };
+        if (action === "comment") {
+          draftTargetFileRef.current = targetFile;
+          startDraft(anchor, range, payload.panelTop);
+        } else if (action === "mark") {
+          markTargetFileRef.current = targetFile;
+          setCmdk(CMDK_IDLE);
+          setMarkPop({ target: { anchor, range }, top: Math.max(8, payload.panelTop) });
+        } else {
+          jumpToSourceLine(targetFile, range.startLine, { from: range.from, to: range.to, mode: action });
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir, jumpToSourceLine],
+  );
+
+  const handlePdfRegionComment = useCallback(
+    async (payload: PdfRegionPayload) => {
+      const current = fileRef.current;
+      if (!current || !adapter.texInverseSync) return;
+      try {
+        const res = await adapter.texInverseSync({
+          workdir,
+          file: current,
+          rootFile: texRootRef.current || undefined,
+          page: payload.page,
+          x: payload.rect.x + payload.rect.w / 2,
+          y: payload.rect.y + payload.rect.h / 2,
+          rect: payload.rect,
+          kind: "region",
+          pageSize: payload.pageSize,
+        });
+        const hit = res.hit;
+        const targetFile = hit?.file ?? current;
+        const anchor: TextQuoteAnchor = hit?.anchor ?? {
+          exact: `[PDF P${payload.page} 区域批注]`,
+          prefix: "",
+          suffix: "",
+          hintStartLine: hit?.line ?? 1,
+          hintEndLine: hit?.line ?? 1,
+          pdfHint: { page: payload.page, rects: [payload.rect], kind: "region" },
+        };
+        const range: ResolvedRange = {
+          from: anchor.hintStartOffset ?? 0,
+          to: (anchor.hintStartOffset ?? 0) + anchor.exact.length,
+          startLine: hit?.startLine ?? hit?.line ?? 1,
+          endLine: hit?.endLine ?? hit?.line ?? 1,
+        };
+        draftTargetFileRef.current = targetFile;
+        startDraft(anchor, range, payload.panelTop);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir],
+  );
+
+  const handleAskAiFixErrors = useCallback(
+    (errors: TexDiagnostic[]) => {
+      if (!onCompose || errors.length === 0) return;
+      const summary = errors
+        .slice(0, 6)
+        .map((e) => `- ${e.file ?? texRootRef.current ?? fileRef.current ?? "main.tex"}${e.line ? `:${e.line}` : ""}: ${e.message}`)
+        .join("\n");
+      const rootName = texRootRef.current || fileRef.current || "main.tex";
+      const text = `LaTeX 编译报错，请帮我检查并修复以下错误：\n${summary}`;
+      onCompose({
+        text,
+        summary: {
+          label: "LaTeX 编译错误",
+          title: rootName,
+          detail: `${errors.length} 处错误`,
+          body: errors[0]?.message ?? "",
+        },
+      });
+    },
+    [onCompose],
+  );
 
   const activeMarkKinds = useMemo(
     () => MARK_KINDS.filter((k) => visibleMarkKinds[k]),
@@ -1171,13 +1645,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const markCounts = useMemo(() => {
     const counts: Record<MarkKind, number> = { keep: 0, like: 0, note: 0 };
     let orphaned = 0;
-    for (const mark of marks) {
-      if (mark.orphaned || !mark.resolvedRange || mark.resolvedRange.to <= mark.resolvedRange.from) orphaned += 1;
+    for (const mark of effectiveMarks) {
+      if (mark.orphaned || (!showTexPdf && (!mark.resolvedRange || mark.resolvedRange.to <= mark.resolvedRange.from))) orphaned += 1;
       else counts[mark.kind] += 1;
     }
     return { counts, orphaned };
-  }, [marks]);
-  const editingMark = markPop?.markId ? marks.find((m) => m.id === markPop.markId) ?? null : null;
+  }, [effectiveMarks, showTexPdf]);
+  const editingMark = markPop?.markId ? effectiveMarks.find((m) => m.id === markPop.markId) ?? null : null;
 
   const markCard = markPop && file && (editingMark || markPop.target) ? (
     <MarkCard
@@ -1259,7 +1733,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const activeLines = activeThread?.resolvedRange ? { from: activeThread.resolvedRange.startLine, to: activeThread.resolvedRange.endLine } : null;
 
-  const partitioned = useMemo(() => partitionThreads(threads), [threads]);
+  const partitioned = useMemo(() => partitionThreads(effectiveThreads), [effectiveThreads]);
   const pendingCount = partitioned.pending.length;
   const aiHandledCount = partitioned.aiHandled.length;
   const openCount = pendingCount + aiHandledCount;
@@ -1286,7 +1760,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     };
     const onDown = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.closest?.(".ds-float-comment, .ds-comment-mark, .ds-insertion-mark, .ds-capsule, .ds-context-menu, .ds-empty-line-hint")) {
+      if (target?.closest?.(".ds-float-comment, .ds-comment-mark, .ds-insertion-mark, .ds-capsule, .ds-context-menu, .ds-empty-line-hint, .ds-pdf-hl")) {
         return;
       }
       if (activeIdRef.current !== null) setActiveId(null);
@@ -1317,20 +1791,30 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       onDraftSubmit={() => void submitDraft()}
       onDraftCancel={cancelDraft}
       onReply={async (threadId, body) => {
-        await mutate(() => adapter.replyComment({ workdir, file: file ?? "", threadId, body, author, role: "human" }));
+        const tf = threadFileOf(threadId);
+        await mutate(() => adapter.replyComment({ workdir, file: tf, threadId, body, author, role: "human" }));
+        if (kind === "tex") void refreshTexAnnotations();
       }}
       onResolve={async (threadId, status) => {
-        await mutate(() => adapter.resolveComment({ workdir, file: file ?? "", threadId, status }));
+        const tf = threadFileOf(threadId);
+        await mutate(() => adapter.resolveComment({ workdir, file: tf, threadId, status }));
+        if (kind === "tex") void refreshTexAnnotations();
       }}
       onEditMessage={async (threadId, messageId, body) => {
-        await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));
+        const tf = threadFileOf(threadId);
+        await mutate(() => adapter.editMessage({ workdir, file: tf, threadId, messageId, body }));
+        if (kind === "tex") void refreshTexAnnotations();
       }}
       onDeleteMessage={async (threadId, messageId) => {
         try {
-          const res = await adapter.deleteMessage({ workdir, file: file ?? "", threadId, messageId });
-          const nextDoc = res.updatedDocText ?? getDoc();
-          if (res.updatedDocText) replaceDoc(res.updatedDocText);
-          applyThreads(res.threads, nextDoc);
+          const tf = threadFileOf(threadId);
+          const res = await adapter.deleteMessage({ workdir, file: tf, threadId, messageId });
+          if (tf === fileRef.current) {
+            const nextDoc = res.updatedDocText ?? getDoc();
+            if (res.updatedDocText) replaceDoc(res.updatedDocText);
+            applyThreads(res.threads, nextDoc);
+          }
+          if (kind === "tex") void refreshTexAnnotations();
           if (res.removedThread && activeIdRef.current === threadId) setActiveId(null);
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
@@ -1338,10 +1822,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }}
       onDeleteThread={async (threadId) => {
         try {
-          const res = await adapter.deleteThread({ workdir, file: file ?? "", threadId });
-          const nextDoc = res.updatedDocText ?? getDoc();
-          if (res.updatedDocText) replaceDoc(res.updatedDocText);
-          applyThreads(res.threads, nextDoc);
+          const tf = threadFileOf(threadId);
+          const res = await adapter.deleteThread({ workdir, file: tf, threadId });
+          if (tf === fileRef.current) {
+            const nextDoc = res.updatedDocText ?? getDoc();
+            if (res.updatedDocText) replaceDoc(res.updatedDocText);
+            applyThreads(res.threads, nextDoc);
+          }
+          if (kind === "tex") void refreshTexAnnotations();
           if (activeIdRef.current === threadId) setActiveId(null);
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
@@ -1442,6 +1930,43 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             </button>
           ))}
         </span>
+      )}
+      {kind === "tex" && texSupported && (
+        <span className="ds-seg" role="tablist" aria-label="LaTeX 视图切换">
+          <button type="button" role="tab" aria-selected={effectiveTexView === "pdf"} className={effectiveTexView === "pdf" ? "ds-on" : ""} onClick={() => setTexViewMode("pdf")}>
+            PDF 审阅
+          </button>
+          <button type="button" role="tab" aria-selected={effectiveTexView === "source"} className={effectiveTexView === "source" ? "ds-on" : ""} onClick={() => setTexViewMode("source")}>
+            源码编辑
+          </button>
+          {canTexSplit && (
+            <button type="button" role="tab" aria-selected={effectiveTexView === "split"} className={effectiveTexView === "split" ? "ds-on" : ""} onClick={() => setTexViewMode("split")}>
+              分栏
+            </button>
+          )}
+        </span>
+      )}
+      {kind === "tex" && showTexSource && texProject && texProject.projectFiles.length > 1 && (
+        <select
+          className="ds-pdf-select"
+          aria-label="切换论文分章文件"
+          title="切换当前查看的 .tex 分章文件"
+          value={file ?? ""}
+          onChange={(e) => {
+            if (e.target.value && e.target.value !== file) void openFile(e.target.value);
+          }}
+        >
+          {texProject.projectFiles.map((f) => (
+            <option key={f} value={f}>
+              {f}
+            </option>
+          ))}
+        </select>
+      )}
+      {kind === "tex" && showTexSource && texSupported && (texCompileResult?.synctexReady || texProject?.synctexReady) && (
+        <button type="button" className="ds-btn" onClick={() => void jumpSourceToPdf()} title="将当前光标行同步定位到 PDF（⌘⇧J）">
+          定位 PDF
+        </button>
       )}
       <span className="ds-spacer" />
       {relinkId && <button type="button" className="ds-btn" onClick={() => setRelinkId(null)}>选中文字后点「标记」 · 取消</button>}
@@ -1663,14 +2188,75 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           </button>
         </div>
       )}
-      <div className="ds-body" ref={bodyRef}>
-        <div className="ds-editor-pane" style={{ display: mode === "read" || (reviewState !== null && !review) ? "none" : "flex" }} ref={editorPane}>
+      <div className={`ds-body${effectiveTexView === "split" ? " ds-body-tex-split" : ""}`} ref={bodyRef}>
+        <div
+          className="ds-editor-pane"
+          style={{
+            display:
+              (kind === "md" && (mode === "read" || (reviewState !== null && !review))) ||
+              (kind === "tex" && !showTexSource)
+                ? "none"
+                : "flex",
+          }}
+          ref={editorPane}
+        >
           <div ref={editorHost} className="ds-editor-mount" />
-          {cmdk.open && file && mode !== "read" && cmdkPanel}
-          {mode !== "read" && !reviewState && markCard}
-          {mode !== "read" && !reviewState && floatingComment}
+          {cmdk.open && file && mode !== "read" && (!showTexPdf || showTexSource) && cmdkPanel}
+          {mode !== "read" && !reviewState && (!showTexPdf || showTexSource) && markCard}
+          {mode !== "read" && !reviewState && !showTexPdf && floatingComment}
         </div>
-        {(mode === "read" || (reviewState !== null && !review)) && file && (
+        {showTexPdf && file && (
+          <div className="ds-editor-pane">
+            <PdfReviewView
+              pdfUrl={texPdfVersion ? adapter.texPdfUrl?.(workdir, file, texRoot || undefined, texPdfVersion) ?? null : null}
+              pdfVersion={texPdfVersion}
+              workerUrl={adapter.texWorkerUrl?.() ?? null}
+              compiling={texCompiling}
+              compileResult={texCompileResult}
+              project={texProject}
+              engine={texEngine}
+              rootFile={texRoot || file}
+              onEngineChange={(next) => {
+                setTexEngine(next);
+                scheduleTexCompile({ engineOverride: next, immediate: true });
+              }}
+              onRootChange={(nextRoot) => {
+                setTexRoot(nextRoot);
+                scheduleTexCompile({ rootOverride: nextRoot, immediate: true });
+              }}
+              onRecompile={() => scheduleTexCompile({ immediate: true })}
+              threads={visibleEditorThreads(effectiveThreads, { activeId, showAiHandled: aiHandledOpen })}
+              marks={activeMarkKinds.length > 0 ? effectiveMarks.filter((m) => visibleMarkKinds[m.kind]) : []}
+              activeId={activeId}
+              threadPdfBoxes={threadPdfBoxes}
+              markPdfBoxes={markPdfBoxes}
+              flashTarget={texFlash}
+              onPageSizes={(sizes) => {
+                texPageSizesRef.current = sizes;
+                setTexPageSizesVersion((v) => v + 1);
+              }}
+              onJumpToSource={(p, x, y, ps) => void handlePdfJumpToSource(p, x, y, ps)}
+              onTextAction={(action, payload) => void handlePdfTextAction(action, payload)}
+              onRegionComment={(payload) => void handlePdfRegionComment(payload)}
+              onSelectThread={(id, panelTop) => {
+                setMarkPop(null);
+                setActiveId(id);
+                if (!railPinnedRef.current) setCommentPopTop(Math.max(8, panelTop));
+              }}
+              onOpenMark={(id) => {
+                setCmdk(CMDK_IDLE);
+                setMarkPop({ markId: id, top: 24 });
+              }}
+              onJumpError={(diag) => {
+                jumpToSourceLine(diag.file ?? texRoot ?? file, diag.line ?? 1);
+              }}
+              onAskAiFixErrors={onCompose ? handleAskAiFixErrors : undefined}
+            />
+            {effectiveTexView === "pdf" && !reviewState && markCard}
+            {showTexPdf && !reviewState && floatingComment}
+          </div>
+        )}
+        {kind === "md" && (mode === "read" || (reviewState !== null && !review)) && file && (
           <div className="ds-editor-pane">
             <ReadOnlyView
               file={file}
@@ -1764,8 +2350,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         )}
         {railVisible && (
         <CommentRail
-          threads={threads}
-          marks={marks}
+          threads={effectiveThreads}
+          marks={effectiveMarks}
           anchors={anchors}
           activeId={activeId}
           activeLines={activeLines}
@@ -1787,10 +2373,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             setReviewState({ original, candidate, units: buildReview(original, candidate), accepted: new Set(), rejected: new Set(), source: "candidate", baseHash: baselineHashRef.current });
           } : undefined}
           onReply={async (threadId, body) => {
-            await mutate(() => adapter.replyComment({ workdir, file: file ?? "", threadId, body, author, role: "human" }));
+            const tf = threadFileOf(threadId);
+            await mutate(() => adapter.replyComment({ workdir, file: tf, threadId, body, author, role: "human" }));
+            if (kind === "tex") void refreshTexAnnotations();
           }}
           onResolve={async (threadId, status, note) => {
-            await mutate(() => adapter.resolveComment({ workdir, file: file ?? "", threadId, status, resolutionNote: note }));
+            const tf = threadFileOf(threadId);
+            await mutate(() => adapter.resolveComment({ workdir, file: tf, threadId, status, resolutionNote: note }));
+            if (kind === "tex") void refreshTexAnnotations();
           }}
           onBatchResolve={batchResolve}
           showAiHandled={aiHandledOpen}
@@ -1804,16 +2394,25 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onStartNewRound={() => {
             void autoArchiveRef.current("已自动归档上一轮");
           }}
-          onAddFileNote={async (body) => mutate(() => adapter.addComment({ workdir, file: file ?? "", scope: "file", body, author, role: "human" }))}
+          onAddFileNote={async (body) => {
+            await mutate(() => adapter.addComment({ workdir, file: file ?? "", scope: "file", body, author, role: "human" }));
+            if (kind === "tex") void refreshTexAnnotations();
+          }}
           onEditMessage={async (threadId, messageId, body) => {
-            await mutate(() => adapter.editMessage({ workdir, file: file ?? "", threadId, messageId, body }));
+            const tf = threadFileOf(threadId);
+            await mutate(() => adapter.editMessage({ workdir, file: tf, threadId, messageId, body }));
+            if (kind === "tex") void refreshTexAnnotations();
           }}
           onDeleteMessage={async (threadId, messageId) => {
             try {
-              const res = await adapter.deleteMessage({ workdir, file: file ?? "", threadId, messageId });
-              const nextDoc = res.updatedDocText ?? getDoc();
-              if (res.updatedDocText) replaceDoc(res.updatedDocText);
-              applyThreads(res.threads, nextDoc);
+              const tf = threadFileOf(threadId);
+              const res = await adapter.deleteMessage({ workdir, file: tf, threadId, messageId });
+              if (tf === fileRef.current) {
+                const nextDoc = res.updatedDocText ?? getDoc();
+                if (res.updatedDocText) replaceDoc(res.updatedDocText);
+                applyThreads(res.threads, nextDoc);
+              }
+              if (kind === "tex") void refreshTexAnnotations();
               // the whole thread went away → restore the thread; otherwise restore just this message
               if (res.removedThread) return { thread: res.removedThread };
               return { message: res.deletedMessage };
@@ -1823,14 +2422,19 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             }
           }}
           onRestoreMessage={async (thread, message) => {
-            await mutate(() => adapter.restoreMessage({ workdir, file: file ?? "", thread, message }));
+            await mutate(() => adapter.restoreMessage({ workdir, file: thread.file || file || "", thread, message }));
+            if (kind === "tex") void refreshTexAnnotations();
           }}
           onDeleteThread={async (threadId) => {
             try {
-              const res = await adapter.deleteThread({ workdir, file: file ?? "", threadId });
-              const nextDoc = res.updatedDocText ?? getDoc();
-              if (res.updatedDocText) replaceDoc(res.updatedDocText);
-              applyThreads(res.threads, nextDoc);
+              const tf = threadFileOf(threadId);
+              const res = await adapter.deleteThread({ workdir, file: tf, threadId });
+              if (tf === fileRef.current) {
+                const nextDoc = res.updatedDocText ?? getDoc();
+                if (res.updatedDocText) replaceDoc(res.updatedDocText);
+                applyThreads(res.threads, nextDoc);
+              }
+              if (kind === "tex") void refreshTexAnnotations();
               if (activeId === threadId) setActiveId(null);
               return res.removed;
             } catch (e) {
@@ -1839,7 +2443,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             }
           }}
           onRestoreThread={async (thread) => {
-            await mutate(() => adapter.restoreThread({ workdir, file: file ?? "", thread }));
+            await mutate(() => adapter.restoreThread({ workdir, file: thread.file || file || "", thread }));
+            if (kind === "tex") void refreshTexAnnotations();
           }}
           revision={baselineHash}
           onCompose={(pointer) => {

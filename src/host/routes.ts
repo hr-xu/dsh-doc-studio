@@ -10,6 +10,7 @@ import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { API_PREFIX, type CommentService, PathError, ServiceError } from "@dsh-doc-studio/core";
 import type { InlineEditRequest } from "./llm-bridge.js";
+import { buildTexRoutes, createTexRuntime, type TexRouteRuntime } from "./tex-routes.js";
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -89,6 +90,8 @@ export interface RouteOptions {
   inlineEdit?: (request: InlineEditRequest, signal: AbortSignal) => Promise<Response>;
   /** Read-only model catalog for the Cmd+K picker. */
   inlineModels?: () => Promise<unknown>;
+  /** Shared LaTeX compile + SyncTeX runtime (created automatically when omitted). */
+  tex?: TexRouteRuntime;
 }
 
 
@@ -124,6 +127,7 @@ function enumOr<T extends string>(value: unknown, allowed: readonly T[], fallbac
 /** The route table; `service` is the same CommentService the tools and the MCP server use. */
 export function buildRoutes(service: CommentService, options: RouteOptions = {}): Route[] {
   const rotationMs = options.eventsRotationMs ?? 6000;
+  const texRuntime = options.tex ?? createTexRuntime();
   return [
     { method: "GET", path: `${API_PREFIX}/files`, handler: async ({ query }) => {
       const workdir = await service.workdir(query.get("workdir") || undefined);
@@ -299,6 +303,7 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
         }),
       });
     } },
+    ...buildTexRoutes(service, texRuntime),
   ];
 }
 

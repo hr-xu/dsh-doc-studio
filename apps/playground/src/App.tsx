@@ -87,8 +87,20 @@ function ComposerPreview({ pointer, onClose }: { pointer: ComposerPointer; onClo
 export function App() {
   const [source, setSource] = useState<Source>("mock");
   const [dark, setDark] = useState(false);
-  const [adapter, setAdapter] = useState<DocStudioAdapter>(() => createMockAdapter(undefined, 60));
-  const [mock, setMock] = useState<MockDocStudioAdapter | null>(() => adapter as MockDocStudioAdapter);
+  const [selectedFile, setSelectedFile] = useState<string>(() => {
+    const param = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("file") : null;
+    return param || SAMPLE_MD_PATH;
+  });
+  const [workdirOverride] = useState<string>(() => {
+    const param = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("workdir") : null;
+    return param || PLAYGROUND_WORKDIR;
+  });
+  const [adapter, setAdapter] = useState<DocStudioAdapter>(() => {
+    const param = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("mode") : null;
+    if (param === "http") return createHttpAdapter();
+    return createMockAdapter(undefined, 60);
+  });
+  const [mock, setMock] = useState<MockDocStudioAdapter | null>(() => (adapter.kind === "mock" ? (adapter as MockDocStudioAdapter) : null));
   const [pointer, setPointer] = useState<ComposerPointer | null>(null);
   const [status, setStatus] = useState("Mock Adapter（内存）· 事件流 2s 轮转");
   const [currentFile, setCurrentFile] = useState<string | null>(null);
@@ -188,6 +200,14 @@ export function App() {
             连真后端
           </button>
         </span>
+        <span className="ds-seg" role="group" aria-label="示例文档">
+          <button type="button" className={selectedFile === SAMPLE_MD_PATH ? "ds-on" : ""} onClick={() => setSelectedFile(SAMPLE_MD_PATH)}>
+            Markdown
+          </button>
+          <button type="button" className={selectedFile === SAMPLE_TEX_PATH ? "ds-on" : ""} onClick={() => setSelectedFile(SAMPLE_TEX_PATH)}>
+            LaTeX
+          </button>
+        </span>
         <span style={{ opacity: 0.7, fontSize: 12 }}>{status}</span>
         <span className="ds-spacer" />
         <button type="button" className="ds-btn ds-btn-agent" onClick={simulateAgent} disabled={!mock || !currentFile} title="模拟外部 Codex/Bot 改写当前文档两处段落并回复一条批注">
@@ -243,7 +263,7 @@ export function App() {
           </div>
         </aside>
         <main className="pg-doc">
-          <DocStudioView ref={view} adapter={adapter} workdir={PLAYGROUND_WORKDIR} onFileChange={setCurrentFile} onCompose={(p) => setPointer(p)} />
+          <DocStudioView ref={view} adapter={adapter} workdir={workdirOverride} file={selectedFile} onFileChange={setCurrentFile} onCompose={(p) => setPointer(p)} />
         </main>
       </div>
       {pointer && <ComposerPreview pointer={pointer} onClose={() => setPointer(null)} />}

@@ -114,7 +114,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers twenty-five exact routes, five flat tools and the bundled skill", () => {
+  it("registers thirty-two exact routes, five flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
@@ -123,6 +123,9 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "GET /api/doc-studio/files",
       "GET /api/doc-studio/inline-models",
       "GET /api/doc-studio/marks",
+      "GET /api/doc-studio/tex/pdf",
+      "GET /api/doc-studio/tex/pdf-worker.mjs",
+      "GET /api/doc-studio/tex/project",
       "POST /api/doc-studio/comments/add",
       "POST /api/doc-studio/comments/delete",
       "POST /api/doc-studio/comments/delete-message",
@@ -141,6 +144,10 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "POST /api/doc-studio/marks/set",
       "POST /api/doc-studio/sync/resolve",
       "POST /api/doc-studio/sync/watch",
+      "POST /api/doc-studio/tex/compile",
+      "POST /api/doc-studio/tex/project-annotations",
+      "POST /api/doc-studio/tex/synctex/forward",
+      "POST /api/doc-studio/tex/synctex/inverse",
     ].sort());
     for (const route of fake.routes.values()) {
       expect(route.requestBody).toBe("buffered");

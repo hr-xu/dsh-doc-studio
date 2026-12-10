@@ -16,7 +16,7 @@
  * Usage: node scripts/build-client.mjs [--dev]
  */
 import { build } from "esbuild";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -115,6 +115,19 @@ return module.exports;
 mkdirSync(ROOT, { recursive: true });
 writeFileSync(resolve(ROOT, "client.js"), output);
 if (mapFile) writeFileSync(resolve(ROOT, "client.js.map"), mapFile.text);
+
+// Copy PDF.js worker into `dist/tex/pdf.worker.min.mjs` for same-origin lazy loading on `.tex` files.
+const workerCandidates = [
+  resolve(ROOT, "packages/editor/node_modules/pdfjs-dist/build/pdf.worker.min.mjs"),
+  resolve(ROOT, "node_modules/pdfjs-dist/build/pdf.worker.min.mjs"),
+];
+const workerSrc = workerCandidates.find((p) => existsSync(p));
+if (!workerSrc) {
+  console.error("FAIL: pdf.worker.min.mjs not found in node_modules (pdfjs-dist)");
+  process.exit(1);
+}
+mkdirSync(resolve(ROOT, "dist/tex"), { recursive: true });
+copyFileSync(workerSrc, resolve(ROOT, "dist/tex/pdf.worker.min.mjs"));
 
 /**
  * `require()` probes that never reach the module table: lodash's typed-array

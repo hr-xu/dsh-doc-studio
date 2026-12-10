@@ -5,6 +5,21 @@
  * so the Web client, the Host REST API and the stdio MCP server speak one shape.
  */
 
+/** Scale-independent normalized `[0..1]` rectangle on a PDF page (origin top-left). */
+export interface PdfRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Optional PDF visual hint stored alongside a `.tex` anchor (for PDF word/region overlays). */
+export interface PdfAnchorHint {
+  page: number;
+  rects: PdfRect[];
+  kind: "text" | "region";
+}
+
 /** W3C TextQuoteSelector-style anchor captured from an editor selection. */
 export interface TextQuoteAnchor {
   /** Selected original text. */
@@ -18,6 +33,8 @@ export interface TextQuoteAnchor {
   /** 1-based line hint. */
   hintStartLine?: number;
   hintEndLine?: number;
+  /** Optional PDF visual hint for LaTeX PDF review overlays. */
+  pdfHint?: PdfAnchorHint;
 }
 
 export interface CommentMessage {
@@ -255,6 +272,124 @@ export interface DocStudioAdapter {
   listInlineModels(): Promise<InlineModelsResult>;
   /** Resolve a Markdown image path (relative or local absolute) into a browser-loadable URL. */
   resolveAssetUrl?(workdir: string, file: string, src: string): string | null;
+  /** LaTeX: discover root file, dependency tree, toolchains and cached PDF status. */
+  texProject?(workdir: string, file: string, rootFile?: string): Promise<TexProjectInfo>;
+  /** LaTeX: run isolated incremental compile (preserves last-good PDF on error). */
+  texCompile?(input: TexCompileInput): Promise<TexCompileResponse>;
+  /** LaTeX: browser URL for fetching the latest compiled PDF bytes (or blob URL in mock). */
+  texPdfUrl?(workdir: string, file: string, rootFile?: string, version?: string | null): string | null;
+  /** LaTeX: URL for same-origin `pdf.worker.min.mjs`. */
+  texWorkerUrl?(): string | null;
+  /** LaTeX: batch forward SyncTeX lookup (`file + line` → PDF page & normalized rects). */
+  texForwardSync?(input: TexForwardSyncInput): Promise<TexForwardSyncResponse>;
+  /** LaTeX: inverse SyncTeX lookup (PDF click / text selection / region box → `.tex` file, line & anchor). */
+  texInverseSync?(input: TexInverseSyncInput): Promise<TexInverseSyncResponse>;
+  /** LaTeX: fetch all threads & marks across the project's `\input` dependency tree. */
+  texProjectAnnotations?(workdir: string, file: string, rootFile?: string): Promise<TexProjectAnnotationsResponse>;
+}
+
+export type TexEngineChoice = "auto" | "pdflatex" | "xelatex" | "lualatex" | "tectonic";
+export type TexDetectedEngine = "pdflatex" | "xelatex" | "lualatex";
+export type TexToolchainKind = "latexmk" | "tectonic" | "existing-pdf" | "none";
+
+export interface TexDiagnostic {
+  severity: "error" | "warning";
+  file?: string;
+  line?: number;
+  message: string;
+  raw?: string;
+}
+
+export interface TexProjectInfo {
+  workdir: string;
+  currentFile: string;
+  rootFile: string;
+  candidateRoots: string[];
+  projectFiles: string[];
+  detectedEngine: TexDetectedEngine;
+  availableToolchains: Array<"latexmk" | "tectonic" | "existing-pdf">;
+  recommendedToolchain: TexToolchainKind;
+  hasCachedPdf: boolean;
+  hasExistingPdf: boolean;
+  pdfVersion: string | null;
+  synctexReady: boolean;
+}
+
+export interface TexCompileInput {
+  workdir: string;
+  file: string;
+  rootFile?: string;
+  engine?: TexEngineChoice;
+}
+
+export interface TexCompileResponse {
+  compiled: boolean;
+  rootFile: string;
+  engine: string;
+  toolchain: TexToolchainKind;
+  pdfVersion: string | null;
+  hasPdf: boolean;
+  durationMs: number;
+  errors: TexDiagnostic[];
+  warnings: TexDiagnostic[];
+  logTail: string;
+  synctexReady: boolean;
+}
+
+export interface TexForwardSyncInput {
+  workdir: string;
+  file: string;
+  rootFile?: string;
+  targets: Array<{ file: string; startLine: number; endLine?: number }>;
+  pageSizes?: Record<string, { width: number; height: number }>;
+}
+
+export interface TexForwardSyncHit {
+  page: number;
+  rects: PdfRect[];
+}
+
+export interface TexForwardSyncResponse {
+  synctexReady: boolean;
+  pageCount?: number;
+  hits: TexForwardSyncHit[][];
+}
+
+export interface TexInverseSyncInput {
+  workdir: string;
+  file: string;
+  rootFile?: string;
+  page: number;
+  x: number;
+  y: number;
+  rect?: PdfRect;
+  rects?: PdfRect[];
+  selectedText?: string;
+  kind?: "jump" | "text" | "region";
+  pageSize?: { width: number; height: number };
+}
+
+export interface TexInverseSyncHit {
+  file: string;
+  line: number;
+  page: number;
+  startLine?: number;
+  endLine?: number;
+  envName?: string;
+  anchor?: TextQuoteAnchor;
+}
+
+export interface TexInverseSyncResponse {
+  synctexReady: boolean;
+  hit: TexInverseSyncHit | null;
+}
+
+export interface TexProjectAnnotationsResponse {
+  rootFile: string;
+  projectFiles: string[];
+  threads: CommentThread[];
+  marks: Mark[];
+  seq: number;
 }
 
 export interface InlineEditInput {
