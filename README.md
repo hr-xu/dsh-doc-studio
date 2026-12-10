@@ -107,9 +107,9 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 #### A. 在图形界面粘贴安装（最省事）
 
 1. 打开 DeepSeek Harness（或 DS Bot）的 **「Settings → Plugins → Add plugin（添加插件）」**，类型选择 **DSH / Bot package**。
-2. 在输入框中直接粘贴最新版本（`v0.3.3`）的 Release 直链并点击安装：
+2. 在输入框中直接粘贴最新版本（`v0.3.4`）的 Release 直链并点击安装：
    ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.3/dsh-doc-studio-0.3.3.tgz
+   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.4/dsh-doc-studio-0.3.4.tgz
    ```
 3. 安装完成后**重启 DSH** 生效。
 
@@ -117,12 +117,12 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 
 ```bash
 # 按需将 web 替换为你实际使用的 profile 名称（如 desktop / ds-bot）
-dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.3/dsh-doc-studio-0.3.3.tgz
+dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.4/dsh-doc-studio-0.3.4.tgz
 ```
 
 #### C. 离线本地包安装 / 源码开发软链
 
-- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.3.3.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.3.3.tgz`）填入上述输入框或传给 `dsh plugin add`。
+- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.3.4.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.3.4.tgz`）填入上述输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
 > **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 Release 的 `.tgz`（仅含 8 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
