@@ -176,6 +176,19 @@ export async function resolveInlineBackend(ctx: Context, config: LlmBridgeConfig
   throw new LlmBridgeError("no model available: configure a DSH model or BYOK (baseURL + model + apiKey)", "NO_MODEL");
 }
 
+/** Pick the lowest reasoning effort the model supports ('off' preferred) so Cmd+K stays snappy. */
+export async function resolveFastReasoningEffort(
+  llm: Pick<LlmRuntime, "resolveModelInfo">,
+  provider: string,
+  model: string,
+): Promise<string | undefined> {
+  if (!llm.resolveModelInfo) return undefined;
+  const info = await llm.resolveModelInfo(provider, model).catch(() => undefined);
+  const efforts = info?.reasoning?.efforts ?? [];
+  if (efforts.length === 0) return undefined;
+  return efforts.some((entry) => entry.id === "off") ? "off" : efforts[0]?.id;
+}
+
 /** Build the streaming client for one Cmd+K request. */
 export async function createInlineClient(ctx: Context, config: LlmBridgeConfig, request: InlineEditSettings): Promise<ResolvedInlineClient> {
   const backend = await resolveInlineBackend(ctx, config, request);
@@ -186,20 +199,28 @@ export async function createInlineClient(ctx: Context, config: LlmBridgeConfig, 
   }
   const llm = ctx.get<LlmRuntime>("llm");
   if (!llm) throw new LlmBridgeError("ctx.llm is unavailable", "LLM_UNAVAILABLE");
-  return { ...backend, client: dshStreamClient(llm, backend.provider!, backend.model) };
+  const reasoningEffort = await resolveFastReasoningEffort(llm, backend.provider!, backend.model);
+  return { ...backend, client: dshStreamClient(llm, backend.provider!, backend.model, { reasoningEffort }) };
 }
 
 type LlmRuntimeLike = Pick<import("@deepseek-ai/dsh-llm").LlmRuntime, "stream">;
 
 /** Single-turn `ctx.llm.stream` with one retry before the first token. */
-export function dshStreamClient(llm: LlmRuntimeLike, provider: string, model: string, options: { retryDelayMs?: number } = {}): InlineLLMClient {
+export function dshStreamClient(
+  llm: LlmRuntimeLike,
+  provider: string,
+  model: string,
+  options: { retryDelayMs?: number; reasoningEffort?: string } = {},
+): InlineLLMClient {
   return async function* dshStream(req: InlineLLMRequest): AsyncIterable<string> {
     let produced = false;
     for (let attempt = 0; ; attempt++) {
       try {
-        const streamOptions: GenerateOptions = toGenerateOptions(provider, model, req);
+        const streamOptions: GenerateOptions = toGenerateOptions(provider, model, req, options.reasoningEffort);
         for await (const chunk of llm.stream(streamOptions) as AsyncIterable<StreamChunk>) {
-          if (chunk.type === "text-delta" && chunk.text) {
+          if (chunk.type === "reasoning-delta") {
+            req.onThinking?.();
+          } else if (chunk.type === "text-delta" && chunk.text) {
             produced = true;
             yield chunk.text;
           } else if (chunk.type === "finish" && chunk.reason?.kind === "error") {
@@ -222,12 +243,25 @@ export function dshStreamClient(llm: LlmRuntimeLike, provider: string, model: st
  * never a plain string — adapters call `content.some(...)`, so a string fails with
  * "content.some is not a function". System prompts go through the one-shot `system` slot.
  */
-export function toGenerateOptions(provider: string, model: string, req: InlineLLMRequest): GenerateOptions {
+export function toGenerateOptions(
+  provider: string,
+  model: string,
+  req: InlineLLMRequest,
+  reasoningEffort?: string,
+): GenerateOptions {
   const system = req.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   const messages = req.messages
     .filter((m) => m.role !== "system")
     .map((m) => ({ role: m.role as "user" | "assistant", content: [{ type: "text" as const, text: m.content }] }));
-  return { provider, model, messages, ...(system ? { system } : {}), signal: req.signal, purpose: "inline-edit" };
+  return {
+    provider,
+    model,
+    messages,
+    ...(system ? { system } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    signal: req.signal,
+    purpose: "inline-edit",
+  };
 }
 
 /** Transient failures worth one silent retry: network errors and 408/429/5xx. */
@@ -277,8 +311,18 @@ export async function streamInlineEdit(resolved: ResolvedInlineClient, request: 
       emit(controller, "meta", { backend: resolved.backend, model: resolved.model, provider: resolved.provider, source: resolved.source } satisfies InlineEditFrameMeta);
       const parser = request.mode === "edit" ? new ReplacementTagStreamParser() : undefined;
       let fullText = "";
+      let emittedThinking = false;
       try {
-        const client = resolved.client({ messages: buildInlineEditMessages(request), signal });
+        const client = resolved.client({
+          messages: buildInlineEditMessages(request),
+          signal,
+          onThinking: () => {
+            if (!emittedThinking && fullText.length === 0) {
+              emittedThinking = true;
+              emit(controller, "thinking", {});
+            }
+          },
+        });
         for await (const delta of client) {
           const text = parser ? parser.push(delta) : delta;
           if (text) {

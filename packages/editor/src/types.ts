@@ -306,6 +306,8 @@ export interface InlineEditMeta {
 
 export interface InlineEditCallbacks {
   onMeta?(meta: InlineEditMeta): void;
+  /** Fired when a reasoning model streams thinking tokens before text output begins. */
+  onThinking?(): void;
   /** Replacement text (edit) or answer (ask) — already stripped of `<replacement>` by the Host. */
   onDelta(text: string): void;
   onDone?(info: InlineEditMeta & { fullText: string }): void;

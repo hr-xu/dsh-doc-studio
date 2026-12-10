@@ -8,6 +8,8 @@ import { createParser, type EventSourceMessage } from "eventsource-parser";
 export interface InlineLLMRequest {
   messages: { role: "system" | "user"; content: string }[];
   signal: AbortSignal;
+  /** Optional heartbeat fired when a reasoning model streams thinking tokens before text output. */
+  onThinking?: () => void;
 }
 
 /** Unified one-shot streaming client: yields text deltas. */
@@ -73,12 +75,18 @@ export function createByokClient(options: ByokOptions): InlineLLMClient {
       if (event.event === "error") throw new ByokError(`BYOK stream error: ${redactSecrets(event.data, [options.apiKey])}`);
       if (event.data === "[DONE]") return;
       let delta: unknown;
+      let reasoning: unknown;
       try {
-        const json = JSON.parse(event.data) as { choices?: Array<{ delta?: { content?: unknown } }> };
-        delta = json.choices?.[0]?.delta?.content;
+        const json = JSON.parse(event.data) as {
+          choices?: Array<{ delta?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } }>;
+        };
+        const d = json.choices?.[0]?.delta;
+        delta = d?.content;
+        reasoning = d?.reasoning_content ?? d?.reasoning;
       } catch {
         return; // keep-alive comments or non-JSON frames
       }
+      if (typeof reasoning === "string" && reasoning.length > 0) req.onThinking?.();
       if (typeof delta === "string" && delta.length > 0) text += delta;
     };
     const parser = createParser({ onEvent });

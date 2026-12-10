@@ -151,6 +151,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
             ...(typeof data.provider === "string" ? { provider: data.provider } : {}),
           });
         }
+        else if (frame.event === "thinking") callbacks.onThinking?.();
         else if (frame.event === "delta" && typeof data.text === "string") callbacks.onDelta(data.text);
         else if (frame.event === "done") {
           completed = true;

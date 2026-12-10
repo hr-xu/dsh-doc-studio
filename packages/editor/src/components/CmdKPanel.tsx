@@ -66,6 +66,8 @@ export interface CmdKPanelProps {
   onInstructionChange(value: string): void;
   phase: InlineSessionPhase;
   buffer: string;
+  /** True while a reasoning model is thinking before emitting text deltas. */
+  thinking?: boolean;
   meta: InlineEditMeta | null;
   error: string | null;
   /** Top offset (px) inside the editor pane. */
@@ -184,8 +186,16 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
       {mode === "ask" && (streaming || done) && (
         <div className="ds-cmdk-answer ds-readonly">
-          <MarkdownLite text={buffer} />
-          {streaming && <span className="ds-cmdk-cursor" aria-hidden="true" />}
+          {streaming && buffer.length === 0 ? (
+            <div className="ds-cmdk-status">
+              <span className="ds-cmdk-cursor" aria-hidden="true" /> {props.thinking ? "模型思考中…" : "正在等待模型响应…"}
+            </div>
+          ) : (
+            <>
+              <MarkdownLite text={buffer} />
+              {streaming && <span className="ds-cmdk-cursor" aria-hidden="true" />}
+            </>
+          )}
           <div className="ds-cmdk-actions">
             <button type="button" className="ds-btn" onClick={() => void navigator.clipboard?.writeText(buffer)}>
               复制回答
@@ -205,7 +215,11 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
       {mode === "edit" && streaming && (
         <div className="ds-cmdk-status">
-          <span className="ds-cmdk-cursor" aria-hidden="true" /> {isInsertion ? "正在把生成内容流式插入下方红绿 Diff…" : "正在把改写流式汇入下方红绿 Diff…"} <kbd>Esc</kbd> 放弃
+          <span className="ds-cmdk-cursor" aria-hidden="true" />{" "}
+          {buffer.length === 0
+            ? (props.thinking ? "模型思考中…" : "正在等待模型响应…")
+            : (isInsertion ? `正在原地插入内容（已生成 ${buffer.length} 字）…` : `正在流式改写并对照（已生成 ${buffer.length} 字）…`)}{" "}
+          <kbd>Esc</kbd> 放弃
         </div>
       )}
       {mode === "edit" && done && (

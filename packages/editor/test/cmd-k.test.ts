@@ -9,6 +9,8 @@ import type { DocStudioAdapter, InlineEditInput } from "../src/types.js";
 class FakeView {
   state: EditorState;
   changes = 0;
+  changeSpans: Array<{ from: number; to: number }> = [];
+  scrollDOM = { scrollTop: 420 };
   controller: MergeDiffController | null = null;
   constructor(doc: string, extensions: Extension) {
     this.state = EditorState.create({ doc, extensions });
@@ -16,7 +18,12 @@ class FakeView {
   dispatch = (spec: TransactionSpec): void => {
     const tr = this.state.update(spec);
     this.state = tr.state;
-    if (tr.docChanged) this.changes += 1;
+    if (tr.docChanged) {
+      this.changes += 1;
+      tr.changes.iterChangedRanges((fromA, toA) => {
+        this.changeSpans.push({ from: fromA, to: toA });
+      });
+    }
     this.controller?.handleUpdate({ state: this.state, transactions: [tr], docChanged: tr.docChanged } as never);
   };
 }
@@ -28,7 +35,7 @@ const SEL_FROM = DOC.indexOf("line 41");
 const SEL_TO = SEL_FROM + "line 41".length;
 
 function harness(
-  stream: (input: InlineEditInput, callbacks: { onDelta(text: string): void }, signal: AbortSignal) => Promise<void>,
+  stream: (input: InlineEditInput, callbacks: { onDelta(text: string): void; onThinking?(): void }, signal: AbortSignal) => Promise<void>,
   deps: Partial<import("../src/extensions/cmd-k.js").InlineEditSessionDeps> = {},
 ) {
   const compartment = new Compartment();
@@ -41,7 +48,7 @@ function harness(
   const snaps: InlineEditSessionSnapshot[] = [];
   let abortedSignal: AbortSignal | null = null;
   const adapter = {
-    streamInlineEdit: async (input: InlineEditInput, cb: { onDelta(text: string): void }, signal: AbortSignal) => {
+    streamInlineEdit: async (input: InlineEditInput, cb: { onDelta(text: string): void; onThinking?(): void }, signal: AbortSignal) => {
       abortedSignal = signal;
       await stream(input, cb, signal);
     },
@@ -198,5 +205,34 @@ describe("Cmd+K Ask: zero document changes", () => {
     await h.session.confirm(); // Ask: just dismisses
     expect(h.saved).toEqual([]);
     expect(h.snaps.at(-1)?.phase).toBe("idle");
+  });
+});
+
+describe("Cmd+K surgical span updates & thinking feedback", () => {
+  it("never dispatches a 0..doc.length full replace during streaming or abort, and preserves scrollTop", async () => {
+    const h = harness(async (_input, cb, signal) => {
+      cb.onThinking?.();
+      await sleep(10);
+      await streamText("局部流式改写结果", 2, 15, cb, signal);
+    });
+    h.view.scrollDOM.scrollTop = 640;
+    await h.session.start(h.request);
+    // Thinking flag toggled on before first text delta, then cleared once text streamed
+    expect(h.snaps.some((s) => s.thinking === true)).toBe(true);
+    expect(h.snaps.at(-1)?.thinking).toBe(false);
+    expect(h.view.changeSpans.length).toBeGreaterThan(0);
+    for (const span of h.view.changeSpans) {
+      expect(span.from).toBeGreaterThanOrEqual(SEL_FROM);
+    }
+    expect(h.view.scrollDOM.scrollTop).toBe(640);
+
+    const spansBeforeAbort = h.view.changeSpans.length;
+    await h.session.abort();
+    expect(h.view.state.doc.toString()).toBe(DOC);
+    expect(h.view.changeSpans.length).toBeGreaterThan(spansBeforeAbort);
+    for (const span of h.view.changeSpans.slice(spansBeforeAbort)) {
+      expect(span.from).toBeGreaterThanOrEqual(SEL_FROM);
+    }
+    expect(h.view.scrollDOM.scrollTop).toBe(640);
   });
 });

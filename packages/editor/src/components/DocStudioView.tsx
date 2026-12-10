@@ -126,12 +126,13 @@ interface CmdKState {
   instruction: string;
   phase: InlineSessionPhase;
   buffer: string;
+  thinking: boolean;
   meta: { backend: "dsh" | "byok"; model: string } | null;
   error: string | null;
   top: number;
 }
 
-const CMDK_IDLE: CmdKState = { open: false, from: 0, to: 0, mode: "edit", instruction: "", phase: "idle", buffer: "", meta: null, error: null, top: 0 };
+const CMDK_IDLE: CmdKState = { open: false, from: 0, to: 0, mode: "edit", instruction: "", phase: "idle", buffer: "", thinking: false, meta: null, error: null, top: 0 };
 
 interface ConflictInfo {
   count: number;
@@ -616,7 +617,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               setModeTracked("live");
             }
           } else {
-            if (wasActive && remaining === 0) {
+            if (wasActive && remaining === 0 && !session.current?.isActive) {
               void autoArchiveRef.current("审阅完成，已自动归档");
             }
             if (prevModeBeforeReview.current === "read") {
@@ -634,8 +635,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       mergeDiff: () => editor.current?.mergeDiff,
       adapter: () => adapter,
       setLocked: (locked) => instance.setLocked(locked),
-      // read view: no editor diff for a candidate — it becomes a word-level review in the preview
-      showDiff: () => fileKind(fileRef.current ?? "") !== "md" || modeRef.current === "source",
+      // Only the Markdown read/preview tab converts Cmd+K output into a preview review card;
+      // Live Edit, Source, and LaTeX stream live red/green Diff right in place without jumping.
+      showDiff: () => fileKind(fileRef.current ?? "") !== "md" || modeRef.current !== "read",
       persist: async (run: InlineRun, text: string) => {
         const res = await adapter.saveDoc(run.workdir, run.file, text);
         setBaselineHash(res.baselineHash);
@@ -645,10 +647,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         reanchor();
       },
       onChange: (snap) => {
-        setCmdk((c) => ({ ...c, phase: snap.phase, buffer: snap.buffer, meta: snap.meta, error: snap.error }));
+        setCmdk((c) => ({ ...c, phase: snap.phase, buffer: snap.buffer, thinking: snap.thinking, meta: snap.meta, error: snap.error }));
         // In the read view a streamed edit only produces a candidate that is reviewed later:
         // it must never mark the document dirty nor reach the Host as a "draft".
-        if (snap.run?.fileKind === "md" && modeRef.current !== "source" && snap.run.mode === "edit") {
+        if (snap.run?.fileKind === "md" && modeRef.current === "read" && snap.run.mode === "edit") {
           if (snap.phase === "streaming" || snap.phase === "done") {
             suppressDirty.current = true;
           } else {
@@ -658,8 +660,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           }
         }
         // In the read view an Edit never leaves the page: the finished candidate becomes a
-        // word-level review (~~deleted~~ **inserted**) inside the preview.
-        if (snap.phase === "done" && snap.run?.mode === "edit" && snap.run.fileKind === "md" && modeRef.current !== "source" && fileRef.current) {
+        // prose-aware review inside the preview.
+        if (snap.phase === "done" && snap.run?.mode === "edit" && snap.run.fileKind === "md" && modeRef.current === "read" && fileRef.current) {
           const candidate = getDoc();
           const original = snap.run.originalDoc;
           const units = buildReview(original, candidate);
@@ -855,6 +857,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setDirty(false);
         dirtyRef.current = false;
         reanchor();
+        if (progress.remainingChunks === 0 && session.current?.isActive) {
+          session.current.finishExternal();
+          setCmdk(CMDK_IDLE);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -1536,7 +1542,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     if (dir > 0) merge.next();
     else merge.prev();
   };
-  const reviewBar = review && merge && (
+  const cmdkOwnsMergeDiff = cmdk.open && cmdk.mode === "edit" && (cmdk.phase === "streaming" || cmdk.phase === "done");
+  const reviewBar = review && merge && !cmdkOwnsMergeDiff && (
     <div className="ds-review-bar" role="region" aria-label="外部变更审阅">
       <span className="ds-review-title">
         外部变更 · 剩余 {total} 处{stashedDraft.current !== null ? " · 本地草稿已暂存" : ""}
@@ -1579,6 +1586,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               onInstructionChange={(v) => setCmdk((c) => ({ ...c, instruction: v }))}
               phase={cmdk.phase}
               buffer={cmdk.buffer}
+              thinking={cmdk.thinking}
               meta={cmdk.meta}
               error={cmdk.error}
               top={cmdk.top}

@@ -45,9 +45,11 @@ declare module "@deepseek-ai/dsh-llm" {
   export interface GenerateOptions {
     provider: string;
     model: string;
+    system?: string;
     messages: RequestMessage[];
     signal?: AbortSignal;
     purpose?: "inline-edit";
+    reasoningEffort?: string;
     maxTokens?: number;
     temperature?: number;
   }
@@ -56,6 +58,8 @@ declare module "@deepseek-ai/dsh-llm" {
     listProviders(): Array<{ id: string; name: string }>;
     /** Provider model catalog (adapter-owned; may be unavailable for a route). */
     listModels?(provider: string): Promise<Array<{ provider: string; id: string; name: string; description?: string; inputModalities?: readonly string[]; badge?: { text: string | Readonly<Record<string, string>>; tone?: string } }>>;
+    /** Model capabilities including supported reasoning efforts (optional on older hosts). */
+    resolveModelInfo?(provider: string, model: string): Promise<{ reasoning?: { efforts?: ReadonlyArray<{ id: string }> }; defaultMaxTokens?: number } | undefined>;
   }
   export interface ToolSchema {
     name: string;
