@@ -52,7 +52,7 @@
 
 ### 2. 慢轨：Notion 式无边界浮窗、轮次批注流与空白处插入点
 面向整篇结构调整与深度打磨，提供高语义密度的批注协作：
-- **双态批注界面**：右侧列表栏默认收起，保持完整画布；点击正文亮黄高亮（`#f4c430`）或新建批注时，就近浮出无边界柔影小窗，读完点空白处或 `Esc` 即收走。需要通盘过稿、多选、翻归档或一键发送给 AI 时，展开右侧固定紧凑列表栏（独立滚动零脱节，长批注自动 5 行折叠限高不霸屏）。
+- **双态批注界面**：右侧列表栏默认收起，保持完整画布；点击正文亮黄高亮（`#f4c430`）或新建批注时，就近浮出无边界柔影小窗——单条未回复批注点开直接就是可编辑文本框（改完按 `Enter` 或点回正文自动保存，去掉多余二级菜单），输入框内禁用 `Esc` 退出以兼容中文输入法（统一用 `⌘.` 或「取消」退出）。需要通盘过稿、多选、翻归档或一键发送给 AI 时，展开右侧固定紧凑列表栏（独立滚动零脱节，长批注自动 5 行折叠限高不霸屏）。
 - **空行插入点批注**：无需先选中已有文字，可在任意空行通过轻提示、右键或 `⌘⇧M` 添加 0 长度插入点批注，正文渲染为轻量「插入批注」胶囊，发给 Agent 时自动带上精确行号与前后文接缝锚点。
 - **顺应「一轮一轮」节奏的自动归档**：点击「与 AI 讨论」只向左侧输入框注入精简指针（不塞爆聊天气泡）；AI 通过 `comments_reply` 回复后静默收拢为「AI 已处理」条带，审完本轮 Diff 或开启新一轮批注时自动归档进右上角抽屉（支持一键撤销与恢复）。
 - **双存储驱动 + 三层模糊锚定**：默认 Sidecar 存储（`<workdir>/.ds-comments/<rel>.json`），正文零污染；支持一键无损互迁至安全整行块注释 Inline 模式。底层三层模糊锚定抗改写，失联批注保留而不静默丢弃。
@@ -91,7 +91,8 @@
 | :--- | :--- |
 | `⌘⇧M` | 为当前选区或空行插入点添加批注 |
 | `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | 添加荧光笔标记（保留 / 佳作 / 留意） |
-| `⌘K` | 打开选区改写 / 空行插入 / 提问浮层（`⌘↵` 采纳，`Esc` 回滚） |
+| `⌘K` | 打开选区改写 / 空行插入 / 提问浮层（审阅态 `⌘↵` 采纳、`Esc` 回滚） |
+| `⌘.` | 在批注 / 荧光笔 / `⌘K` 输入框内取消或关闭（`Esc` 留给中文输入法） |
 | `⌥[` / `⌥]` | 在列表中跳转到上一条 / 下一条未解决批注 |
 | `⌘S` | 保存文档并刷新审阅基线 |
 
@@ -106,9 +107,9 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 #### A. 在图形界面粘贴安装（最省事）
 
 1. 打开 DeepSeek Harness（或 DS Bot）的 **「Settings → Plugins → Add plugin（添加插件）」**，类型选择 **DSH / Bot package**。
-2. 在输入框中直接粘贴最新版本（`v0.3.0`）的 Release 直链并点击安装：
+2. 在输入框中直接粘贴最新版本（`v0.3.1`）的 Release 直链并点击安装：
    ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.0/dsh-doc-studio-0.3.0.tgz
+   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.1/dsh-doc-studio-0.3.1.tgz
    ```
 3. 安装完成后**重启 DSH** 生效。
 
@@ -116,12 +117,12 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 
 ```bash
 # 按需将 web 替换为你实际使用的 profile 名称（如 desktop / ds-bot）
-dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.0/dsh-doc-studio-0.3.0.tgz
+dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.3.1/dsh-doc-studio-0.3.1.tgz
 ```
 
 #### C. 离线本地包安装 / 源码开发软链
 
-- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.3.0.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.3.0.tgz`）填入上述输入框或传给 `dsh plugin add`。
+- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.3.1.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.3.1.tgz`）填入上述输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
 > **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 Release 的 `.tgz`（仅含 8 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
