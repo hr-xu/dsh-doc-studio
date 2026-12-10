@@ -131,7 +131,7 @@ export function DraftCard(props: {
       />
       {props.error && <div className="ds-draft-error">{props.error}</div>}
       <div className="ds-draft-actions">
-        <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · Esc 取消</span>
+        <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · ⌘. 取消</span>
         <span className="ds-spacer" />
         <button type="button" className="ds-btn" onClick={props.onCancel} disabled={props.submitting}>
           取消
@@ -511,7 +511,7 @@ export function CommentRail(props: CommentRailProps) {
               />
               {fileDraftError && <div className="ds-draft-error" role="alert">{fileDraftError}</div>}
               <div className="ds-draft-actions">
-                <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · Esc 取消</span>
+                <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · ⌘. 取消</span>
                 <span className="ds-spacer" />
                 <button type="button" className="ds-btn" onClick={() => setFileDraftOpen(false)}>
                   取消
@@ -755,7 +755,18 @@ export function CommentRail(props: CommentRailProps) {
                   </div>
                   {isEditing ? (
                     <div className="ds-card-compose">
-                      <textarea autoFocus value={editing.body} onChange={(e) => setEditing({ ...editing!, body: e.target.value })} />
+                      <textarea
+                        autoFocus
+                        value={editing.body}
+                        onChange={(e) => setEditing({ ...editing!, body: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (CommentDraftController.isCancelShortcut(e)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setEditing(null);
+                          }
+                        }}
+                      />
                       <button
                         type="button"
                         className="ds-btn ds-btn-primary"
@@ -879,6 +890,7 @@ export function CommentRail(props: CommentRailProps) {
                         });
                       });
                     } else if (action === "cancel") {
+                      e.preventDefault();
                       e.stopPropagation();
                       setReplyDrafts((d) => {
                         const next = { ...d };

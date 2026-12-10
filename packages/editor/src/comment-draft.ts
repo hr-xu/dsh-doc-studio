@@ -78,21 +78,63 @@ export class CommentDraftController {
     }
   }
 
-  /** IME composition (Chinese pinyin: Enter picks a candidate) must never count as submit. */
+  /** IME composition (Chinese pinyin: Enter picks a candidate, Esc cancels candidates) must never trigger actions. */
   static isComposing(event: { isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean } }): boolean {
     return event.isComposing === true || event.keyCode === 229 || event.nativeEvent?.isComposing === true;
   }
 
-  /** Whether a key should be handled by the draft card. */
+  /** Whether an event originated inside a text-entry control where Esc must remain 100% reserved for IME. */
+  static isTextInputTarget(target: EventTarget | null | undefined): boolean {
+    if (!target || typeof target !== "object") return false;
+    const el = target as { tagName?: string; type?: string; isContentEditable?: boolean };
+    const tag = el.tagName?.toUpperCase();
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      const type = (el.type ?? "text").toLowerCase();
+      return !["button", "submit", "reset", "checkbox", "radio", "range", "color", "file"].includes(type);
+    }
+    return el.isContentEditable === true;
+  }
+
+  /** Explicit cancel shortcut (⌘. / Ctrl+.) that never collides with Chinese IME Esc candidate dismissal. */
+  static isCancelShortcut(event: {
+    key?: string;
+    code?: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean };
+  }): boolean {
+    if (CommentDraftController.isComposing(event)) return false;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return false;
+    return event.key === "." || event.code === "Period";
+  }
+
+  /** Whether a key should be handled by the draft card. Esc is intentionally never bound inside inputs. */
   static keyAction(
-    event: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean } },
+    event: {
+      key: string;
+      code?: string;
+      shiftKey: boolean;
+      metaKey: boolean;
+      ctrlKey: boolean;
+      altKey?: boolean;
+      isComposing?: boolean;
+      keyCode?: number;
+      nativeEvent?: { isComposing?: boolean };
+    },
     hasDraft: boolean,
   ): "submit" | "cancel" | "newline" | null {
     if (!hasDraft) return null;
     if (CommentDraftController.isComposing(event)) return null;
-    if (event.key === "Escape") return "cancel";
+    if (CommentDraftController.isCancelShortcut(event)) return "cancel";
+    if (event.key === "Escape") return null;
     if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) return "submit";
     if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey) return "submit";
-    return "newline";
+    if (event.key === "Enter" && event.shiftKey) return "newline";
+    return null;
   }
 }

@@ -583,12 +583,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: mode ?? "edit", top: anchorTopRef.current(from) });
         },
         onCmdKEscape: () => {
-          if (draftCtl.current?.cancel()) return true;
           const c = cmdkRef.current;
           if (!c.open) return false;
-          if (c.phase === "streaming" || c.phase === "done") void session.current?.abort();
-          else setCmdk(CMDK_IDLE);
-          return true;
+          if (c.phase === "streaming" || c.phase === "done") {
+            void session.current?.abort();
+            return true;
+          }
+          return false;
         },
         onCmdKConfirm: () => {
           const c = cmdkRef.current;
@@ -1145,10 +1146,20 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     if (!markPop) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMarkPop(null);
+      if (event.defaultPrevented || CommentDraftController.isComposing(event)) return;
+      if (CommentDraftController.isCancelShortcut(event)) {
+        event.preventDefault();
+        setMarkPop(null);
+        return;
+      }
+      if (event.key === "Escape") {
+        // Never dismiss while typing inside the mark reason input (Esc belongs to IME).
+        if (CommentDraftController.isTextInputTarget(event.target)) return;
+        setMarkPop(null);
+      }
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, [markPop]);
 
   const markCounts = useMemo(() => {
@@ -1250,14 +1261,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const railVisible = railPinned;
   const railOverlay = isRailOverlay(bodyWidth);
 
-  // Dismiss the Notion-style floating comment popover on Escape or outside click (never discards typed draft text).
+  // Dismiss the Notion-style floating comment popover on ⌘., outside click, or Esc in pure view mode.
+  // While composing a draft or focused in any text input, Esc is reserved 100% for Chinese IME.
   const hasFloatingComment = !railVisible && !reviewState && (draftSnap.draft !== null || activeThread !== undefined);
   useEffect(() => {
     if (!hasFloatingComment) return;
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || CommentDraftController.isComposing(event)) return;
+      if (CommentDraftController.isCancelShortcut(event)) {
+        event.preventDefault();
+        if (draftSnap.draft) draftCtl.current?.cancel();
+        else setActiveId(null);
+        return;
+      }
       if (event.key !== "Escape") return;
-      if (draftSnap.draft) draftCtl.current?.cancel();
-      else setActiveId(null);
+      if (draftSnap.draft !== null || CommentDraftController.isTextInputTarget(event.target)) return;
+      setActiveId(null);
     };
     const onDown = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
@@ -1269,10 +1288,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         draftCtl.current?.cancel();
       }
     };
-    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keydown", onKey);
     document.addEventListener("mousedown", onDown, true);
     return () => {
-      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown, true);
     };
   }, [hasFloatingComment, draftSnap.draft, draftSnap.text]);
@@ -1861,7 +1880,25 @@ function MarkCard(props: {
   useEffect(() => { setKind(props.kind); setNote(props.note); }, [props.kind, props.note]);
   const dirty = !props.existing || kind !== props.kind || note !== props.note;
   return (
-    <div className="ds-markcard" style={{ top: `clamp(8px, ${props.top}px, max(8px, calc(100% - 340px)))` }} role="dialog" aria-label={props.existing ? "标记" : "荧光笔标记"} onKeyDown={(e) => e.stopPropagation()}>
+    <div
+      className="ds-markcard"
+      style={{ top: `clamp(8px, ${props.top}px, max(8px, calc(100% - 340px)))` }}
+      role="dialog"
+      aria-label={props.existing ? "标记" : "荧光笔标记"}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (CommentDraftController.isComposing(e)) return;
+        if (CommentDraftController.isCancelShortcut(e)) {
+          e.preventDefault();
+          props.onClose();
+          return;
+        }
+        if (e.key === "Escape" && !CommentDraftController.isTextInputTarget(e.target)) {
+          e.preventDefault();
+          props.onClose();
+        }
+      }}
+    >
       <div className="ds-markcard-title">
         <span>{props.existing ? "标记" : "荧光笔标记"}</span>
         <span className="ds-spacer" />
@@ -1888,7 +1925,14 @@ function MarkCard(props: {
         maxLength={500}
         onChange={(e) => setNote(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.nativeEvent.isComposing && !props.busy) {
+          if (CommentDraftController.isComposing(e)) return;
+          if (CommentDraftController.isCancelShortcut(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onClose();
+            return;
+          }
+          if (e.key === "Enter" && !props.busy) {
             if (props.onConfirmLocation) props.onConfirmLocation(kind, note);
             else if (dirty) props.onSave(kind, note);
           }

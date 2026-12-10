@@ -368,7 +368,7 @@ export function cmdKKeymap(): Extension {
       },
       {
         key: "Escape",
-        run: (view) => view.state.facet(cmdKHandlers).onEscape(),
+        run: (view) => (view.composing ? false : view.state.facet(cmdKHandlers).onEscape()),
       },
       {
         key: "Mod-Enter",

@@ -3,6 +3,7 @@
  * Positioned by the host over the selection; owns no editor state.
  */
 import { useEffect, useRef } from "react";
+import { CommentDraftController } from "../comment-draft.js";
 import type { InlineEditMeta, InlineSessionPhase } from "../extensions/cmd-k.js";
 import { MarkdownLite } from "./MarkdownLite.js";
 import { modelLabel, type InlineModelPreference } from "../inline-model-preference.js";
@@ -102,7 +103,13 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     event.stopPropagation();
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (CommentDraftController.isComposing(event)) return;
+    if (CommentDraftController.isCancelShortcut(event)) {
+      event.preventDefault();
+      if (streaming || done) props.onAbort();
+      else props.onClose();
+      return;
+    }
     // Native controls own Enter and arrow keys (including the model picker).
     if ((event.target as HTMLElement).closest("select,button,[role=listbox],[role=combobox]")) return;
     if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !streaming && !done) {
@@ -111,6 +118,8 @@ export function CmdKPanel(props: CmdKPanelProps) {
       return;
     }
     if (event.key === "Escape") {
+      // Reserve Esc 100% for Chinese IME while focus is inside the instruction input.
+      if (CommentDraftController.isTextInputTarget(event.target)) return;
       event.preventDefault();
       if (streaming || done) props.onAbort();
       else props.onClose();
@@ -138,7 +147,7 @@ export function CmdKPanel(props: CmdKPanelProps) {
             {props.meta.backend === "dsh" ? "宿主模型" : "自配模型"} · {props.meta.model}
           </span>
         )}
-        <button type="button" className="ds-btn" onClick={() => (streaming || done ? props.onAbort() : props.onClose())} title="关闭 (Esc)">
+        <button type="button" className="ds-btn" onClick={() => (streaming || done ? props.onAbort() : props.onClose())} title={streaming || done ? "关闭 (Esc / ⌘.)" : "关闭 (⌘.)"}>
           ×
         </button>
       </div>

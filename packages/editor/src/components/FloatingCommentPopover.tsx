@@ -68,7 +68,13 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
         style={{ top: `clamp(8px, ${top}px, max(8px, calc(100% - 260px)))` }}
         role="dialog"
         aria-label="新批注"
-        onKeyDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (CommentDraftController.isCancelShortcut(e)) {
+            e.preventDefault();
+            props.onDraftCancel?.();
+          }
+        }}
       >
         <DraftCard
           draft={draft}
@@ -120,11 +126,19 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
       aria-label="批注详情"
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Escape") {
+        if (CommentDraftController.isComposing(e)) return;
+        if (CommentDraftController.isCancelShortcut(e)) {
           e.preventDefault();
           if (editing) setEditing(null);
           else if (replyOpen) setReplyOpen(false);
           else props.onClose();
+          return;
+        }
+        if (e.key === "Escape") {
+          // Leave Esc 100% to IME whenever focus is in any text input (reply/edit).
+          if (CommentDraftController.isTextInputTarget(e.target) || editing || replyOpen) return;
+          e.preventDefault();
+          props.onClose();
         }
       }}
     >
@@ -204,6 +218,13 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
                     autoFocus
                     value={editing.body}
                     onChange={(e) => setEditing({ ...editing, body: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (CommentDraftController.isCancelShortcut(e)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setEditing(null);
+                      }
+                    }}
                   />
                   <div className="ds-draft-actions">
                     <span className="ds-spacer" />
@@ -284,7 +305,7 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
             }}
           />
           <div className="ds-draft-actions">
-            <span className="ds-draft-hint">Enter 发送 · Shift+Enter 换行</span>
+            <span className="ds-draft-hint">Enter 发送 · Shift+Enter 换行 · ⌘. 取消</span>
             <span className="ds-spacer" />
             <button type="button" className="ds-btn" onClick={() => setReplyOpen(false)}>取消</button>
             <button type="button" className="ds-btn ds-btn-primary" disabled={!replyText.trim() || busy} onClick={() => void submitReply()}>

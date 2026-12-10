@@ -319,16 +319,31 @@ describe("comment draft controller (no empty comment ever reaches the backend)",
     expect(sent).toEqual(["keep me", "keep me"]);
   });
 
-  it("maps keys: Enter / ⌘Enter submit, Shift+Enter is a newline, Esc cancels, IME composition is ignored", () => {
-    const key = (event: Partial<Parameters<typeof CommentDraftController.keyAction>[0]>) => CommentDraftController.keyAction({ key: "Enter", shiftKey: false, metaKey: false, ctrlKey: false, ...event }, true);
+  it("maps keys: Enter / ⌘Enter submit, Shift+Enter is a newline, ⌘. cancels, Esc is ignored for Chinese IME", () => {
+    const key = (event: Partial<Parameters<typeof CommentDraftController.keyAction>[0]>) =>
+      CommentDraftController.keyAction({ key: "Enter", shiftKey: false, metaKey: false, ctrlKey: false, ...event }, true);
     expect(key({})).toBe("submit");
     expect(key({ metaKey: true })).toBe("submit");
     expect(key({ shiftKey: true })).toBe("newline");
-    expect(key({ key: "Escape" })).toBe("cancel");
+    expect(key({ key: "Escape" })).toBeNull();
+    expect(key({ key: ".", metaKey: true })).toBe("cancel");
+    expect(key({ key: ".", ctrlKey: true })).toBe("cancel");
+    // Chinese full-width punctuation mode reports key="。" while physical code stays "Period".
+    expect(key({ key: "。", code: "Period", metaKey: true })).toBe("cancel");
+    expect(key({ key: ".", metaKey: true, shiftKey: true })).toBeNull();
     expect(CommentDraftController.keyAction({ key: "Enter", shiftKey: false, metaKey: false, ctrlKey: false }, false)).toBeNull();
   });
 
-  it("never submits while a Chinese IME is composing (pinyin Enter picks a candidate): isComposing / keyCode 229 / nativeEvent", () => {
+  it("identifies text-entry targets where Escape must stay reserved for IME", () => {
+    expect(CommentDraftController.isTextInputTarget({ tagName: "TEXTAREA" } as unknown as EventTarget)).toBe(true);
+    expect(CommentDraftController.isTextInputTarget({ tagName: "INPUT", type: "text" } as unknown as EventTarget)).toBe(true);
+    expect(CommentDraftController.isTextInputTarget({ tagName: "DIV", isContentEditable: true } as unknown as EventTarget)).toBe(true);
+    expect(CommentDraftController.isTextInputTarget({ tagName: "BUTTON" } as unknown as EventTarget)).toBe(false);
+    expect(CommentDraftController.isTextInputTarget({ tagName: "INPUT", type: "checkbox" } as unknown as EventTarget)).toBe(false);
+    expect(CommentDraftController.isTextInputTarget(null)).toBe(false);
+  });
+
+  it("never submits or cancels while a Chinese IME is composing: isComposing / keyCode 229 / nativeEvent", () => {
     const enter = { key: "Enter", shiftKey: false, metaKey: false, ctrlKey: false };
     expect(CommentDraftController.isComposing({ ...enter, isComposing: true })).toBe(true);
     expect(CommentDraftController.isComposing({ ...enter, keyCode: 229 })).toBe(true);
@@ -336,6 +351,7 @@ describe("comment draft controller (no empty comment ever reaches the backend)",
     expect(CommentDraftController.isComposing(enter)).toBe(false);
     expect(CommentDraftController.keyAction({ ...enter, nativeEvent: { isComposing: true } }, true)).toBeNull();
     expect(CommentDraftController.keyAction({ ...enter, keyCode: 229 }, true)).toBeNull();
+    expect(CommentDraftController.keyAction({ key: ".", metaKey: true, shiftKey: false, ctrlKey: false, isComposing: true }, true)).toBeNull();
     expect(CommentDraftController.keyAction(enter, true)).toBe("submit");
   });
 });
