@@ -10,7 +10,7 @@
  */
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
-import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { Facet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 
 /** Resolves a local relative/absolute Markdown image path into a browser-loadable URL. */
@@ -226,91 +226,47 @@ function touched(sel: { from: number; to: number }, from: number, to: number): b
   return sel.from <= to + 1 && sel.to >= from - 1;
 }
 
+/** Node types that cannot contain a Table or Mermaid FencedCode block — skip descending in block pass. */
+const SKIP_BLOCK_DESCENT = new Set([
+  "Paragraph",
+  "ATXHeading1",
+  "ATXHeading2",
+  "ATXHeading3",
+  "ATXHeading4",
+  "ATXHeading5",
+  "ATXHeading6",
+  "SetextHeading1",
+  "SetextHeading2",
+  "HTMLBlock",
+  "HorizontalRule",
+  "LinkReference",
+]);
+
+function selectionTouchesAny(decos: DecorationSet, from: number, to: number): boolean {
+  let hit = false;
+  decos.between(Math.max(0, from - 1), to + 1, () => {
+    hit = true;
+    return false;
+  });
+  return hit;
+}
+
 /**
- * Live-preview decorations for the WHOLE document (pure function of the state).
- * Token-level rule: marks of a bold / code span / link are shown only while the
- * selection touches that node; the rest of the line stays rendered, so clicking
- * into a line never makes its twenty code spans "explode" into backticks.
+ * Block-level live-preview widgets ONLY (`Table` and `mermaid` fences).
+ * Runs in a `StateField` (required by CodeMirror for `block: true` replacements),
+ * without materializing `doc.toString()`, running `scanMath`, or descending into paragraphs.
  */
-export function buildLivePreview(state: EditorState): DecorationSet {
+export function buildBlockLivePreview(state: EditorState): { decos: DecorationSet; hasUnfolded: boolean } {
   const doc = state.doc;
   const sel = state.selection.main;
   const cursorLine = doc.lineAt(sel.head).number;
   const builder = new RangeSetBuilder<Decoration>();
-  const text = doc.toString();
-  const hide = (from: number, to: number) => {
-    if (from >= to) return;
-    builder.add(from, to, Decoration.replace({ inclusive: true }));
-  };
-  const math = scanMath(text, 0, doc.length, "md");
-  const inMath = (from: number, to: number) => math.some((m) => from < m.to && to > m.from);
-  const nodeTouched = (node: { from: number; to: number }) => touched(sel, node.from, node.to);
-  const headingLines = new Set<number>();
+  let hasUnfolded = false;
 
   syntaxTree(state).iterate({
     enter(node) {
       const name = node.type.name;
-      const headingMatch = /^(?:ATX|Setext)Heading([1-4])$/.exec(name);
-      if (headingMatch) {
-        const level = headingMatch[1]!;
-        const line = doc.lineAt(node.from);
-        if (!headingLines.has(line.number)) {
-          headingLines.add(line.number);
-          builder.add(line.from, line.from, Decoration.line({ attributes: { class: `ds-cm-h${level}`, "data-heading-level": `H${level}` } }));
-        }
-        return true;
-      }
-      if (HIDDEN_MARKS.has(name)) {
-        const isHeader = name === "HeaderMark";
-        const parent = node.node.parent;
-        if (isHeader) {
-          const line = doc.lineAt(node.from);
-          const leading = doc.sliceString(line.from, node.from).trim().length === 0;
-          // Hide ATX heading hashes together with their single trailing space so headings align cleanly
-          // with body text and have no invisible gap at their left edge.
-          const markEnd = leading && node.to < line.to && doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
-          // Unfold only for a collapsed caret on this line, or when a range selection actually overlaps
-          // the prefix itself — drag-selecting heading text stays steady and free of `#` jumps.
-          const show = sel.empty
-            ? line.number === cursorLine
-            : sel.from < markEnd && sel.to > node.from;
-          if (!show && !inMath(node.from, markEnd)) {
-            builder.add(node.from, markEnd, Decoration.replace({}));
-          }
-          return false;
-        }
-        const show = parent !== null && nodeTouched(parent);
-        if (!show && !inMath(node.from, node.to)) hide(node.from, node.to);
-        return false;
-      }
-      if (name === "CodeMark") {
-        const parent = node.node.parent;
-        if (parent?.type.name === "InlineCode" && !nodeTouched(parent)) hide(node.from, node.to);
-        return false;
-      }
-      if (name === "Link") {
-        if (!nodeTouched(node)) {
-          for (let child = node.node.firstChild; child; child = child.nextSibling) {
-            const cname = child.type.name;
-            if (cname === "LinkMark" || cname === "URL" || cname === "LinkTitle") hide(child.from, child.to);
-          }
-        }
-        return true;
-      }
-      if (name === "Image") {
-        const urlNode = node.node.getChild("URL");
-        const rawUrl = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to).trim().replace(/^<|>$/g, "") : "";
-        const rawImage = state.doc.sliceString(node.from, node.to);
-        const label = rawImage.match(/^!\[([^\]]*)\]/)?.[1] ?? "";
-        const resolver = state.facet(assetUrlResolver);
-        const resolved = rawUrl
-          ? (/^(https?:|data:image\/)/i.test(rawUrl) ? rawUrl : resolver?.(rawUrl) ?? null)
-          : null;
-        if (resolved && !nodeTouched(node)) {
-          builder.add(node.from, node.to, Decoration.replace({ widget: new ImageWidget(resolved, label, rawUrl) }));
-        }
-        return false;
-      }
+      if (SKIP_BLOCK_DESCENT.has(name)) return false;
       if (name === "Table") {
         let firstLine = doc.lineAt(node.from);
         if (firstLine.text.trim() === "" && firstLine.to < doc.length) firstLine = doc.lineAt(Math.min(firstLine.to + 1, doc.length - 1));
@@ -319,14 +275,22 @@ export function buildLivePreview(state: EditorState): DecorationSet {
         const overlaps = sel.from <= lastLine.to && sel.to >= firstLine.from;
         if (!inside && !overlaps) {
           const markdown = doc.sliceString(firstLine.from, lastLine.to);
-          // a RANGE replacement (point widgets may not have a non-empty range)
           const comments = state.field(commentsField, false);
-          const marks = comments?.entries.filter(mark => mark.from < lastLine.to && mark.to > firstLine.from) ?? [];
+          const marks = comments?.entries.filter((mark) => mark.from < lastLine.to && mark.to > firstLine.from) ?? [];
           const markState = state.field(marksField, false);
           const highlights = markState?.visible
-            ? markState.entries.filter(mark => mark.to > mark.from && markState.visibleKinds.has(mark.kind) && mark.from < lastLine.to && mark.to > firstLine.from)
+            ? markState.entries.filter((mark) => mark.to > mark.from && markState.visibleKinds.has(mark.kind) && mark.from < lastLine.to && mark.to > firstLine.from)
             : [];
-          builder.add(firstLine.from, lastLine.to, Decoration.replace({ widget: new TableWidget(markdown, firstLine.number - 1, marks, comments?.active ?? null, highlights, markState?.active ?? null), block: true }));
+          builder.add(
+            firstLine.from,
+            lastLine.to,
+            Decoration.replace({
+              widget: new TableWidget(markdown, firstLine.number - 1, marks, comments?.active ?? null, highlights, markState?.active ?? null),
+              block: true,
+            }),
+          );
+        } else {
+          hasUnfolded = true;
         }
         return false;
       }
@@ -342,6 +306,8 @@ export function buildLivePreview(state: EditorState): DecorationSet {
             const body = node.node.getChild("CodeText");
             const code = body ? doc.sliceString(body.from, body.to).replace(/\n$/, "") : "";
             builder.add(firstLine.from, endLine.to, Decoration.replace({ widget: new MermaidWidget(code), block: true }));
+          } else {
+            hasUnfolded = true;
           }
         }
         return false;
@@ -349,6 +315,148 @@ export function buildLivePreview(state: EditorState): DecorationSet {
       return true;
     },
   });
+  return { decos: builder.finish(), hasUnfolded };
+}
+
+/**
+ * Inline & line live-preview decorations restricted to `ranges` (`view.visibleRanges`).
+ *
+ * Heading `#` stability rule:
+ *  - Keep `## ` hidden when clicking or drag-selecting heading text so H1–H4 lines never
+ *    jump 30px right under the pointer or swallow left-edge selections.
+ *  - Unfold `## ` only while typing an empty heading (`markEnd === line.to`), when a collapsed
+ *    caret is strictly inside the `#` prefix itself, or when a range selection lies strictly
+ *    inside `node.from..markEnd`.
+ */
+export function buildInlineLivePreview(
+  state: EditorState,
+  ranges: ReadonlyArray<{ from: number; to: number }>,
+): DecorationSet {
+  const doc = state.doc;
+  const sel = state.selection.main;
+  const resolver = state.facet(assetUrlResolver);
+  const nodeTouched = (node: { from: number; to: number }) => touched(sel, node.from, node.to);
+  const items: Array<{ from: number; to: number; deco: Decoration }> = [];
+  const headingLines = new Set<number>();
+
+  for (const range of ranges) {
+    const startLine = doc.lineAt(Math.max(0, range.from));
+    const endLine = doc.lineAt(Math.min(doc.length, range.to));
+    const rangeFrom = startLine.from;
+    const rangeTo = endLine.to;
+    if (rangeTo <= rangeFrom) continue;
+
+    // Only scan math inside this visible slice, and skip entirely when there is no `$`.
+    const slice = doc.sliceString(rangeFrom, rangeTo);
+    const math = slice.includes("$") ? scanMath(slice, 0, slice.length, "md") : [];
+    const inMath = (from: number, to: number) =>
+      math.length > 0 && math.some((m) => from < rangeFrom + m.to && to > rangeFrom + m.from);
+    const hide = (from: number, to: number) => {
+      if (from < to) items.push({ from, to, deco: Decoration.replace({ inclusive: true }) });
+    };
+
+    syntaxTree(state).iterate({
+      from: rangeFrom,
+      to: rangeTo,
+      enter(node) {
+        const name = node.type.name;
+        // Skip block widgets owned by `livePreviewField`.
+        if (name === "Table" || name === "FencedCode") return false;
+        const headingMatch = /^(?:ATX|Setext)Heading([1-4])$/.exec(name);
+        if (headingMatch) {
+          const level = headingMatch[1]!;
+          const line = doc.lineAt(node.from);
+          if (!headingLines.has(line.number)) {
+            headingLines.add(line.number);
+            items.push({
+              from: line.from,
+              to: line.from,
+              deco: Decoration.line({ attributes: { class: `ds-cm-h${level}`, "data-heading-level": `H${level}` } }),
+            });
+          }
+          return true;
+        }
+        if (HIDDEN_MARKS.has(name)) {
+          if (name === "HeaderMark") {
+            const line = doc.lineAt(node.from);
+            const leading = doc.sliceString(line.from, node.from).trim().length === 0;
+            const markEnd = leading && node.to < line.to && doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+            const emptyHeading = markEnd >= line.to;
+            const editingPrefixOnly = sel.empty
+              ? sel.head > node.from && sel.head < markEnd
+              : sel.from >= node.from && sel.to <= markEnd;
+            const show = emptyHeading || editingPrefixOnly;
+            if (!show && !inMath(node.from, markEnd)) {
+              items.push({ from: node.from, to: markEnd, deco: Decoration.replace({}) });
+            }
+            return false;
+          }
+          const parent = node.node.parent;
+          const show = parent !== null && nodeTouched(parent);
+          if (!show && !inMath(node.from, node.to)) hide(node.from, node.to);
+          return false;
+        }
+        if (name === "CodeMark") {
+          const parent = node.node.parent;
+          if (parent?.type.name === "InlineCode" && !nodeTouched(parent)) hide(node.from, node.to);
+          return false;
+        }
+        if (name === "Link") {
+          if (!nodeTouched(node)) {
+            for (let child = node.node.firstChild; child; child = child.nextSibling) {
+              const cname = child.type.name;
+              if (cname === "LinkMark" || cname === "URL" || cname === "LinkTitle") hide(child.from, child.to);
+            }
+          }
+          return true;
+        }
+        if (name === "Image") {
+          const urlNode = node.node.getChild("URL");
+          const rawUrl = urlNode ? doc.sliceString(urlNode.from, urlNode.to).trim().replace(/^<|>$/g, "") : "";
+          const rawImage = doc.sliceString(node.from, node.to);
+          const label = rawImage.match(/^!\[([^\]]*)\]/)?.[1] ?? "";
+          const resolved = rawUrl
+            ? (/^(https?:|data:image\/)/i.test(rawUrl) ? rawUrl : resolver?.(rawUrl) ?? null)
+            : null;
+          if (resolved && !nodeTouched(node)) {
+            items.push({ from: node.from, to: node.to, deco: Decoration.replace({ widget: new ImageWidget(resolved, label, rawUrl) }) });
+          }
+          return false;
+        }
+        return true;
+      },
+    });
+  }
+
+  items.sort((a, b) => a.from - b.from || a.deco.startSide - b.deco.startSide || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  let prevFrom = -1;
+  let prevTo = -1;
+  let prevSide = -Infinity;
+  for (const item of items) {
+    // Deduplicate identical range entries if adjacent visible ranges share a boundary line.
+    if (item.from === prevFrom && item.to === prevTo && item.deco.startSide === prevSide) continue;
+    builder.add(item.from, item.to, item.deco);
+    prevFrom = item.from;
+    prevTo = item.to;
+    prevSide = item.deco.startSide;
+  }
+  return builder.finish();
+}
+
+/**
+ * Full-document live-preview decorations (block + inline combined); pure helper for
+ * tests and callers inspecting a standalone `EditorState`.
+ */
+export function buildLivePreview(state: EditorState): DecorationSet {
+  const blocks = buildBlockLivePreview(state).decos;
+  const inline = buildInlineLivePreview(state, [{ from: 0, to: state.doc.length }]);
+  const all: Array<{ from: number; to: number; deco: Decoration }> = [];
+  blocks.between(0, state.doc.length, (from, to, deco) => void all.push({ from, to, deco }));
+  inline.between(0, state.doc.length, (from, to, deco) => void all.push({ from, to, deco }));
+  all.sort((a, b) => a.from - b.from || a.deco.startSide - b.deco.startSide || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const item of all) builder.add(item.from, item.to, item.deco);
   return builder.finish();
 }
 
@@ -367,43 +475,100 @@ const livePreviewFrozenField = StateField.define<boolean>({
   },
 });
 
-const livePreviewPointerFreeze = EditorView.domEventHandlers({
-  mousedown(event, view) {
-    if (event.button !== 0) return false;
-    if (!view.state.field(livePreviewFrozenField, false)) {
-      view.dispatch({ effects: setLivePreviewFrozenEffect.of(true) });
+/**
+ * Tracks active mouse drags per view WITHOUT dispatching synchronous CM transactions on
+ * `mousedown` (which can interrupt native drag-selection on heading lines in Chromium).
+ */
+const pointerDraggingViews = new WeakSet<EditorView>();
+
+const livePreviewInlinePlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildInlineLivePreview(view.state, view.visibleRanges);
     }
-    const release = () => {
-      window.removeEventListener("mouseup", release, true);
-      window.removeEventListener("dragend", release, true);
-      window.removeEventListener("blur", release);
-      if (view.state.field(livePreviewFrozenField, false)) {
-        view.dispatch({ effects: setLivePreviewFrozenEffect.of(false) });
+    update(update: ViewUpdate) {
+      const unfrozen = update.transactions.some((tr) => tr.effects.some((e) => e.is(setLivePreviewFrozenEffect) && !e.value));
+      if (
+        update.docChanged ||
+        update.viewportChanged ||
+        unfrozen ||
+        syntaxTree(update.startState) !== syntaxTree(update.state)
+      ) {
+        this.decorations = buildInlineLivePreview(update.state, update.view.visibleRanges);
+        return;
       }
-    };
-    window.addEventListener("mouseup", release, { once: true, capture: true });
-    window.addEventListener("dragend", release, { once: true, capture: true });
-    window.addEventListener("blur", release, { once: true });
-    return false;
+      if (update.selectionSet) {
+        if (pointerDraggingViews.has(update.view) || update.state.field(livePreviewFrozenField, false)) return;
+        this.decorations = buildInlineLivePreview(update.state, update.view.visibleRanges);
+      }
+    }
   },
-});
+  {
+    decorations: (v) => v.decorations,
+    eventHandlers: {
+      mousedown(event, view) {
+        if (event.button !== 0) return false;
+        pointerDraggingViews.add(view);
+        const release = () => {
+          window.removeEventListener("mouseup", release, true);
+          window.removeEventListener("dragend", release, true);
+          window.removeEventListener("blur", release);
+          if (!pointerDraggingViews.has(view)) return;
+          pointerDraggingViews.delete(view);
+          // Reconcile inline mark unfolding once the pointer drag finishes (after mouseup).
+          view.dispatch({ effects: setLivePreviewFrozenEffect.of(false) });
+        };
+        window.addEventListener("mouseup", release, { once: true, capture: true });
+        window.addEventListener("dragend", release, { once: true, capture: true });
+        window.addEventListener("blur", release, { once: true });
+        return false;
+      },
+    },
+  },
+);
+
+/** Tracks whether the last block pass left an unfolded Table/Mermaid near the cursor. */
+const blockHasUnfolded = new WeakMap<DecorationSet, boolean>();
+
+function computeBlockFieldValue(state: EditorState): DecorationSet {
+  const { decos, hasUnfolded } = buildBlockLivePreview(state);
+  blockHasUnfolded.set(decos, hasUnfolded);
+  return decos;
+}
 
 /**
- * Block decorations (tables, mermaid diagrams) must come from a StateField:
- * CodeMirror rejects block widgets provided by a ViewPlugin
- * ("Block decorations may not be specified via plugins").
+ * Block-widget `StateField` (`Table` and `mermaid` diagrams): CodeMirror requires block
+ * replacements to come from a `StateField`, while all inline & heading marks run in
+ * `livePreviewInlinePlugin` strictly over `view.visibleRanges` for O(viewport) typing.
  */
 export const livePreviewField = StateField.define<DecorationSet>({
-  create: (state) => buildLivePreview(state),
+  create: (state) => computeBlockFieldValue(state),
   update(value, tr) {
     const unfrozen = tr.effects.some((e) => e.is(setLivePreviewFrozenEffect) && !e.value);
-    const metaChanged = tr.effects.some((e) =>
-      e.is(setCommentsEffect) || e.is(setActiveCommentEffect) || e.is(setMarksEffect) || e.is(setMarksVisibleEffect) || e.is(setMarksVisibleKindsEffect) || e.is(setActiveMarkEffect),
+    const metaChanged = tr.effects.some(
+      (e) =>
+        e.is(setCommentsEffect) ||
+        e.is(setActiveCommentEffect) ||
+        e.is(setMarksEffect) ||
+        e.is(setMarksVisibleEffect) ||
+        e.is(setMarksVisibleKindsEffect) ||
+        e.is(setActiveMarkEffect),
     );
-    if (tr.docChanged || metaChanged || unfrozen || syntaxTree(tr.startState) !== syntaxTree(tr.state)) return buildLivePreview(tr.state);
-    if (tr.selection) {
+    if (tr.docChanged || syntaxTree(tr.startState) !== syntaxTree(tr.state)) {
+      return computeBlockFieldValue(tr.state);
+    }
+    const hadUnfolded = blockHasUnfolded.get(value) === true;
+    if (metaChanged) {
+      if (value.size === 0 && !hadUnfolded) return value;
+      return computeBlockFieldValue(tr.state);
+    }
+    if (unfrozen || tr.selection) {
       if (tr.state.field(livePreviewFrozenField, false)) return value;
-      return buildLivePreview(tr.state);
+      if (!hadUnfolded && value.size === 0) return value;
+      const sel = tr.state.selection.main;
+      if (!hadUnfolded && !selectionTouchesAny(value, sel.from, sel.to)) return value;
+      return computeBlockFieldValue(tr.state);
     }
     return value;
   },
@@ -411,7 +576,7 @@ export const livePreviewField = StateField.define<DecorationSet>({
 });
 
 export function livePreview(): Extension {
-  return [livePreviewFrozenField, livePreviewField, livePreviewPointerFreeze];
+  return [livePreviewFrozenField, livePreviewField, livePreviewInlinePlugin];
 }
 
 /** Editor theme variables consumed by typography.css are defined on `.ds-studio`. */

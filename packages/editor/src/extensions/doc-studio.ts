@@ -20,6 +20,8 @@ export type EditorMode = "live" | "source";
 export type DocKind = "md" | "tex";
 
 export interface DocStudioEditorHandlers extends CommentsHandlers {
+  /** Zero-allocation per-keystroke notification (avoids calling `doc.toString()` on every edit). */
+  onDocMutated?: () => void;
   onDocChanged?: (doc: string) => void;
   onSave?: () => void;
   /** Mod+K over `from..to` (or the current line). */
@@ -134,7 +136,11 @@ export function createDocStudioEditor(parent: HTMLElement, options: DocStudioEdi
       studioTheme,
       EditorView.lineWrapping,
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) handlers().onDocChanged?.(update.state.doc.toString());
+        if (update.docChanged) {
+          const h = handlers();
+          h.onDocMutated?.();
+          if (h.onDocChanged) h.onDocChanged(update.state.doc.toString());
+        }
         mergeDiff?.handleUpdate(update);
       }),
       merge.of([]),

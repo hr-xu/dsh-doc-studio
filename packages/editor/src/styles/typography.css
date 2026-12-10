@@ -67,10 +67,14 @@
   font-weight: 600;
   line-height: 1.35;
   letter-spacing: -0.01em;
-  margin: 1.2em 0 0.5em;
   color: var(--dsw-alias-label-primary, #0f1115);
 }
-.ds-studio .cm-line:has(.ds-md-heading) { font-size: 1.32em; }
+.ds-readonly h1,
+.ds-readonly h2,
+.ds-readonly h3,
+.ds-readonly h4 {
+  margin: 1.2em 0 0.5em;
+}
 .ds-studio .cm-line.ds-cm-h1 { font-size: 1.56em; line-height: 1.32; padding-top: 0.68em; padding-bottom: 0.2em; }
 .ds-studio .cm-line.ds-cm-h2 { font-size: 1.32em; line-height: 1.36; padding-top: 0.56em; padding-bottom: 0.14em; }
 .ds-studio .cm-line.ds-cm-h3 { font-size: 1.15em; line-height: 1.4; padding-top: 0.44em; padding-bottom: 0.1em; }

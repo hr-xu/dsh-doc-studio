@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { Decoration, EditorView, type DecorationSet, type WidgetType } from "@codemirror/view";
 type Deco = Decoration;
-import { buildLivePreview, livePreviewField, markdownLivePreview, setLivePreviewFrozenEffect } from "../src/extensions/md-live-preview.js";
+import { buildInlineLivePreview, buildLivePreview, livePreviewField, markdownLivePreview } from "../src/extensions/md-live-preview.js";
 import { commentsExtension, setCommentsEffect, setActiveCommentEffect } from "../src/extensions/comments.js";
-import { buildMathDecorations, mathPreview } from "../src/extensions/math-preview.js";
+import { buildInlineMathDecorations, buildMathDecorations, mathPreview } from "../src/extensions/math-preview.js";
 import { isRailOverlay } from "../src/components/DocStudioView.js";
 import { resolveRenderedSelectionToSource, visibleMap, isTableSeparator } from "../src/markdown-source-map.js";
 
@@ -113,7 +113,8 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     // three code chips on line 2: `15`, `ds`, `ds-14` — put the cursor inside the first
     const firstFrom = rawOf(line, "`15`");
     const state = make(firstFrom + 1, firstFrom + 4);
-    const decos = decorationsOf(state);
+    const decos: Array<{ from: number; to: number; deco: Deco }> = [];
+    buildLivePreview(state).between(0, state.doc.length, (from, to, deco) => void decos.push({ from, to, deco }));
     // live-preview "hiding" = a replace decoration (no widget) strictly covering the position
     const hidden = (pos: number) => decos.some((d) => d.deco.spec.widget === undefined && d.from <= pos && d.to > pos);
     const chip = (text: string) => {
@@ -134,12 +135,17 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     expect(hidden(1)).toBe(true);
   });
 
-  it("keeps heading hashes hidden during drag-selection and freezes unfolding while pointer is down", () => {
+  it("keeps heading hashes calm on clicks and left-edge drag-selections, unfolding only when editing the prefix or an empty heading", () => {
     const h2LineStart = lineStarts[9]!; // "## 一、实测结果"
     const textStart = h2LineStart + 3; // start of "一、实测结果"
     const textEnd = textStart + "一、实测结果".length;
+    const allLiveDecos = (state: EditorState) => {
+      const out: Array<{ from: number; to: number; deco: Deco }> = [];
+      buildLivePreview(state).between(0, state.doc.length, (from, to, deco) => void out.push({ from, to, deco }));
+      return out;
+    };
     const isHiddenAt = (state: EditorState, pos: number) =>
-      decorationsOf(state).some((d) => d.deco.spec.widget === undefined && d.from <= pos && d.to > pos);
+      allLiveDecos(state).some((d) => d.deco.spec.widget === undefined && d.from <= pos && d.to > pos);
 
     // 1. Caret on another line: "## " (hashes + space) is hidden, title text is visible
     const away = make(0);
@@ -147,28 +153,46 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     expect(isHiddenAt(away, h2LineStart + 2)).toBe(true);
     expect(isHiddenAt(away, textStart)).toBe(false);
 
-    // 2. While frozen (pointer drag in progress), moving selection onto the heading does not unfold "## "
-    const frozen = away
-      .update({ effects: setLivePreviewFrozenEffect.of(true) }).state
-      .update({ selection: { anchor: textStart } }).state;
-    expect(isHiddenAt(frozen, h2LineStart)).toBe(true);
+    // 2. Clicking at the left edge of the heading text does NOT jump-unfold "## "
+    const clickedLeft = make(textStart);
+    expect(isHiddenAt(clickedLeft, h2LineStart)).toBe(true);
+    expect(isHiddenAt(clickedLeft, h2LineStart + 2)).toBe(true);
 
-    // 3. Releasing mouse with a range selection over the heading text keeps "## " hidden
-    const selected = frozen
-      .update({ selection: { anchor: textStart, head: textEnd }, effects: setLivePreviewFrozenEffect.of(false) }).state;
-    expect(isHiddenAt(selected, h2LineStart)).toBe(true);
-    expect(isHiddenAt(selected, h2LineStart + 2)).toBe(true);
+    // 3. Drag-selecting from line.from (left of first char) across heading text keeps "## " hidden
+    const draggedFromEdge = make(h2LineStart, textEnd);
+    expect(isHiddenAt(draggedFromEdge, h2LineStart)).toBe(true);
+    const draggedText = make(textStart, textEnd);
+    expect(isHiddenAt(draggedText, h2LineStart)).toBe(true);
 
-    // 4. Releasing mouse with a collapsed caret on the heading line unfolds "## " for editing
-    const caret = frozen
-      .update({ selection: { anchor: textStart }, effects: setLivePreviewFrozenEffect.of(false) }).state;
-    expect(isHiddenAt(caret, h2LineStart)).toBe(false);
+    // 4. Moving caret strictly inside the "##" prefix or typing an empty "## " heading unfolds it
+    const insidePrefix = make(h2LineStart + 1);
+    expect(isHiddenAt(insidePrefix, h2LineStart)).toBe(false);
+    const emptyHeading = EditorState.create({ doc: "## ", extensions: [markdownLivePreview()], selection: { anchor: 3 } });
+    expect(isHiddenAt(emptyHeading, 0)).toBe(false);
 
     // 5. Heading lines receive level-specific line classes and margin level badges
-    const h1LineDeco = decorationsOf(away).find((d) => d.from === 0 && d.to === 0 && d.deco.spec.attributes?.class === "ds-cm-h1");
-    const h2LineDeco = decorationsOf(away).find((d) => d.from === h2LineStart && d.to === h2LineStart && d.deco.spec.attributes?.class === "ds-cm-h2");
+    const decos = allLiveDecos(away);
+    const h1LineDeco = decos.find((d) => d.from === 0 && d.to === 0 && d.deco.spec.attributes?.class === "ds-cm-h1");
+    const h2LineDeco = decos.find((d) => d.from === h2LineStart && d.to === h2LineStart && d.deco.spec.attributes?.class === "ds-cm-h2");
     expect(h1LineDeco?.deco.spec.attributes?.["data-heading-level"]).toBe("H1");
     expect(h2LineDeco?.deco.spec.attributes?.["data-heading-level"]).toBe("H2");
+  });
+
+  it("scopes inline live-preview and inline math builds strictly to the visible viewport ranges", () => {
+    const state = make(0);
+    // Only ask for line 9 ("## 一、实测结果"): line 0 ("# 背景") and line 2 (`15`) must NOT be built
+    const h2LineStart = lineStarts[9]!;
+    const h2LineEnd = h2LineStart + lines[9]!.length;
+    const viewportOnly = buildInlineLivePreview(state, [{ from: h2LineStart, to: h2LineEnd }]);
+    const built: Array<{ from: number; to: number }> = [];
+    viewportOnly.between(0, state.doc.length, (from, to) => void built.push({ from, to }));
+    expect(built.length).toBeGreaterThan(0);
+    expect(built.every((d) => d.from >= h2LineStart && d.to <= h2LineEnd)).toBe(true);
+
+    const mathDoc = EditorState.create({ doc: "top $a$\n\nmid text\n\nbottom $b$\n", extensions: [mathPreview({ kind: "md" })], selection: { anchor: 10 } });
+    const topEnd = "top $a$".length;
+    const inlineViewport = buildInlineMathDecorations(mathDoc, "md", [{ from: 0, to: topEnd }]);
+    expect(inlineViewport.size).toBe(1);
   });
 
   it("unfold state is a pure function of the state (no ViewPlugin provides block widgets)", () => {
@@ -193,10 +217,9 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     expect(blocks.map((b) => (b.deco.spec.widget as { tex?: string }).tex)).toContain("\na + b\n");
     const math = EditorState.create({ doc: "para $x$ here\n\n$$\na + b\n$$\n", extensions: [mathPreview({ kind: "md" })], selection: { anchor: 0 } });
     expect(buildMathDecorations(math, "md").size).toBe(2);
-    // the mounted state carries exactly those two math replacements plus the mermaid block
-    const mathDecos = decos.filter((d) => (d.deco.spec.widget as { constructor?: { name: string } })?.constructor?.name === "MathWidget");
-    expect(mathDecos.map((d) => d.from)).toEqual([5, 54]);
-    expect(decos).toHaveLength(3);
+    // Block StateFields carry only the 2 block replacements (mermaid + display math); inline $x$ is viewport-scoped in ViewPlugin.
+    expect(decos).toHaveLength(2);
+    expect(buildInlineMathDecorations(math, "md", [{ from: 0, to: math.doc.length }]).size).toBe(1);
   });
 });
 

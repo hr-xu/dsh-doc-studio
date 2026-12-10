@@ -11,8 +11,8 @@
  *  - nothing is rendered inside fenced code, verbatim environments or
  *    LaTeX comment lines.
  */
-import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
-import { RangeSetBuilder, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
+import { RangeSetBuilder, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
 import katex from "katex";
 
 export interface MathSpan {
@@ -271,10 +271,81 @@ export class MathWidget extends WidgetType {
   }
 }
 
+/** Check quickly whether a document could contain any display-math delimiters without materializing `doc.toString()`. */
+function mayContainDisplayMath(doc: Text, kind: "md" | "tex"): boolean {
+  const iter = doc.iter();
+  let tail = "";
+  while (!iter.done) {
+    const chunk = tail + iter.value;
+    if (chunk.includes("$$")) return true;
+    if (kind === "tex" && (chunk.includes("\\[") || chunk.includes("\\begin{"))) return true;
+    tail = chunk.slice(-8);
+    iter.next();
+  }
+  return false;
+}
+
 /**
- * Math decorations for the WHOLE document (pure function of the state).
- * Spans touched by the cursor or a selection stay as source so the user can
- * edit them; display spans become block widgets.
+ * Block (display) math decorations across the document (`StateField` only, since
+ * CodeMirror requires block widgets to come from a `StateField`).
+ */
+export function buildDisplayMathDecorations(state: EditorState, kind: "md" | "tex"): { decos: DecorationSet; hasUnfolded: boolean } {
+  const doc = state.doc;
+  if (!mayContainDisplayMath(doc, kind)) return { decos: Decoration.none, hasUnfolded: false };
+  const sel = state.selection.main;
+  const builder = new RangeSetBuilder<Decoration>();
+  const text = doc.toString();
+  let hasUnfolded = false;
+  for (const span of scanMath(text, 0, doc.length, kind)) {
+    if (!span.display) continue;
+    const touches = sel.from <= span.to && sel.to >= span.from;
+    const multiLine = doc.lineAt(span.from).from !== doc.lineAt(Math.max(span.from, span.to - 1)).from;
+    const cursorInside = touches || (multiLine && sel.from >= span.from - 1 && sel.from <= span.to + 1);
+    if (cursorInside) {
+      hasUnfolded = true;
+      continue;
+    }
+    const widget = new MathWidget(span.tex, true);
+    builder.add(span.from, span.to, Decoration.replace({ widget, block: true }));
+  }
+  return { decos: builder.finish(), hasUnfolded };
+}
+
+/**
+ * Inline math decorations restricted to the given visible ranges (`ViewPlugin`),
+ * keeping per-keystroke cost O(visible lines) instead of O(entire document).
+ */
+export function buildInlineMathDecorations(
+  state: EditorState,
+  kind: "md" | "tex",
+  ranges: ReadonlyArray<{ from: number; to: number }>,
+): DecorationSet {
+  const doc = state.doc;
+  const sel = state.selection.main;
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const range of ranges) {
+    const startLine = doc.lineAt(Math.max(0, range.from));
+    const endLine = doc.lineAt(Math.min(doc.length, range.to));
+    const from = startLine.from;
+    const to = endLine.to;
+    if (to <= from) continue;
+    const slice = doc.sliceString(from, to);
+    if (!slice.includes("$") && (kind !== "tex" || !slice.includes("\\("))) continue;
+    for (const span of scanMath(slice, 0, slice.length, kind)) {
+      if (span.display) continue;
+      const absFrom = from + span.from;
+      const absTo = from + span.to;
+      if (sel.from <= absTo && sel.to >= absFrom) continue;
+      const widget = new MathWidget(span.tex, false);
+      builder.add(absFrom, absTo, Decoration.replace({ widget, inclusive: true }));
+    }
+  }
+  return builder.finish();
+}
+
+/**
+ * Full-document math decorations (both display and inline); kept as a pure helper
+ * for tests and callers inspecting a standalone `EditorState`.
  */
 export function buildMathDecorations(state: EditorState, kind: "md" | "tex"): DecorationSet {
   const doc = state.doc;
@@ -287,7 +358,6 @@ export function buildMathDecorations(state: EditorState, kind: "md" | "tex"): De
     const cursorInside = touches || (multiLine && sel.from >= span.from - 1 && sel.from <= span.to + 1);
     if (cursorInside) continue;
     const widget = new MathWidget(span.tex, span.display);
-    // the span is REPLACED by the widget (display spans as block replacements)
     const deco = span.display ? Decoration.replace({ widget, block: true }) : Decoration.replace({ widget, inclusive: true });
     builder.add(span.from, span.to, deco);
   }
@@ -298,19 +368,50 @@ export interface MathPreviewOptions {
   kind: "md" | "tex";
 }
 
+function selectionTouchesAny(decos: DecorationSet, from: number, to: number): boolean {
+  let hit = false;
+  decos.between(Math.max(0, from - 1), to + 1, () => {
+    hit = true;
+    return false;
+  });
+  return hit;
+}
+
 /**
- * Math widgets (display spans are BLOCK widgets) must come from a StateField:
- * CodeMirror rejects block widgets provided by a ViewPlugin.
+ * Split math preview:
+ *  - Display (block) math uses a StateField with fast O(1) bailout when no display math exists
+ *    or a selection move does not enter/leave any display block;
+ *  - Inline math uses a ViewPlugin restricted to `view.visibleRanges` for O(viewport) typing.
  */
 export function mathPreview(options: MathPreviewOptions): Extension {
   const kind = options.kind;
-  const field = StateField.define<DecorationSet>({
-    create: (state) => buildMathDecorations(state, kind),
+  const displayField = StateField.define<{ decos: DecorationSet; hasUnfolded: boolean }>({
+    create: (state) => buildDisplayMathDecorations(state, kind),
     update(value, tr) {
-      if (tr.docChanged || tr.selection) return buildMathDecorations(tr.state, kind);
+      if (tr.docChanged) return buildDisplayMathDecorations(tr.state, kind);
+      if (tr.selection) {
+        if (!value.hasUnfolded && value.decos.size === 0) return value;
+        const sel = tr.state.selection.main;
+        if (!value.hasUnfolded && !selectionTouchesAny(value.decos, sel.from, sel.to)) return value;
+        return buildDisplayMathDecorations(tr.state, kind);
+      }
       return value;
     },
-    provide: (f) => EditorView.decorations.from(f),
+    provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
   });
-  return field;
+  const inlinePlugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges);
+        }
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+  return [displayField, inlinePlugin];
 }

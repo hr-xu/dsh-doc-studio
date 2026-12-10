@@ -374,8 +374,11 @@ function endPointerDrag(view: EditorView): void {
 export const pointerHandlers: DOMEventHandlers<unknown> = {
   mousedown(_event, view) {
     pointerDown = true;
-    // re-evaluate immediately so an existing capsule disappears the moment a new drag starts
-    view.dispatch({ effects: refreshSelectionEffect.of(null) });
+    // Only dispatch when a capsule is actually showing; avoiding an unnecessary synchronous
+    // dispatch on every mousedown keeps native browser drag-selection rock-steady.
+    if (view.state.field(selectionTooltipField, false) !== null) {
+      view.dispatch({ effects: refreshSelectionEffect.of(null) });
+    }
     // The mouse is very often released OUTSIDE `.cm-content` (dragging a sentence to the
     // right margin / bottom edge), where CodeMirror never sees a mouseup: also end the
     // drag on the window's mouseup / dragend / blur, exactly once.

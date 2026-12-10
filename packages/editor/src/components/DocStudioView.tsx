@@ -526,7 +526,6 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     [adapter, workdir, applyThreads, applySync, replaceDoc],
   );
 
-  const reanchorTimer = useRef(0);
   const dirtySyncTimer = useRef(0);
 
   // First mount: create the editor, then list files.
@@ -558,16 +557,18 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       },
       handlers: {
         onSave: () => void saveRef.current(),
-        onDocChanged: (doc) => {
+        onDocMutated: () => {
           if (suppressDirty.current) return;
-          setDirty(true);
-          dirtyRef.current = true;
-          window.clearTimeout(reanchorTimer.current);
-          reanchorTimer.current = window.setTimeout(() => reanchor(), 250);
+          if (!dirtyRef.current) {
+            setDirty(true);
+            dirtyRef.current = true;
+          }
+          // Highlights already track edits incrementally via CM6 `changes.mapPos`; defer full
+          // `doc.toString()` + host sync until typing pauses instead of re-anchoring every keystroke.
           window.clearTimeout(dirtySyncTimer.current);
           dirtySyncTimer.current = window.setTimeout(() => {
             const path = fileRef.current;
-            if (path) void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: doc });
+            if (path) void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() });
           }, DIRTY_SYNC_DEBOUNCE);
         },
         onStartDraft: (anchor: TextQuoteAnchor, range: ResolvedRange) => startDraft(anchor, range),
@@ -732,7 +733,6 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       bodyObserver.disconnect();
       draftCtl.current?.cancel();
       draftCtl.current = null;
-      window.clearTimeout(reanchorTimer.current);
       window.clearTimeout(dirtySyncTimer.current);
       instance.destroy();
       editor.current = null;
