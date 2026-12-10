@@ -26,7 +26,7 @@ import { marksField, marksHandlers, setMarksEffect, setMarksVisibleEffect, setMa
 const tableMd = new MarkdownIt({ html: false, linkify: false });
 const renderMarkdownHtml = (text: string): string => tableMd.render(text);
 import { tags as t } from "@lezer/highlight";
-import { mathPreview, scanMath } from "./math-preview.js";
+import { mathPreview, mdSyntaxExcludedRanges, scanMath } from "./math-preview.js";
 type MermaidAPI = typeof import("mermaid").default;
 
 /** Marks hidden on non-cursor lines. */
@@ -457,7 +457,7 @@ export function buildInlineLivePreview(
 
     // Only scan math inside this visible slice, and skip entirely when there is no `$`.
     const slice = doc.sliceString(rangeFrom, rangeTo);
-    const math = slice.includes("$") ? scanMath(slice, 0, slice.length, "md") : [];
+    const math = slice.includes("$") ? scanMath(slice, 0, slice.length, "md", mdSyntaxExcludedRanges(state, rangeFrom, rangeTo)) : [];
     const inMath = (from: number, to: number) =>
       math.length > 0 && math.some((m) => from < rangeFrom + m.to && to > rangeFrom + m.from);
     const hide = (from: number, to: number) => {

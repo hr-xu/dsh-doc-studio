@@ -13,6 +13,7 @@
  */
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
 import { RangeSetBuilder, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
+import { syntaxTree } from "@codemirror/language";
 import katex from "katex";
 
 export interface MathSpan {
@@ -122,11 +123,42 @@ function findBlockClose(doc: string, from: number, closer: string, limit: number
   return -1;
 }
 
+/**
+ * Extract fenced/inline code exclusion ranges inside `[from, to]` from Lezer's incremental
+ * Markdown syntax tree, shifted relative to `from`. Stays exact even when a closing fence
+ * enters `view.visibleRanges` after its opening fence scrolled off-screen or was replaced by
+ * a block widget (such as a Mermaid diagram).
+ */
+export function mdSyntaxExcludedRanges(state: EditorState, from: number, to: number): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  syntaxTree(state).iterate({
+    from,
+    to,
+    enter(node) {
+      const name = node.type.name;
+      if (name === "FencedCode" || name === "CodeBlock" || name === "InlineCode") {
+        const a = Math.max(from, node.from) - from;
+        const b = Math.min(to, node.to) - from;
+        if (b > a) out.push([a, b]);
+        return false;
+      }
+      return true;
+    },
+  });
+  return out;
+}
+
 /** Scan `doc[from..to]` (expanded to line boundaries) for math spans. */
-export function scanMath(doc: string, from: number, to: number, kind: "md" | "tex"): MathSpan[] {
+export function scanMath(
+  doc: string,
+  from: number,
+  to: number,
+  kind: "md" | "tex",
+  precomputedExcluded?: Array<[number, number]>,
+): MathSpan[] {
   const start = lineStartAt(doc, from);
   const end = Math.min(lineEndAt(doc, to), doc.length);
-  const excluded = excludedRanges(doc, start, end, kind);
+  const excluded = precomputedExcluded ?? excludedRanges(doc, start, end, kind);
   const spans: MathSpan[] = [];
   let i = start;
   while (i < end) {
@@ -331,7 +363,8 @@ export function buildInlineMathDecorations(
     if (to <= from) continue;
     const slice = doc.sliceString(from, to);
     if (!slice.includes("$") && (kind !== "tex" || !slice.includes("\\("))) continue;
-    for (const span of scanMath(slice, 0, slice.length, kind)) {
+    const excluded = kind === "md" ? mdSyntaxExcludedRanges(state, from, to) : undefined;
+    for (const span of scanMath(slice, 0, slice.length, kind, excluded)) {
       if (span.display) continue;
       const absFrom = from + span.from;
       const absTo = from + span.to;
@@ -406,7 +439,12 @@ export function mathPreview(options: MathPreviewOptions): Extension {
         this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges);
       }
       update(update: ViewUpdate) {
-        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.viewportChanged ||
+          syntaxTree(update.startState) !== syntaxTree(update.state)
+        ) {
           this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges);
         }
       }

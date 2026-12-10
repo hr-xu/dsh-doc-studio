@@ -320,4 +320,13 @@ describe("CM6 heightMap & hanging-indent CSS invariants", () => {
       expect(decos.some((d) => d.from === line.from && d.to === line.from && d.deco.spec.attributes?.class === `ds-cm-h${lvl}`)).toBe(true);
     }
   });
+
+  it("renders inline math below a mermaid/code fence even when visibleRanges starts at the closing fence", () => {
+    const doc = "```mermaid\nflowchart LR\n  A --> B\n```\n\n- item with $\\mathcal{L} = \\{e_i\\}$ after fence\n";
+    const state = EditorState.create({ doc, extensions: [markdownLivePreview()], selection: { anchor: 0 } });
+    // Simulate CM6 visibleRanges starting right at the closing ``` line after a block widget
+    const closingFenceLine = state.doc.line(4);
+    const decos = buildInlineMathDecorations(state, "md", [{ from: closingFenceLine.from, to: doc.length }]);
+    expect(decos.size).toBe(1);
+  });
 });
