@@ -5,12 +5,13 @@
  * list rail is collapsed: clicking a highlight opens this quiet popover in place
  * without pushing open a sidebar, and clicking outside or pressing Escape closes it.
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { CommentDraftController, type PendingDraft } from "../comment-draft.js";
 import { isAgentHandledThread } from "../thread-state.js";
 import { readSuggestion, type ThreadSuggestion } from "../thread-suggestion.js";
 import type { CommentMessage, CommentThread } from "../types.js";
 import { DraftCard } from "./CommentRail.js";
+import { DirectNoteEditor, getDirectEditableSoloMessage } from "./DirectNoteEditor.js";
 
 export interface FloatingCommentPopoverProps {
   top: number;
@@ -56,10 +57,10 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyText, setReplyText] = useState("");
   const [editing, setEditing] = useState<{ messageId: string; body: string } | null>(null);
-  const [menuFor, setMenuFor] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [expandedMsgs, setExpandedMsgs] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
+  const skipFlushRef = useRef(false);
 
   if (draft) {
     return (
@@ -118,6 +119,8 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
     });
   };
 
+  const soloMsg = !replyOpen && props.onEditMessage ? getDirectEditableSoloMessage(thread, author) : null;
+
   return (
     <div
       className="ds-float-comment"
@@ -135,7 +138,7 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
           return;
         }
         if (e.key === "Escape") {
-          // Leave Esc 100% to IME whenever focus is in any text input (reply/edit).
+          // Leave Esc 100% to IME whenever focus is in any text input (direct edit/reply/edit).
           if (CommentDraftController.isTextInputTarget(e.target) || editing || replyOpen) return;
           e.preventDefault();
           props.onClose();
@@ -155,59 +158,73 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
         >
           列表{openCount > 0 ? ` ${openCount}` : ""} ↗
         </button>
-        <button type="button" className="ds-btn ds-icon-btn" aria-label="关闭" title="关闭 (Esc)" onClick={props.onClose}>
+        <button type="button" className="ds-btn ds-icon-btn" aria-label="关闭" title={soloMsg ? "关闭 (⌘.)" : "关闭 (Esc)"} onClick={props.onClose}>
           ✕
         </button>
       </div>
 
       <div className="ds-float-comment-msgs">
-        {thread.messages.map((m) => {
+        {soloMsg ? (
+          <div className="ds-card-msg ds-card-mine">
+            <div className="ds-card-msg-head">
+              <span className="ds-card-speaker">{speakerOf(soloMsg, author)}</span>
+              <span className="ds-card-time">{fmtTime(soloMsg.createdAt)}</span>
+            </div>
+            <DirectNoteEditor
+              threadId={thread.id}
+              messageId={soloMsg.id}
+              initialBody={soloMsg.body}
+              autoFocus
+              busy={busy}
+              skipFlushRef={skipFlushRef}
+              onSave={(tid, mid, body) => props.onEditMessage?.(tid, mid, body)}
+              onClose={props.onClose}
+            />
+          </div>
+        ) : thread.messages.map((m) => {
           const mine = m.role === "human" && m.author === author;
           const suggestion = m.role === "agent" && props.onReviewSuggestion ? readSuggestion(m.body) : null;
           const displayText = suggestion ? suggestion.text : m.body;
           const longMsg = isLongMessage(displayText);
           const msgExpanded = expandedMsgs.has(m.id);
           const isEditing = editing?.messageId === m.id;
+          const saveInlineEdit = async () => {
+            if (!editing || !editing.body.trim() || busy) return;
+            await run(async () => {
+              await props.onEditMessage?.(thread.id, m.id, editing.body.trim());
+              setEditing(null);
+            });
+          };
           return (
             <div key={m.id} className={`ds-card-msg ${mine ? "ds-card-mine" : ""}`}>
               <div className="ds-card-msg-head">
                 <span className={`ds-card-speaker ${m.role === "agent" ? "ds-card-agent" : ""}`}>{speakerOf(m, author)}</span>
                 <span className="ds-card-time">{fmtTime(m.createdAt)}</span>
-                {mine && props.onEditMessage && (
-                  <span className="ds-card-menu">
+                {mine && props.onEditMessage && !isEditing && (
+                  <span className="ds-card-msg-inline-actions">
                     <button
                       type="button"
-                      className="ds-btn ds-icon-btn"
-                      aria-label="消息菜单"
-                      onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === m.id ? null : m.id); }}
+                      className="ds-btn ds-msg-inline-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditing({ messageId: m.id, body: m.body });
+                      }}
                     >
-                      …
+                      编辑
                     </button>
-                    {menuFor === m.id && (
-                      <span className="ds-card-menu-pop">
-                        <button
-                          type="button"
-                          className="ds-btn"
-                          onClick={() => {
-                            setEditing({ messageId: m.id, body: m.body });
-                            setMenuFor(null);
-                          }}
-                        >
-                          编辑
-                        </button>
-                        <button
-                          type="button"
-                          className="ds-btn ds-btn-reject"
-                          onClick={() => {
-                            setMenuFor(null);
-                            void run(async () => {
-                              await props.onDeleteMessage?.(thread.id, m.id);
-                            });
-                          }}
-                        >
-                          删除
-                        </button>
-                      </span>
+                    {thread.messages.length > 1 && props.onDeleteMessage && (
+                      <button
+                        type="button"
+                        className="ds-btn ds-msg-inline-btn ds-msg-inline-del"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void run(async () => {
+                            await props.onDeleteMessage?.(thread.id, m.id);
+                          });
+                        }}
+                      >
+                        删除
+                      </button>
                     )}
                   </span>
                 )}
@@ -219,7 +236,11 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
                     value={editing.body}
                     onChange={(e) => setEditing({ ...editing, body: e.target.value })}
                     onKeyDown={(e) => {
-                      if (CommentDraftController.isCancelShortcut(e)) {
+                      const action = CommentDraftController.keyAction(e, true);
+                      if (action === "submit") {
+                        e.preventDefault();
+                        void saveInlineEdit();
+                      } else if (action === "cancel") {
                         e.preventDefault();
                         e.stopPropagation();
                         setEditing(null);
@@ -227,16 +248,14 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
                     }}
                   />
                   <div className="ds-draft-actions">
+                    <span className="ds-draft-hint">Enter 保存 · ⌘. 取消</span>
                     <span className="ds-spacer" />
                     <button type="button" className="ds-btn" onClick={() => setEditing(null)}>取消</button>
                     <button
                       type="button"
                       className="ds-btn ds-btn-primary"
                       disabled={!editing.body.trim() || busy}
-                      onClick={() => void run(async () => {
-                        await props.onEditMessage?.(thread.id, m.id, editing.body.trim());
-                        setEditing(null);
-                      })}
+                      onClick={() => void saveInlineEdit()}
                     >
                       保存
                     </button>
@@ -247,9 +266,12 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
                   <div
                     className={[
                       "ds-card-body",
+                      mine && props.onEditMessage && "ds-card-body-editable",
                       longMsg && !msgExpanded && "ds-card-body-clamped",
                       longMsg && msgExpanded && "ds-card-body-scroll",
                     ].filter(Boolean).join(" ")}
+                    title={mine && props.onEditMessage ? "双击直接编辑" : undefined}
+                    onDoubleClick={mine && props.onEditMessage ? () => setEditing({ messageId: m.id, body: m.body }) : undefined}
                   >
                     {displayText}
                   </div>
@@ -341,8 +363,10 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
                 type="button"
                 className="ds-btn ds-btn-reject"
                 disabled={busy}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() =>
                   void run(async () => {
+                    skipFlushRef.current = true;
                     await props.onDeleteThread?.(thread.id);
                     props.onClose();
                   })

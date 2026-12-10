@@ -293,3 +293,85 @@
 }
 .ds-card-body-toggle:hover { opacity: 1; text-decoration: underline; }
 .ds-draft-excerpt.ds-draft-insertion { font-style: normal; color: var(--ds-marker-edge); }
+
+/* Direct sticky-note editor for solo open human comments (no overflow submenu). */
+.ds-direct-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+.ds-direct-note-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 220px;
+  padding: 5px 7px;
+  margin: 0;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.55;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+.ds-direct-note-input:hover {
+  background: var(--dsw-alias-appearance-hover-fill, rgba(0, 0, 0, 0.03));
+}
+.ds-direct-note-input:focus {
+  outline: none;
+  background: var(--dsw-alias-bg-layer-1, rgba(255, 255, 255, 0.92));
+  border-color: color-mix(in srgb, var(--ds-accent, #4176e6) 45%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-accent, #4176e6) 12%, transparent);
+}
+.ds-dark .ds-direct-note-input:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.ds-dark .ds-direct-note-input:focus {
+  background: rgba(255, 255, 255, 0.05);
+}
+.ds-direct-note-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+}
+.ds-direct-note-saved {
+  font-size: 11px;
+  color: var(--ds-keep-text, #16a34a);
+}
+
+/* Quiet level-1 inline actions for multi-message threads (replaces the overflow `…` menu). */
+.ds-card-msg-inline-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.45;
+  transition: opacity 120ms ease;
+}
+.ds-card-msg:hover .ds-card-msg-inline-actions,
+.ds-card-msg:focus-within .ds-card-msg-inline-actions {
+  opacity: 1;
+}
+.ds-msg-inline-btn {
+  padding: 1px 5px;
+  font-size: 11px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #61666b);
+}
+.ds-msg-inline-btn:hover {
+  background: var(--dsw-alias-appearance-hover-fill, rgba(0, 0, 0, 0.05));
+  color: var(--dsw-alias-label-primary, #0f1115);
+}
+.ds-msg-inline-del:hover {
+  color: #dc2626;
+}
+.ds-card-body-editable {
+  cursor: text;
+}

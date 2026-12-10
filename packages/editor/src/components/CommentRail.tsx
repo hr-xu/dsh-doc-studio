@@ -18,6 +18,7 @@ import { buildPointer } from "../pointer.js";
 import { CommentDraftController, type PendingDraft } from "../comment-draft.js";
 import { partitionThreads } from "../thread-state.js";
 import type { CommentMessage, CommentThread, ComposerPointer, Mark } from "../types.js";
+import { DirectNoteEditor, getDirectEditableSoloMessage } from "./DirectNoteEditor.js";
 
 export interface CommentRailProps {
   threads: CommentThread[];
@@ -175,7 +176,6 @@ export function CommentRail(props: CommentRailProps) {
   const [expandedMsgs, setExpandedMsgs] = useState<Set<string>>(() => new Set());
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [editing, setEditing] = useState<{ threadId: string; messageId: string; body: string } | null>(null);
-  const [menuFor, setMenuFor] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   /** Whole-document note: `fileDraftOpen` is separate from the text so no placeholder text is ever needed. */
@@ -707,48 +707,71 @@ export function CommentRail(props: CommentRailProps) {
                 “{excerptOf(thread.anchor.exact, 54)}”
               </div>
             )}
-            {thread.messages.map((m) => {
+            {(() => {
+              const soloMsg = props.onEditMessage && replyDrafts[thread.id] === undefined
+                ? getDirectEditableSoloMessage(thread, props.author)
+                : null;
+              if (soloMsg) {
+                return (
+                  <div className="ds-card-msg ds-card-mine">
+                    <div className="ds-card-msg-head">
+                      <span className="ds-card-speaker">{speakerOf(soloMsg, props.author)}</span>
+                      <span className="ds-card-time">{fmtTime(soloMsg.createdAt)}</span>
+                    </div>
+                    <DirectNoteEditor
+                      threadId={thread.id}
+                      messageId={soloMsg.id}
+                      initialBody={soloMsg.body}
+                      busy={busy === thread.id}
+                      onSave={(tid, mid, body) => props.onEditMessage?.(tid, mid, body)}
+                    />
+                  </div>
+                );
+              }
+              return thread.messages.map((m) => {
               const mine = m.role === "human" && m.author === props.author;
               const key = `${thread.id}:${m.id}`;
               const suggestion = m.role === "agent" && props.onReviewSuggestion ? readSuggestion(m.body) : null;
               const isEditing = editing?.threadId === thread.id && editing.messageId === m.id;
+              const saveInlineEdit = () => {
+                if (!editing || !editing.body.trim()) return;
+                void run(`edit-${m.id}`, async () => {
+                  await props.onEditMessage?.(thread.id, m.id, editing.body.trim());
+                  setEditing(null);
+                });
+              };
               return (
                 <div key={m.id} className={`ds-card-msg ${mine ? "ds-card-mine" : ""}`}>
                   <div className="ds-card-msg-head">
                     <span className={`ds-card-speaker ${m.role === "agent" ? "ds-card-agent" : ""}`}>{speakerOf(m, props.author)}</span>
                     <span className="ds-card-time">{fmtTime(m.createdAt)}</span>
-                    {mine && props.onEditMessage && (
-                      <span className="ds-card-menu">
-                        <button type="button" className="ds-btn ds-icon-btn" aria-label="消息菜单" onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === key ? null : key); }}>
-                          …
+                    {mine && props.onEditMessage && !isEditing && (
+                      <span className="ds-card-msg-inline-actions">
+                        <button
+                          type="button"
+                          className="ds-btn ds-msg-inline-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditing({ threadId: thread.id, messageId: m.id, body: m.body });
+                          }}
+                        >
+                          编辑
                         </button>
-                        {menuFor === key && (
-                          <span className="ds-card-menu-pop">
-                            <button
-                              type="button"
-                              className="ds-btn"
-                              onClick={() => {
-                                setEditing({ threadId: thread.id, messageId: m.id, body: m.body });
-                                setMenuFor(null);
-                              }}
-                            >
-                              编辑
-                            </button>
-                            <button
-                              type="button"
-                              className="ds-btn ds-btn-reject"
-                              onClick={() => {
-                                setMenuFor(null);
-                                void run(`delm-${m.id}`, async () => {
-                                  const removed = (await props.onDeleteMessage?.(thread.id, m.id)) ?? null;
-                                  if (removed && "thread" in removed) setUndo({ kind: "delete", thread: removed.thread, label: `已删除「${excerptOf(removed.thread.anchor?.exact ?? "", 24)}」及其讨论` });
-                                  else if (removed && "message" in removed) setUndo({ kind: "delete", thread, message: removed.message, label: `已删除一条消息` });
-                                });
-                              }}
-                            >
-                              删除
-                            </button>
-                          </span>
+                        {thread.messages.length > 1 && props.onDeleteMessage && (
+                          <button
+                            type="button"
+                            className="ds-btn ds-msg-inline-btn ds-msg-inline-del"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void run(`delm-${m.id}`, async () => {
+                                const removed = (await props.onDeleteMessage?.(thread.id, m.id)) ?? null;
+                                if (removed && "thread" in removed) setUndo({ kind: "delete", thread: removed.thread, label: `已删除「${excerptOf(removed.thread.anchor?.exact ?? "", 24)}」及其讨论` });
+                                else if (removed && "message" in removed) setUndo({ kind: "delete", thread, message: removed.message, label: `已删除一条消息` });
+                              });
+                            }}
+                          >
+                            删除
+                          </button>
                         )}
                       </span>
                     )}
@@ -760,7 +783,11 @@ export function CommentRail(props: CommentRailProps) {
                         value={editing.body}
                         onChange={(e) => setEditing({ ...editing!, body: e.target.value })}
                         onKeyDown={(e) => {
-                          if (CommentDraftController.isCancelShortcut(e)) {
+                          const action = CommentDraftController.keyAction(e, true);
+                          if (action === "submit") {
+                            e.preventDefault();
+                            saveInlineEdit();
+                          } else if (action === "cancel") {
                             e.preventDefault();
                             e.stopPropagation();
                             setEditing(null);
@@ -771,7 +798,7 @@ export function CommentRail(props: CommentRailProps) {
                         type="button"
                         className="ds-btn ds-btn-primary"
                         disabled={!editing.body.trim()}
-                        onClick={() => void run(`edit-${m.id}`, async () => { await props.onEditMessage?.(thread.id, m.id, editing!.body.trim()); setEditing(null); })}
+                        onClick={saveInlineEdit}
                       >
                         保存
                       </button>
@@ -788,9 +815,12 @@ export function CommentRail(props: CommentRailProps) {
                         <div
                           className={[
                             "ds-card-body",
+                            mine && props.onEditMessage && "ds-card-body-editable",
                             longMsg && !msgExpanded && "ds-card-body-clamped",
                             longMsg && msgExpanded && "ds-card-body-scroll",
                           ].filter(Boolean).join(" ")}
+                          title={mine && props.onEditMessage ? "双击直接编辑" : undefined}
+                          onDoubleClick={mine && props.onEditMessage ? () => setEditing({ threadId: thread.id, messageId: m.id, body: m.body }) : undefined}
                         >
                           {displayText}
                         </div>
@@ -818,7 +848,8 @@ export function CommentRail(props: CommentRailProps) {
                   })()}
                 </div>
               );
-            })}
+            });
+            })()}
             <div className="ds-card-actions">
               <button
                 type="button"

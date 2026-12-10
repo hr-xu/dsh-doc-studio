@@ -12,6 +12,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { EditorState, StateEffect } from "@codemirror/state";
 import { EditorView, showTooltip, type DecorationSet } from "@codemirror/view";
+import { isDirectEditableSoloThread } from "../src/components/DirectNoteEditor.js";
 import {
   CAPSULE_BUTTONS,
   closeContextMenu,
@@ -387,5 +388,46 @@ describe("commentsField range mapping across document replacements", () => {
     // Edit strictly inside the span: grows to track the edited text.
     const inside = after.update({ changes: { from: 20, insert: "XX" } }).state;
     expect(inside.field(commentsField).entries[0]).toMatchObject({ from: 18, to: 26 });
+  });
+});
+
+describe("isDirectEditableSoloThread (solo human sticky-note mode)", () => {
+  const baseThread = {
+    id: "t1",
+    file: "draft.md",
+    scope: "selection" as const,
+    status: "open" as const,
+    updatedAt: "2026-12-10T00:00:00Z",
+    messages: [{ id: "m1", author: "me", role: "human" as const, body: "改顺一点", createdAt: "2026-12-10T00:00:00Z" }],
+  };
+
+  it("enables direct editing for an open single-message human comment by the current author", () => {
+    expect(isDirectEditableSoloThread(baseThread, "me")).toBe(true);
+  });
+
+  it("falls back to conversation view once AI replies, thread is archived, or author differs", () => {
+    expect(isDirectEditableSoloThread({ ...baseThread, status: "resolved" }, "me")).toBe(false);
+    expect(isDirectEditableSoloThread(baseThread, "other")).toBe(false);
+    expect(
+      isDirectEditableSoloThread(
+        {
+          ...baseThread,
+          messages: [
+            ...baseThread.messages,
+            { id: "m2", author: "AI", role: "agent", body: "已改好", createdAt: "2026-12-10T00:01:00Z" },
+          ],
+        },
+        "me",
+      ),
+    ).toBe(false);
+    expect(
+      isDirectEditableSoloThread(
+        {
+          ...baseThread,
+          messages: [{ id: "m1", author: "AI", role: "agent", body: "建议补充例子", createdAt: "2026-12-10T00:00:00Z" }],
+        },
+        "me",
+      ),
+    ).toBe(false);
   });
 });
