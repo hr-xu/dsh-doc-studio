@@ -119,15 +119,133 @@
 }
 .ds-studio .ds-md-code,
 .ds-readonly code {
-  background: var(--dsw-alias-markdown-inline-code, #fafafa);
+  background: var(--dsw-alias-markdown-inline-code, rgba(135, 131, 120, 0.11));
   border-radius: var(--dsw-radius-xs, 4px);
-  padding: 0.1em 0.35em;
+  padding: 0.1em 0.36em;
 }
-.ds-studio .ds-md-quote { color: var(--dsw-alias-label-secondary, #61666b); font-style: italic; }
+.ds-dark .ds-md-code,
+.ds-dark .ds-readonly code {
+  background: var(--dsw-alias-markdown-inline-code, rgba(255, 255, 255, 0.08));
+}
+.ds-studio .ds-md-quote { color: var(--dsw-alias-label-secondary, #57606a); }
 .ds-studio .ds-md-comment,
 .ds-studio .ds-md-meta { color: var(--dsw-alias-label-tertiary, #81858c); }
 .ds-studio .ds-md-fence,
-.ds-studio .ds-md-sep { color: var(--dsw-alias-label-dimmed, #e1e5ee); }
+.ds-studio .ds-md-sep { color: var(--dsw-alias-label-tertiary, #81858c); }
+
+/* Lists (Obsidian / GitHub CM6 Live Preview hanging-indent layout) */
+.ds-studio .cm-editor .cm-line.ds-cm-li {
+  padding-left: calc(var(--ds-li-depth, 0) * 1.75em + var(--ds-li-hang, 1.4em) + 4px);
+  text-indent: calc(-1 * var(--ds-li-hang, 1.4em));
+  padding-top: 2.5px;
+  padding-bottom: 2.5px;
+}
+.ds-studio .cm-editor .cm-line.ds-cm-li.ds-cm-li-top {
+  padding-top: 8px;
+}
+.ds-studio .ds-md-bullet {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: var(--ds-li-hang, 1.4em);
+  height: 1em;
+  vertical-align: -0.08em;
+  text-indent: 0;
+  padding-left: 0.28em;
+  box-sizing: border-box;
+  user-select: none;
+}
+.ds-studio .ds-md-bullet-dot {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-secondary, #525866);
+}
+.ds-studio .ds-md-bullet-d1 .ds-md-bullet-dot {
+  width: 5.5px;
+  height: 5.5px;
+  background: transparent;
+  border: 1.5px solid var(--dsw-alias-label-secondary, #525866);
+}
+.ds-studio .ds-md-bullet-d2 .ds-md-bullet-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 1.5px;
+  background: var(--dsw-alias-label-tertiary, #767d8a);
+}
+.ds-studio .ds-md-ol-mark {
+  display: inline-block;
+  width: var(--ds-li-hang, 1.75em);
+  text-indent: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #525866);
+  user-select: none;
+}
+.ds-studio .ds-md-task-wrap {
+  display: inline-flex;
+  align-items: center;
+  width: var(--ds-li-hang, 1.55em);
+  text-indent: 0;
+  vertical-align: -0.1em;
+  user-select: none;
+}
+.ds-studio .ds-md-task-box {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--ds-accent, #4176e6);
+  cursor: pointer;
+}
+
+/* Blockquotes & horizontal rules (GitHub / Notion calm styling) */
+.ds-studio .cm-line.ds-cm-blockquote {
+  border-left: 3px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.16));
+  padding-left: 14px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+}
+.ds-dark .cm-line.ds-cm-blockquote {
+  border-left-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.2));
+}
+.ds-studio .ds-md-hr {
+  display: inline-block;
+  width: 100%;
+  height: 1px;
+  vertical-align: middle;
+  background: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  margin: 10px 0;
+  user-select: none;
+}
+.ds-dark .ds-md-hr {
+  background: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.14));
+}
+
+/* Preview (ReadOnly) lists, blockquotes & hr alignment */
+.ds-readonly ul,
+.ds-readonly ol {
+  padding-left: 1.75em;
+  margin: 0.4em 0 0.7em;
+}
+.ds-readonly li {
+  margin: 0.22em 0;
+}
+.ds-readonly li > ul,
+.ds-readonly li > ol {
+  margin: 0.18em 0 0.28em;
+}
+.ds-readonly blockquote {
+  margin: 0.7em 0;
+  padding: 0.15em 0 0.15em 14px;
+  border-left: 3px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.16));
+  color: var(--dsw-alias-label-secondary, #57606a);
+}
+.ds-readonly hr {
+  border: 0;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  margin: 1.1em 0;
+}
 
 /* Tables (GFM) */
 .ds-readonly table {

@@ -122,6 +122,96 @@ class ImageWidget extends WidgetType {
   }
 }
 
+/** Obsidian-style geometric list bullet (solid dot → hollow ring → small square by depth). */
+class BulletWidget extends WidgetType {
+  constructor(readonly depth: number) {
+    super();
+  }
+  override eq(other: BulletWidget): boolean {
+    return other.depth === this.depth;
+  }
+  override toDOM(): HTMLElement {
+    const wrap = document.createElement("span");
+    const tier = Math.min(2, Math.max(0, this.depth));
+    wrap.className = `ds-md-bullet ds-md-bullet-d${tier}`;
+    wrap.setAttribute("aria-hidden", "true");
+    const dot = document.createElement("span");
+    dot.className = "ds-md-bullet-dot";
+    wrap.appendChild(dot);
+    return wrap;
+  }
+}
+
+/** Crisp tabular-num ordered list marker (`1.`, `2.`, …) sized to match the hanging indent. */
+class OrderedMarkWidget extends WidgetType {
+  constructor(readonly label: string) {
+    super();
+  }
+  override eq(other: OrderedMarkWidget): boolean {
+    return other.label === this.label;
+  }
+  override toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = "ds-md-ol-mark";
+    span.textContent = this.label;
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+}
+
+/** Interactive GFM task-list checkbox (`- [ ]` / `- [x]`) that toggles source in place. */
+class TaskCheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly markerFrom: number,
+    readonly markerTo: number,
+  ) {
+    super();
+  }
+  override eq(other: TaskCheckboxWidget): boolean {
+    return other.checked === this.checked && other.markerFrom === this.markerFrom && other.markerTo === this.markerTo;
+  }
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("span");
+    wrap.className = "ds-md-task-wrap";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "ds-md-task-box";
+    box.checked = this.checked;
+    box.setAttribute("aria-label", this.checked ? "已完成任务" : "未完成任务");
+    box.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    box.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = this.checked ? "[ ]" : "[x]";
+      if (this.markerTo <= view.state.doc.length) {
+        view.dispatch({ changes: { from: this.markerFrom, to: this.markerTo, insert: next } });
+      }
+    });
+    wrap.appendChild(box);
+    return wrap;
+  }
+  override ignoreEvent(event: Event): boolean {
+    return event.type === "mousedown" || event.type === "click";
+  }
+}
+
+/** Clean horizontal rule replacing `---` / `***` / `___` when the cursor is away. */
+class HorizontalRuleWidget extends WidgetType {
+  override eq(): boolean {
+    return true;
+  }
+  override toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = "ds-md-hr";
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+}
+
 const tableHighlightCleanup = new WeakMap<HTMLElement, () => void>();
 
 /** Rendered table widget: markdown-it + KaTeX; clicking a row puts the cursor on its source line (the table expands). */
@@ -318,15 +408,26 @@ export function buildBlockLivePreview(state: EditorState): { decos: DecorationSe
   return { decos: builder.finish(), hasUnfolded };
 }
 
+function leadingIndentCols(text: string): number {
+  let cols = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32) cols += 1;
+    else if (ch === 9) cols += 4;
+    else break;
+  }
+  return cols;
+}
+
 /**
  * Inline & line live-preview decorations restricted to `ranges` (`view.visibleRanges`).
  *
- * Heading `#` stability rule:
- *  - Keep `## ` hidden when clicking or drag-selecting heading text so H1–H4 lines never
- *    jump 30px right under the pointer or swallow left-edge selections.
- *  - Unfold `## ` only while typing an empty heading (`markEnd === line.to`), when a collapsed
- *    caret is strictly inside the `#` prefix itself, or when a range selection lies strictly
- *    inside `node.from..markEnd`.
+ * Covers Obsidian-style Live Preview typography:
+ *  - Headings (`H1`–`H4` line classes, calm `#` hiding on clicks & left-edge drags)
+ *  - Lists (nested geometric bullets, crisp ordered numbers, GFM task checkboxes,
+ *    exact CSS hanging indent so wrapped lines align with item text)
+ *  - Blockquotes (`>` left bar) and horizontal rules (`---`)
+ *  - Token-level inline marks (bold, italic, strike, inline code, links, images)
  */
 export function buildInlineLivePreview(
   state: EditorState,
@@ -338,6 +439,10 @@ export function buildInlineLivePreview(
   const nodeTouched = (node: { from: number; to: number }) => touched(sel, node.from, node.to);
   const items: Array<{ from: number; to: number; deco: Decoration }> = [];
   const headingLines = new Set<number>();
+  const listLines = new Set<number>();
+  const quoteLines = new Set<number>();
+  const hrLines = new Set<number>();
+  const skippedBlockLines = new Set<number>();
 
   for (const range of ranges) {
     const startLine = doc.lineAt(Math.max(0, range.from));
@@ -361,7 +466,12 @@ export function buildInlineLivePreview(
       enter(node) {
         const name = node.type.name;
         // Skip block widgets owned by `livePreviewField`.
-        if (name === "Table" || name === "FencedCode") return false;
+        if (name === "Table" || name === "FencedCode") {
+          const first = doc.lineAt(Math.max(rangeFrom, node.from)).number;
+          const last = doc.lineAt(Math.min(rangeTo, Math.max(node.from, node.to - 1))).number;
+          for (let ln = first; ln <= last; ln++) skippedBlockLines.add(ln);
+          return false;
+        }
         const headingMatch = /^(?:ATX|Setext)Heading([1-4])$/.exec(name);
         if (headingMatch) {
           const level = headingMatch[1]!;
@@ -373,6 +483,117 @@ export function buildInlineLivePreview(
               to: line.from,
               deco: Decoration.line({ attributes: { class: `ds-cm-h${level}`, "data-heading-level": `H${level}` } }),
             });
+          }
+          return true;
+        }
+        if (name === "Blockquote") {
+          const first = doc.lineAt(Math.max(rangeFrom, node.from)).number;
+          const last = doc.lineAt(Math.min(rangeTo, Math.max(node.from, node.to - 1))).number;
+          for (let ln = first; ln <= last; ln++) {
+            if (quoteLines.has(ln)) continue;
+            quoteLines.add(ln);
+            const line = doc.line(ln);
+            items.push({
+              from: line.from,
+              to: line.from,
+              deco: Decoration.line({ attributes: { class: "ds-cm-blockquote" } }),
+            });
+          }
+          return true;
+        }
+        if (name === "QuoteMark") {
+          const line = doc.lineAt(node.from);
+          const markEnd = node.to < line.to && doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+          const emptyQuote = markEnd >= line.to;
+          const editingPrefix = sel.empty
+            ? sel.head > node.from && sel.head < markEnd
+            : sel.from >= node.from && sel.to <= markEnd;
+          if (!emptyQuote && !editingPrefix && !inMath(node.from, markEnd)) {
+            items.push({ from: node.from, to: markEnd, deco: Decoration.replace({}) });
+          }
+          return false;
+        }
+        if (name === "HorizontalRule") {
+          const line = doc.lineAt(node.from);
+          if (!hrLines.has(line.number)) {
+            hrLines.add(line.number);
+            const overlaps = sel.from <= line.to && sel.to >= line.from;
+            if (!overlaps && line.to > line.from) {
+              items.push({
+                from: line.from,
+                to: line.to,
+                deco: Decoration.replace({ widget: new HorizontalRuleWidget() }),
+              });
+            }
+          }
+          return false;
+        }
+        if (name === "ListItem") {
+          const line = doc.lineAt(node.from);
+          if (!listLines.has(line.number)) {
+            const listMark = node.node.getChild("ListMark");
+            if (listMark && listMark.from >= line.from && listMark.to <= line.to) {
+              listLines.add(line.number);
+              // Count Lezer ListItem ancestors plus any leading indentation on the outermost
+              // ListItem (handles both 4-space CommonMark nesting and 2-space bullets under `1. `).
+              let ancestorDepth = 0;
+              let rootItem = node.node;
+              for (let p = node.node.parent; p; p = p.parent) {
+                if (p.type.name === "ListItem") {
+                  ancestorDepth += 1;
+                  rootItem = p;
+                }
+              }
+              const leadingText = doc.sliceString(line.from, listMark.from);
+              const rootLine = rootItem === node.node ? line : doc.lineAt(rootItem.from);
+              const rootMark = rootItem === node.node ? listMark : rootItem.getChild("ListMark");
+              const rootLeadingCols = rootMark && rootMark.from >= rootLine.from
+                ? leadingIndentCols(doc.sliceString(rootLine.from, rootMark.from))
+                : 0;
+              const depth = Math.min(6, ancestorDepth + Math.floor(rootLeadingCols / 2));
+
+              // Only replace leading indentation when it is purely whitespace (never strip `> ` in blockquotes).
+              const replaceFrom = /^\s*$/.test(leadingText) ? line.from : listMark.from;
+              const markerText = doc.sliceString(listMark.from, listMark.to);
+              const isOrdered = /^\d+[.)]$/.test(markerText);
+
+              // Detect GFM task checkbox (`- [ ] ` / `- [x] `) inside the item's first paragraph.
+              const taskNode = node.node.getChild("Task")?.getChild("TaskMarker") ?? null;
+              const hasTask = !isOrdered && taskNode !== null && taskNode.from >= listMark.to && taskNode.to <= line.to;
+              const baseEnd = hasTask ? taskNode!.to : listMark.to;
+              const markEnd = baseEnd < line.to && doc.sliceString(baseEnd, baseEnd + 1) === " " ? baseEnd + 1 : baseEnd;
+
+              const editingPrefix = sel.empty
+                ? sel.head > replaceFrom && sel.head < markEnd
+                : sel.from >= replaceFrom && sel.to <= markEnd;
+
+              if (!editingPrefix && !inMath(replaceFrom, markEnd)) {
+                const hangEm = hasTask
+                  ? 1.55
+                  : isOrdered
+                    ? (markerText.length <= 2 ? 1.75 : markerText.length === 3 ? 2.2 : 2.65)
+                    : 1.4;
+                const prevNonEmpty = line.number > 1 && doc.line(line.number - 1).text.trim().length > 0;
+                const isTopItem = depth === 0 && prevNonEmpty;
+                const cls = isTopItem ? "ds-cm-li ds-cm-li-top" : "ds-cm-li";
+                items.push({
+                  from: line.from,
+                  to: line.from,
+                  deco: Decoration.line({
+                    attributes: {
+                      class: cls,
+                      style: `--ds-li-depth: ${depth}; --ds-li-hang: ${hangEm}em;`,
+                    },
+                  }),
+                });
+                const widget = hasTask
+                  ? new TaskCheckboxWidget(/\[[xX]\]/.test(doc.sliceString(taskNode!.from, taskNode!.to)), taskNode!.from, taskNode!.to)
+                  : isOrdered
+                    ? new OrderedMarkWidget(markerText)
+                    : new BulletWidget(depth);
+                items.push({ from: replaceFrom, to: markEnd, deco: Decoration.replace({ widget }) });
+              }
+            }
           }
           return true;
         }
@@ -426,6 +647,35 @@ export function buildInlineLivePreview(
         return true;
       },
     });
+
+    // Fallback for ordered items (`2. …`, `3. …`) immediately following a 2-space sub-bullet
+    // without a blank line (CommonMark parses them as lazy paragraph continuations).
+    for (let ln = startLine.number; ln <= endLine.number; ln++) {
+      if (listLines.has(ln) || skippedBlockLines.has(ln) || headingLines.has(ln) || hrLines.has(ln)) continue;
+      const line = doc.line(ln);
+      const match = /^([ \t]*)(\d+[.)]) /.exec(line.text);
+      if (!match) continue;
+      const leading = match[1]!;
+      const markerText = match[2]!;
+      const replaceFrom = line.from;
+      const markEnd = line.from + leading.length + markerText.length + 1;
+      if (inMath(replaceFrom, markEnd)) continue;
+      const editingPrefix = sel.empty
+        ? sel.head > replaceFrom && sel.head < markEnd
+        : sel.from >= replaceFrom && sel.to <= markEnd;
+      if (editingPrefix) continue;
+      listLines.add(ln);
+      const depth = Math.min(6, Math.floor(leadingIndentCols(leading) / 2));
+      const hangEm = markerText.length <= 2 ? 1.75 : markerText.length === 3 ? 2.2 : 2.65;
+      const prevNonEmpty = ln > 1 && doc.line(ln - 1).text.trim().length > 0;
+      const cls = depth === 0 && prevNonEmpty ? "ds-cm-li ds-cm-li-top" : "ds-cm-li";
+      items.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ attributes: { class: cls, style: `--ds-li-depth: ${depth}; --ds-li-hang: ${hangEm}em;` } }),
+      });
+      items.push({ from: replaceFrom, to: markEnd, deco: Decoration.replace({ widget: new OrderedMarkWidget(markerText) }) });
+    }
   }
 
   items.sort((a, b) => a.from - b.from || a.deco.startSide - b.deco.startSide || a.to - b.to);
@@ -434,8 +684,9 @@ export function buildInlineLivePreview(
   let prevTo = -1;
   let prevSide = -Infinity;
   for (const item of items) {
-    // Deduplicate identical range entries if adjacent visible ranges share a boundary line.
-    if (item.from === prevFrom && item.to === prevTo && item.deco.startSide === prevSide) continue;
+    // Deduplicate identical range replacements across overlapping visible ranges while keeping
+    // distinct line decorations (e.g. blockquote + list on the same line) intact.
+    if (item.to > item.from && item.from === prevFrom && item.to === prevTo && item.deco.startSide === prevSide) continue;
     builder.add(item.from, item.to, item.deco);
     prevFrom = item.from;
     prevTo = item.to;

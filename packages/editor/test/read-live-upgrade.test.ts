@@ -195,6 +195,65 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
     expect(inlineViewport.size).toBe(1);
   });
 
+  it("renders nested lists with hanging-indent depth, geometric bullets, ordered marks, task boxes, blockquotes, and hr", () => {
+    const doc = [
+      "1. **Motivation:**",
+      "  - child bullet",
+      "    - grandchild bullet",
+      "2. **Benchmark:**",
+      "  - [x] completed task",
+      "> calm quote",
+      "",
+      "---",
+      "",
+    ].join("\n");
+    const state = EditorState.create({ doc, extensions: [markdownLivePreview()], selection: { anchor: doc.length } });
+    const decos: Array<{ from: number; to: number; deco: Deco }> = [];
+    buildLivePreview(state).between(0, doc.length, (from, to, deco) => void decos.push({ from, to, deco }));
+
+    const lineStyleAt = (lineNo: number) => {
+      const start = state.doc.line(lineNo).from;
+      return decos.find((d) => d.from === start && d.to === start && d.deco.spec.attributes?.class?.includes("ds-cm-li"));
+    };
+    const widgetAt = (lineNo: number) => {
+      const line = state.doc.line(lineNo);
+      return decos.find((d) => d.from >= line.from && d.to <= line.to && d.deco.spec.widget)?.deco.spec.widget as
+        | { constructor?: { name: string }; depth?: number; label?: string; checked?: boolean }
+        | undefined;
+    };
+
+    // Line 1: top-level ordered list (depth 0)
+    expect(lineStyleAt(1)?.deco.spec.attributes?.style).toContain("--ds-li-depth: 0");
+    expect(widgetAt(1)?.constructor?.name).toBe("OrderedMarkWidget");
+    expect(widgetAt(1)?.label).toBe("1.");
+
+    // Line 2: 2-space child bullet under `1.` → depth 1, hollow ring bullet
+    expect(lineStyleAt(2)?.deco.spec.attributes?.style).toContain("--ds-li-depth: 1");
+    expect(widgetAt(2)?.constructor?.name).toBe("BulletWidget");
+    expect(widgetAt(2)?.depth).toBe(1);
+
+    // Line 3: 4-space grandchild bullet → depth 2, square bullet
+    expect(lineStyleAt(3)?.deco.spec.attributes?.style).toContain("--ds-li-depth: 2");
+    expect(widgetAt(3)?.constructor?.name).toBe("BulletWidget");
+    expect(widgetAt(3)?.depth).toBe(2);
+
+    // Line 4: second top-level ordered item gets top breathing room class
+    expect(lineStyleAt(4)?.deco.spec.attributes?.class).toContain("ds-cm-li-top");
+    expect(widgetAt(4)?.label).toBe("2.");
+
+    // Line 5: GFM task checkbox
+    expect(widgetAt(5)?.constructor?.name).toBe("TaskCheckboxWidget");
+    expect(widgetAt(5)?.checked).toBe(true);
+
+    // Line 6: blockquote line class + hidden `> `
+    const qStart = state.doc.line(6).from;
+    expect(decos.some((d) => d.from === qStart && d.to === qStart && d.deco.spec.attributes?.class === "ds-cm-blockquote")).toBe(true);
+    expect(decos.some((d) => d.from === qStart && d.to === qStart + 2 && d.deco.spec.widget === undefined)).toBe(true);
+
+    // Line 8: horizontal rule widget
+    expect(widgetAt(8)?.constructor?.name).toBe("HorizontalRuleWidget");
+  });
+
   it("unfold state is a pure function of the state (no ViewPlugin provides block widgets)", () => {
     expect(typeof buildLivePreview).toBe("function");
     const a = buildLivePreview(make(0));
