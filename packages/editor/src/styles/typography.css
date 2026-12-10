@@ -79,6 +79,8 @@
 .ds-studio .cm-line.ds-cm-h2 { font-size: 1.32em; line-height: 1.36; padding-top: 0.56em; padding-bottom: 0.14em; }
 .ds-studio .cm-line.ds-cm-h3 { font-size: 1.15em; line-height: 1.4; padding-top: 0.44em; padding-bottom: 0.1em; }
 .ds-studio .cm-line.ds-cm-h4 { font-size: 1.04em; line-height: 1.45; padding-top: 0.32em; padding-bottom: 0.06em; }
+.ds-studio .cm-line.ds-cm-h5 { font-size: 1em; line-height: 1.5; padding-top: 0.24em; padding-bottom: 0.04em; }
+.ds-studio .cm-line.ds-cm-h6 { font-size: 0.95em; line-height: 1.5; padding-top: 0.2em; padding-bottom: 0.04em; color: var(--dsw-alias-label-secondary, #57606a); }
 .ds-studio .cm-line.ds-cm-h1:first-child,
 .ds-studio .cm-line.ds-cm-h2:first-child { padding-top: 0.12em; }
 .ds-studio .cm-line[data-heading-level] { position: relative; }
@@ -142,6 +144,11 @@
 }
 .ds-studio .cm-editor .cm-line.ds-cm-li.ds-cm-li-top {
   padding-top: 8px;
+}
+/* `text-indent` inherits into `inline-block` / `inline-flex` descendants (such as inline KaTeX
+   `.ds-math-inline`, pills, checkboxes), shifting them left over preceding text unless reset. */
+.ds-studio .cm-editor .cm-line.ds-cm-li * {
+  text-indent: 0;
 }
 .ds-studio .ds-md-bullet {
   display: inline-flex;
@@ -274,7 +281,7 @@
 
 /* ---------- Math & diagrams ---------- */
 .ds-math { cursor: default; }
-.ds-math-inline { display: inline-block; max-width: 100%; }
+.ds-math-inline { display: inline-block; max-width: 100%; text-indent: 0; }
 .ds-math-display {
   margin: 0.9em auto;
   padding: 0.4em 0.8em;
@@ -297,7 +304,17 @@
 .ds-mermaid svg { max-width: 100%; height: auto; }
 .ds-mermaid-loading { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 0.85em; padding: 12px; }
 .ds-mermaid-error { color: var(--ds-danger); font-size: 0.85em; white-space: pre-wrap; }
-.ds-image-wrap { display: block; margin: 0.55em 0; }
+/* CM6 measures `.cm-content` children via `getBoundingClientRect().height`, which excludes CSS
+   vertical margins. Keep vertical margins strictly 0 inside `.cm-content` (use padding instead)
+   so `posAtCoords` / drag-selection never drifts downward below math, tables, mermaid, or images. */
+.ds-studio .cm-content > .ds-math-display {
+  margin: 0;
+  padding: 0.55em 0.8em;
+}
+.ds-studio .cm-content > .ds-mermaid {
+  margin: 0;
+}
+.ds-image-wrap { display: block; margin: 0; padding: 0.55em 0; }
 .ds-image {
   max-width: 100%;
   border-radius: var(--dsw-radius-sm, 8px);
@@ -980,7 +997,8 @@ select.ds-toolbar-file,
 .ds-toolbar { background: var(--dsw-alias-bg-base, Canvas); }
 
 /* ---------- Live (editor) tables ---------- */
-.ds-live-table-wrap { margin: 0.8em 0; overflow-x: auto; }
+/* Zero vertical margin: CM6 `heightMap` measures border-box height only. */
+.ds-live-table-wrap { margin: 0; padding: 0.65em 0; overflow-x: auto; }
 .ds-live-table-wrap table,
 .ds-live-table { border-collapse: collapse; margin: 0; font-size: 0.95em; font-family: var(--dsw-font-family, sans-serif); width: auto; }
 .ds-live-table th,

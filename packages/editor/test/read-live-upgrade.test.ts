@@ -293,3 +293,31 @@ describe("rail overlay decision uses the OUTER body width", () => {
     expect(isRailOverlay(780)).toBe(false);
   });
 });
+
+describe("CM6 heightMap & hanging-indent CSS invariants", () => {
+  it("keeps vertical margins at 0 on CM6 block widgets and resets text-indent on inline-block descendants inside lists", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(import.meta.dirname, "../src/styles/typography.css"), "utf8");
+    // Block widgets directly inside `.cm-content` must have margin: 0 so CM6 heightMap never drifts downward
+    expect(css).toMatch(/\.ds-studio\s+\.cm-content\s*>\s*\.ds-math-display\s*\{[^}]*margin:\s*0;/);
+    expect(css).toMatch(/\.ds-studio\s+\.cm-content\s*>\s*\.ds-mermaid\s*\{[^}]*margin:\s*0;/);
+    expect(css).toMatch(/\.ds-live-table-wrap\s*\{[^}]*margin:\s*0;/);
+    expect(css).toMatch(/\.ds-image-wrap\s*\{[^}]*margin:\s*0;/);
+    // Negative hanging text-indent on `.cm-line.ds-cm-li` must not cascade into inline KaTeX / widgets
+    expect(css).toMatch(/\.ds-studio\s+\.cm-editor\s+\.cm-line\.ds-cm-li\s+\*\s*\{[^}]*text-indent:\s*0;/);
+    expect(css).toMatch(/\.ds-math-inline\s*\{[^}]*text-indent:\s*0;/);
+  });
+
+  it("decorates H1 through H6 heading lines", () => {
+    const doc = "# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6\nbody\n";
+    const state = EditorState.create({ doc, extensions: [markdownLivePreview()], selection: { anchor: doc.length } });
+    const set = buildInlineLivePreview(state, [{ from: 0, to: state.doc.length }]);
+    const decos: Array<{ from: number; to: number; deco: Decoration }> = [];
+    set.between(0, state.doc.length, (from, to, deco) => { decos.push({ from, to, deco }); });
+    for (let lvl = 1; lvl <= 6; lvl++) {
+      const line = state.doc.line(lvl);
+      expect(decos.some((d) => d.from === line.from && d.to === line.from && d.deco.spec.attributes?.class === `ds-cm-h${lvl}`)).toBe(true);
+    }
+  });
+});

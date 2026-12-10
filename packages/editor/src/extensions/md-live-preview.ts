@@ -110,9 +110,13 @@ class ImageWidget extends WidgetType {
     img.title = this.alt || this.rawSrc;
     img.className = "ds-image";
     img.loading = "lazy";
+    img.addEventListener("load", () => {
+      EditorView.findFromDOM(wrap)?.requestMeasure();
+    });
     img.addEventListener("error", () => {
       wrap.textContent = `图片无法加载：${this.alt || this.rawSrc}`;
       wrap.classList.add("ds-image-broken");
+      EditorView.findFromDOM(wrap)?.requestMeasure();
     });
     wrap.appendChild(img);
     return wrap;
@@ -472,7 +476,7 @@ export function buildInlineLivePreview(
           for (let ln = first; ln <= last; ln++) skippedBlockLines.add(ln);
           return false;
         }
-        const headingMatch = /^(?:ATX|Setext)Heading([1-4])$/.exec(name);
+        const headingMatch = /^(?:ATX|Setext)Heading([1-6])$/.exec(name);
         if (headingMatch) {
           const level = headingMatch[1]!;
           const line = doc.lineAt(node.from);

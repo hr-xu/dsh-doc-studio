@@ -141,8 +141,8 @@ export class MergeDiffController {
         ".cm-deletedChunk": {
           position: "relative",
           zIndex: "3",
-          padding: "5px 8px 6px 10px",
-          margin: "8px 0 0",
+          padding: "7px 8px 6px 10px",
+          margin: "0",
           borderLeft: "2.5px solid color-mix(in srgb, var(--ds-danger, #dc2626) 52%, transparent)",
           borderRadius: "6px 6px 0 0",
           backgroundColor: "color-mix(in srgb, var(--ds-danger, #dc2626) 6%, transparent)",
@@ -164,8 +164,8 @@ export class MergeDiffController {
           userSelect: "none",
         },
         ".cm-deletedChunk:has(> .cm-chunkButtons:only-child)": {
-          padding: "2px 0 0",
-          margin: "4px 0 2px",
+          padding: "4px 0 2px",
+          margin: "0",
           backgroundColor: "transparent",
           borderLeftColor: "transparent",
         },
