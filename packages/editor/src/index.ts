@@ -41,6 +41,19 @@ export { InlineEditSession, cmdKKeymap, cmdKHandlers, contextWindows, CMD_K_USER
 export type { InlineRun, InlineSessionPhase, InlineEditSessionSnapshot, InlineEditSessionDeps, CmdKHandlers } from "./extensions/cmd-k.js";
 export { CommentRail } from "./components/CommentRail.js";
 export type { CommentRailProps } from "./components/CommentRail.js";
+export { HistoryPanel } from "./components/HistoryPanel.js";
+export type { HistoryPanelProps } from "./components/HistoryPanel.js";
+export type {
+  SnapshotReason,
+  SnapshotEntry,
+  MilestoneGroup,
+  HistorySnapshotPayload,
+  HistoryRestoreInput,
+  HistoryRestoreResult,
+  HistoryExportResult,
+  FileRevealInput,
+  FileRevealResult,
+} from "./types.js";
 export { isAgentHandledThread, sortThreadsForDisplay, partitionThreads, visibleEditorThreads, previousRoundThreadIds, normalizeWheelDeltaY } from "./thread-state.js";
 export type { PartitionedThreads } from "./thread-state.js";
 export { CmdKPanel } from "./components/CmdKPanel.js";

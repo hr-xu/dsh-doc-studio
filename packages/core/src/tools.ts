@@ -87,6 +87,18 @@ const AddArgs = z.object({
   author: z.string().optional(),
   role: z.enum(["human", "agent"]).default("agent"),
 });
+const HistoryListArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().min(1),
+  limit: z.number().int().positive().max(200).default(30),
+  milestonesOnly: z.boolean().default(false),
+});
+const HistoryReadArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().min(1),
+  snapshotId: z.string().min(1),
+  diffWithCurrent: z.boolean().default(true),
+});
 
 const threadOutput = object(
   {
@@ -330,6 +342,113 @@ export function createCommentTools(service: CommentService): DocTool[] {
           thread: threadView(result.thread as unknown as Record<string, unknown>, false),
           storageMode: (await service.loadDoc(a.workdir, a.file)).storageMode,
           ...(result.updatedDocText ? { updatedDocText: result.updatedDocText } : {}),
+        };
+      },
+    },
+    {
+      name: "doc_history_list",
+      description:
+        "Read-only: list saved local version snapshots and milestones of a document (newest first), including timestamp, reason, added/removed line counts, and milestone labels.",
+      parameters: object(
+        {
+          file: str("Workspace-relative document path."),
+          limit: optInt("Maximum snapshots to return (default 30, max 200)."),
+          milestonesOnly: optBool("If true, return only pinned milestones."),
+          workdir: workdir(),
+        },
+        ["file"],
+        "List version history snapshots of a document.",
+      ),
+      outputSchema: object(
+        {
+          file: str("Workspace-relative document path."),
+          snapshots: {
+            type: "array",
+            description: "Snapshots newest-first.",
+            items: object(
+              {
+                id: str("Snapshot id."),
+                reason: str("Capture reason (initial, pre_external, external, sync_resolved, ai_edit, manual, pre_restore, milestone)."),
+                createdAt: str("ISO-8601 timestamp."),
+                lines: optInt("Line count of the snapshot."),
+                addedLines: optInt("Lines added compared to previous snapshot."),
+                removedLines: optInt("Lines removed compared to previous snapshot."),
+                pinned: optBool("True if pinned as a permanent milestone."),
+                label: optStr("Optional milestone label."),
+                groupId: optStr("Optional project-level milestone group id."),
+              },
+              ["id", "reason", "createdAt"],
+              "Snapshot summary.",
+            ),
+          },
+        },
+        ["file", "snapshots"],
+        "Version history listing.",
+      ),
+      async execute(args) {
+        const a = parse(HistoryListArgs, args);
+        if (!service.history) return { file: a.file, snapshots: [] };
+        const res = await service.history.listSnapshots(a.workdir, a.file, {
+          limit: a.limit,
+          milestonesOnly: a.milestonesOnly,
+        });
+        return {
+          file: res.file,
+          snapshots: res.snapshots.map((s) => ({
+            id: s.id,
+            reason: s.reason,
+            createdAt: s.createdAt,
+            lines: s.lines,
+            addedLines: s.addedLines,
+            removedLines: s.removedLines,
+            ...(s.pinned ? { pinned: true } : {}),
+            ...(s.label ? { label: s.label } : {}),
+            ...(s.groupId ? { groupId: s.groupId } : {}),
+          })),
+        };
+      },
+    },
+    {
+      name: "doc_history_read",
+      description:
+        "Read-only: inspect a historical snapshot by id and optionally get a unified diff against the current document on disk. Never modifies the file.",
+      parameters: object(
+        {
+          file: str("Workspace-relative document path."),
+          snapshotId: str("Snapshot id from doc_history_list."),
+          diffWithCurrent: optBool("Include unified diff from the snapshot to the current file on disk (default true)."),
+          workdir: workdir(),
+        },
+        ["file", "snapshotId"],
+        "Read a historical snapshot.",
+      ),
+      outputSchema: object(
+        {
+          file: str("Workspace-relative document path."),
+          snapshotId: str("Snapshot id."),
+          reason: str("Capture reason."),
+          createdAt: str("ISO-8601 timestamp."),
+          label: optStr("Optional milestone label."),
+          content: str("Full text of the historical snapshot."),
+          unifiedDiff: optStr("Unified diff from snapshot to current disk content."),
+        },
+        ["file", "snapshotId", "reason", "createdAt", "content"],
+        "Historical snapshot detail.",
+      ),
+      async execute(args) {
+        const a = parse(HistoryReadArgs, args);
+        if (!service.history) throw new ToolInputError("history service is disabled");
+        const snap = await service.history.getSnapshot(a.workdir, a.file, a.snapshotId, {
+          diffWithCurrent: a.diffWithCurrent,
+        });
+        return {
+          file: snap.entry.file,
+          snapshotId: snap.entry.id,
+          reason: snap.entry.reason,
+          createdAt: snap.entry.createdAt,
+          ...(snap.entry.label ? { label: snap.entry.label } : {}),
+          content: snap.content,
+          ...(snap.unifiedDiff !== undefined ? { unifiedDiff: snap.unifiedDiff } : {}),
         };
       },
     },

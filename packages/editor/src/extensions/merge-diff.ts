@@ -23,6 +23,8 @@ import {
   uncollapseUnchanged,
 } from "@codemirror/merge";
 
+export type MergeDiffMode = "external" | "history";
+
 export interface ResolveProgress {
   /** Current working text (`view.state.doc`). */
   content: string;
@@ -32,6 +34,8 @@ export interface ResolveProgress {
   remainingChunks: number;
   /** What the human just did. */
   kind: "accept" | "reject" | "reject-all" | "accept-all";
+  /** Which review mode owns this decision. */
+  mode: MergeDiffMode;
 }
 
 export interface MergeDiffOptions {
@@ -48,6 +52,7 @@ export function remainingChunks(state: EditorState): number {
 /** Mount/unmount unifiedMergeView on one editor without remounting it. */
 export class MergeDiffController {
   private active = false;
+  private mode: MergeDiffMode = "external";
   private lastDoc: string;
   private lastOriginal: string;
   private suppress = false;
@@ -86,17 +91,21 @@ export class MergeDiffController {
       this.lastDoc = doc;
       this.lastOriginal = original;
       if (!changed) {
-        if (remaining === 0 && this.active) this.exit();
+        if (remaining === 0 && this.active && this.mode === "external") this.exit();
         return;
       }
       const kind: ResolveProgress["kind"] = all ? (accepted ? "accept-all" : "reject-all") : accepted ? "accept" : "reject";
-      this.options.onProgress?.({ content: doc, baselineContent: original, remainingChunks: remaining, kind });
-      if (remaining === 0) this.exit();
+      this.options.onProgress?.({ content: doc, baselineContent: original, remainingChunks: remaining, kind, mode: this.mode });
+      if (remaining === 0 && this.mode === "external") this.exit();
     }
   }
 
   get isActive(): boolean {
     return this.active;
+  }
+
+  get currentMode(): MergeDiffMode {
+    return this.mode;
   }
 
   get remaining(): number {
@@ -119,8 +128,13 @@ export class MergeDiffController {
           btn.type = "button";
           btn.dataset.mergeAction = type;
           btn.className = `ds-chunk-btn ds-chunk-${type}`;
-          btn.textContent = type === "accept" ? "✓ 接受" : "✕ 放弃";
-          btn.title = type === "accept" ? "接受此处修改" : "放弃此处修改并恢复原文";
+          if (this.mode === "history") {
+            btn.textContent = type === "reject" ? "↩ 恢复此块" : "保留当前";
+            btn.title = type === "reject" ? "将此处恢复为历史版本内容（暂存，点顶部「应用恢复」落盘）" : "保留当前版本的修改";
+          } else {
+            btn.textContent = type === "accept" ? "✓ 接受" : "✕ 放弃";
+            btn.title = type === "accept" ? "接受此处修改" : "放弃此处修改并恢复原文";
+          }
           btn.addEventListener("mousedown", (event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -148,7 +162,7 @@ export class MergeDiffController {
           backgroundColor: "color-mix(in srgb, var(--ds-danger, #dc2626) 6%, transparent)",
         },
         ".cm-deletedChunk:has(.cm-deletedLine)::before": {
-          content: '"原文"',
+          content: this.mode === "history" ? '"历史版本"' : '"原文"',
           position: "absolute",
           top: "7px",
           left: "10px",
@@ -263,9 +277,10 @@ export class MergeDiffController {
     ];
   }
 
-  /** Enter review mode: `original` = approved baseline, current doc = disk text. */
-  enter(original: string): void {
+  /** Enter review mode: `original` = baseline (or historical snapshot), current doc = working text. */
+  enter(original: string, options: { mode?: MergeDiffMode } = {}): void {
     this.suppress = true;
+    this.mode = options.mode ?? "external";
     this.lastOriginal = original;
     this.lastDoc = this.view.state.doc.toString();
     this.view.dispatch({ effects: this.compartment.reconfigure(this.mergeExtension()) });
@@ -278,6 +293,7 @@ export class MergeDiffController {
   exit(): void {
     if (!this.active && this.compartment.get(this.view.state) === undefined) return;
     this.suppress = true;
+    this.mode = "external";
     this.lastOriginal = this.view.state.doc.toString();
     this.view.dispatch({ effects: this.compartment.reconfigure([]) });
     this.suppress = false;
@@ -369,8 +385,8 @@ export class MergeDiffController {
   private report(kind: ResolveProgress["kind"]): void {
     const state = this.view.state;
     const remaining = remainingChunks(state);
-    this.options.onProgress?.({ content: state.doc.toString(), baselineContent: getOriginalDoc(state).toString(), remainingChunks: remaining, kind });
-    if (remaining === 0) this.exit();
+    this.options.onProgress?.({ content: state.doc.toString(), baselineContent: getOriginalDoc(state).toString(), remainingChunks: remaining, kind, mode: this.mode });
+    if (remaining === 0 && this.mode === "external") this.exit();
   }
 }
 

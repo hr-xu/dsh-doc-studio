@@ -125,6 +125,8 @@ export class DocSyncEngine {
   private readonly bufferCapacity: number;
   /** Replaces the raw sidecar notification with an enriched one (set by CommentService). */
   private sidecarHandler: ((workdir: string, rel: string) => void) | null = null;
+  /** Fired on external disk changes before diskShadowText is overwritten (used by HistoryService). */
+  private externalChangeHandler: ((workdir: string, rel: string, previousText: string, nextText: string) => void | Promise<void>) | null = null;
 
   constructor(options: SyncEngineOptions = {}) {
     this.debounceMs = options.debounceMs ?? 180;
@@ -246,15 +248,28 @@ export class DocSyncEngine {
     this.sidecarHandler = fn;
   }
 
+  /** Hook fired when an external process modifies a watched file on disk (before updating shadow). */
+  setExternalChangeHandler(fn: ((workdir: string, rel: string, previousText: string, nextText: string) => void | Promise<void>) | null): void {
+    this.externalChangeHandler = fn;
+  }
+
   /** Watch `<workdir>/.ds-comments` so external stdio MCP writes surface as `comments` events. */
   async watchComments(workdir: string): Promise<void> {
     const dir = join(workdir, SIDECAR_DIR);
     if (this.commentWatchers.has(dir)) return;
-    const watcher = chokidar.watch(dir, { ignoreInitial: true, depth: 10, awaitWriteFinish: { stabilityThreshold: 50, pollInterval: 20 } });
+    const watcher = chokidar.watch(dir, {
+      ignoreInitial: true,
+      depth: 10,
+      ignored: (p) => {
+        const posix = toPosix(p);
+        return posix.endsWith("/.history") || posix.includes("/.history/");
+      },
+      awaitWriteFinish: { stabilityThreshold: 50, pollInterval: 20 },
+    });
     const onChange = (path: string) => {
       if (!path.endsWith(".json")) return;
       const rel = toPosix(path.slice(dir.length + 1)).replace(/\.json$/, "");
-      if (!rel || rel.startsWith("..")) return;
+      if (!rel || rel.startsWith("..") || rel === ".history" || rel.startsWith(".history/")) return;
       if (this.sidecarHandler) this.sidecarHandler(workdir, rel);
       else this.publishComments(workdir, rel, "sidecar");
     };
@@ -339,6 +354,10 @@ export class DocSyncEngine {
       return this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, 0);
     }
     // Step 6 — external change.
+    const prevShadow = s.diskShadowText;
+    if (this.externalChangeHandler && prevShadow !== diskText) {
+      await Promise.resolve(this.externalChangeHandler(s.workdir, s.relFile, prevShadow, diskText)).catch(() => {});
+    }
     if (!s.editorDirty || s.localDraftText === undefined) {
       s.diskShadowText = diskText;
       s.diskShadowHash = diskHash;

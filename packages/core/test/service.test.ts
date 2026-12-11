@@ -294,7 +294,7 @@ describe("tools", () => {
     const service = new CommentService({ defaultWorkdir: root });
     const tools = createCommentTools(service);
     validateTools(tools);
-    expect(tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add"]);
+    expect(tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add", "doc_history_list", "doc_history_read"]);
     expect(() => assertFlatSchema({ type: "object", properties: { a: { anyOf: [] } } })).toThrow(/anyOf/);
     for (const tool of tools) expect(() => assertFlatSchema(toDshTool(tool).output.schema)).not.toThrow();
 

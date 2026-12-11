@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { API_PREFIX, type CommentService, PathError, ServiceError } from "@dsh-doc-studio/core";
 import type { InlineEditRequest } from "./llm-bridge.js";
 import { buildTexRoutes, createTexRuntime, type TexRouteRuntime } from "./tex-routes.js";
+import { buildHistoryRoutes, type RevealExecutor } from "./history-routes.js";
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -92,6 +93,8 @@ export interface RouteOptions {
   inlineModels?: () => Promise<unknown>;
   /** Shared LaTeX compile + SyncTeX runtime (created automatically when omitted). */
   tex?: TexRouteRuntime;
+  /** Optional override for `/file/reveal` OS launcher (primarily for tests). */
+  revealExecutor?: RevealExecutor;
 }
 
 
@@ -304,6 +307,7 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
       });
     } },
     ...buildTexRoutes(service, texRuntime),
+    ...buildHistoryRoutes(service, texRuntime, { revealExecutor: options.revealExecutor }),
   ];
 }
 

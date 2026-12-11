@@ -124,6 +124,25 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     texInverseSync: (input) => post("tex/synctex/inverse", input),
     texProjectAnnotations: (workdir, file, rootFile) =>
       post("tex/project-annotations", { workdir, file, ...(rootFile ? { rootFile } : {}) }),
+    historyList: (workdir, file, options) =>
+      get(`history/list?${q({
+        workdir,
+        file,
+        ...(options?.limit ? { limit: String(options.limit) } : {}),
+        ...(options?.milestonesOnly ? { milestonesOnly: "true" } : {}),
+      })}`),
+    historySnapshot: (workdir, file, snapshotId, options) =>
+      get(`history/snapshot?${q({
+        workdir,
+        file,
+        snapshotId,
+        ...(options?.diffWithCurrent ? { diffWithCurrent: "true" } : {}),
+      })}`),
+    historyCreateMilestone: (input) => post("history/milestone", input),
+    historyUpdate: (input) => post("history/update", input),
+    historyRestore: (input) => post("history/restore", input),
+    historyExport: (input) => post("history/export", input),
+    revealFile: (input) => post("file/reveal", input),
     async listInlineModels() {
       const catalog = await get<{ default: { backend: string; provider?: string; model: string; label: string } | null; models: InlineModelsResult['models']; unavailable?: Array<{ provider: string }> }>("inline-models");
       const selected = catalog.default;
@@ -254,6 +273,39 @@ export type MockDocStudioAdapter = DocStudioAdapter & MockAdapterExtras;
 export function createMockAdapter(store: MockStore = createMockStore(), latencyMs = 120): MockDocStudioAdapter {
   const wait = () => new Promise<void>((resolve) => setTimeout(resolve, latencyMs));
   const mockPdfCache = new Map<string, { url: string; version: string; lineRects: Map<number, { x: number; y: number; w: number; h: number }> }>();
+  const mockHistory = new Map<string, Array<{ entry: import("./types.js").SnapshotEntry; content: string }>>();
+  const recordMockSnap = (
+    file: string,
+    content: string,
+    reason: import("./types.js").SnapshotReason,
+    extra: { pinned?: boolean; label?: string; force?: boolean } = {},
+  ) => {
+    let list = mockHistory.get(file);
+    if (!list) {
+      list = [];
+      mockHistory.set(file, list);
+    }
+    const prev = list[list.length - 1];
+    const hash = hashOf(content).replace("fnv1a32:", "").padEnd(64, "0");
+    if (!extra.force && prev && prev.entry.contentHash === hash) return prev.entry;
+    const prevLines = prev ? prev.content.split("\n") : [];
+    const nextLines = content.split("\n");
+    const entry: import("./types.js").SnapshotEntry = {
+      id: nextId("snap"),
+      file,
+      contentHash: hash,
+      bytes: content.length,
+      lines: nextLines.length,
+      addedLines: Math.max(0, nextLines.length - prevLines.length + (prev ? 1 : 0)),
+      removedLines: Math.max(0, prevLines.length - nextLines.length + (prev ? 1 : 0)),
+      reason,
+      createdAt: now(),
+      ...(extra.pinned || reason === "milestone" ? { pinned: true } : {}),
+      ...(extra.label ? { label: extra.label } : {}),
+    };
+    list.push({ entry, content });
+    return entry;
+  };
   const doc = (file: string) => {
     const entry = store.docs.get(file);
     if (!entry) throw new HttpError(404, `no such document: ${file}`);
@@ -369,11 +421,23 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
         s.baseline = entry.content;
         s.disk = entry.content;
       }
-      return { file, content: s.disk, storageMode: entry.storageMode, threads: structuredClone(threadsOf(file)), marks: structuredClone(resolveMarks(file, s.disk)), baselineHash: hashOf(s.baseline) };
+      recordMockSnap(file, s.disk, "initial");
+      const mockAbs = `${workdir.replace(/\/$/, "")}/${file}`;
+      return {
+        file,
+        absPath: mockAbs,
+        fileUrl: `file://${encodeURI(mockAbs)}`,
+        content: s.disk,
+        storageMode: entry.storageMode,
+        threads: structuredClone(threadsOf(file)),
+        marks: structuredClone(resolveMarks(file, s.disk)),
+        baselineHash: hashOf(s.baseline),
+      };
     },
     async saveDoc(workdir, file, content) {
       await wait();
       const entry = doc(file);
+      recordMockSnap(file, entry.content, "initial");
       entry.content = content;
       entry.hash += 1;
       const s = syncEntry(file);
@@ -381,6 +445,7 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       s.disk = content;
       s.editorDirty = false;
       s.draft = undefined;
+      recordMockSnap(file, content, "manual");
       emit({ type: "sync", seq: 0, workdir, state: snapshot(file) });
       return { ok: true, baselineHash: hashOf(content) };
     },
@@ -701,6 +766,66 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       const marks = files.flatMap((f) => structuredClone(resolveMarks(f, sync.get(f)?.disk ?? doc(f).content)));
       return { rootFile: root, projectFiles: files, threads, marks, seq: 0 };
     },
+    async historyList(_workdir, file, options) {
+      await wait();
+      const all = (mockHistory.get(file) ?? []).map((x) => structuredClone(x.entry)).reverse();
+      const filtered = options?.milestonesOnly ? all.filter((e) => e.pinned) : all;
+      return { file, snapshots: options?.limit ? filtered.slice(0, options.limit) : filtered };
+    },
+    async historySnapshot(_workdir, file, snapshotId) {
+      await wait();
+      const found = (mockHistory.get(file) ?? []).find((x) => x.entry.id === snapshotId);
+      if (!found) throw new HttpError(404, `snapshot not found: ${snapshotId}`);
+      return { entry: structuredClone(found.entry), content: found.content };
+    },
+    async historyCreateMilestone(input) {
+      await wait();
+      const entry = recordMockSnap(input.file, doc(input.file).content, "milestone", { pinned: true, label: input.label, force: true });
+      return { entry: structuredClone(entry) };
+    },
+    async historyUpdate(input) {
+      await wait();
+      const found = (mockHistory.get(input.file) ?? []).find((x) => x.entry.id === input.snapshotId);
+      if (!found) throw new HttpError(404, `snapshot not found: ${input.snapshotId}`);
+      if (input.pinned !== undefined) found.entry.pinned = input.pinned || undefined;
+      if (input.label === null) delete found.entry.label;
+      else if (typeof input.label === "string") found.entry.label = input.label.trim() || undefined;
+      return { entry: structuredClone(found.entry) };
+    },
+    async historyRestore(input) {
+      await wait();
+      const entry = doc(input.file);
+      const found = input.snapshotId ? (mockHistory.get(input.file) ?? []).find((x) => x.entry.id === input.snapshotId) : undefined;
+      const nextContent = input.content ?? found?.content;
+      if (nextContent === undefined) throw new HttpError(404, "snapshot not found");
+      const pre = recordMockSnap(input.file, entry.content, "pre_restore");
+      entry.content = nextContent;
+      const s = syncEntry(input.file);
+      s.baseline = nextContent;
+      s.disk = nextContent;
+      s.editorDirty = false;
+      s.draft = undefined;
+      return {
+        ok: true,
+        file: input.file,
+        content: nextContent,
+        baselineHash: hashOf(nextContent),
+        preRestoreSnapshotId: pre.id,
+        restoredFiles: [input.file],
+      };
+    },
+    async historyExport(input) {
+      await wait();
+      const found = (mockHistory.get(input.file) ?? []).find((x) => x.entry.id === input.snapshotId);
+      if (!found) throw new HttpError(404, "snapshot not found");
+      const exportedFile = input.file.replace(/(\.[^.]+)$/, ".backup$1");
+      store.docs.set(exportedFile, { content: found.content, storageMode: "sidecar", hash: 1 });
+      return { ok: true, file: input.file, exportedFile, snapshotId: input.snapshotId };
+    },
+    async revealFile(input) {
+      await wait();
+      throw new HttpError(501, `离线演示模式下不可调用系统文件管理器（${input.file}），请在桌面版 DSH 中使用。`);
+    },
   };
 
   return Object.assign(adapter, {
@@ -708,8 +833,10 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
     sync,
     simulateExternalChange(file: string, transform: (disk: string) => string, reply?: { threadId: string; body: string; author?: string }) {
       const s = syncEntry(file);
+      recordMockSnap(file, s.disk, "pre_external");
       s.disk = transform(s.disk);
       doc(file).content = s.disk;
+      recordMockSnap(file, s.disk, "external");
       emit({ type: "sync", seq: 0, workdir: "mock", state: snapshot(file) });
       if (reply) {
         const thread = store.threads.find((t) => t.id === reply.threadId);

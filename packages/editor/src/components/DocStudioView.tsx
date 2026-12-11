@@ -35,9 +35,12 @@ import type {
   TexEngineChoice,
   TexForwardSyncHit,
   PdfRect,
+  SnapshotEntry,
+  MilestoneGroup,
 } from "../types.js";
 import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type Mark, type MarkKind } from "../types.js";
 import { CommentRail } from "./CommentRail.js";
+import { HistoryPanel } from "./HistoryPanel.js";
 import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
 import { PdfReviewView, type PdfRegionPayload, type PdfSelectionPayload } from "./PdfReviewView.js";
@@ -103,6 +106,17 @@ export function MoreIcon() {
       <circle cx="3.5" cy="8" r="1.3" />
       <circle cx="8" cy="8" r="1.3" />
       <circle cx="12.5" cy="8" r="1.3" />
+    </svg>
+  );
+}
+
+/** Linear clock-history icon (inherits currentColor). */
+export function HistoryIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.6 8a5.4 5.4 0 1 0 1.4-3.6L2.4 6" />
+      <path d="M2.4 3.4V6h2.6" />
+      <path d="M8 5v3.2l2.1 1.3" />
     </svg>
   );
 }
@@ -195,6 +209,41 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [baselineHash, setBaselineHash] = useState("");
+  const [docMeta, setDocMeta] = useState<{ absPath?: string; fileUrl?: string }>({});
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef(0);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
+  }, []);
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
+
+  // ---- Built-in local version history state ----
+  type HistoryCompareState = {
+    snapshot: SnapshotEntry;
+    snapshotContent: string;
+    currentContent: string;
+    stagedContent: string;
+    pickedCount: number;
+    remaining: number;
+    group?: MilestoneGroup;
+    prevMode: ViewMode;
+    prevTexView: TexViewMode;
+  };
+  const historySupported = typeof adapter.historyList === "function" && typeof adapter.historySnapshot === "function";
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historyOpenRef = useRef(false);
+  historyOpenRef.current = historyOpen;
+  const [historySnapshots, setHistorySnapshots] = useState<SnapshotEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyCompare, setHistoryCompare] = useState<HistoryCompareState | null>(null);
+  const historyCompareRef = useRef<HistoryCompareState | null>(null);
+  historyCompareRef.current = historyCompare;
+  const onResolveProgressRef = useRef<(progress: ResolveProgress) => Promise<void>>(async () => {});
+  const loadHistoryRef = useRef<() => Promise<void>>(async () => {});
   const [viewportHeight, setViewportHeight] = useState(600);
   const [review, setReview] = useState<{ remaining: number } | null>(null);
   const [collapse, setCollapse] = useState(false);
@@ -288,13 +337,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const effectiveTexView: TexViewMode =
     kind !== "tex"
       ? "source"
-      : !texSupported
+      : historyCompare !== null
         ? "source"
-        : texViewMode === "split" && !canTexSplit
-          ? "pdf"
-          : texViewMode;
-  const showTexPdf = kind === "tex" && texSupported && (effectiveTexView === "pdf" || effectiveTexView === "split");
-  const showTexSource = kind === "tex" && (effectiveTexView === "source" || effectiveTexView === "split");
+        : !texSupported
+          ? "source"
+          : texViewMode === "split" && !canTexSplit
+            ? "pdf"
+            : texViewMode;
+  const showTexPdf = kind === "tex" && texSupported && historyCompare === null && (effectiveTexView === "pdf" || effectiveTexView === "split");
+  const showTexSource = kind === "tex" && (historyCompare !== null || effectiveTexView === "source" || effectiveTexView === "split");
 
   useEffect(() => {
     onFileChange?.(file);
@@ -509,15 +560,21 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
       setConflict(null);
       if (!state.hasExternalDiff) {
-        if (merge.isActive) merge.exit();
+        if (merge.isActive && merge.currentMode === "external") merge.exit();
         setReview(null);
         // the disk went back to the baseline (or another decision was made elsewhere): drop an external review
         if (reviewSourceRef.current === "external") setReviewState(null);
-        if (!dirtyRef.current && state.diskText !== getDoc()) {
+        if (!dirtyRef.current && !historyCompareRef.current && state.diskText !== getDoc()) {
           replaceDoc(state.diskText);
           reanchor();
         }
         setBaselineHash(state.baselineHash);
+        if (historyOpenRef.current) void loadHistoryRef.current();
+        return;
+      }
+      if (historyCompareRef.current) {
+        // Defer external review UI while inspecting history; still refresh timeline so the user sees it.
+        if (historyOpenRef.current) void loadHistoryRef.current();
         return;
       }
       // Read view: an external change becomes a block-level review IN the preview (editor modes stay in mergeDiff).
@@ -543,6 +600,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       if (!dirtyRef.current) {
         enterReview(state.baselineText, state.diskText);
         setBaselineHash(state.baselineHash);
+        if (historyOpenRef.current) void loadHistoryRef.current();
       }
     },
     [enterReview, replaceDoc, reanchor],
@@ -555,6 +613,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       try {
         const payload = await adapter.openDoc(workdir, path);
         setFile(path);
+        setDocMeta({ absPath: payload.absPath, fileUrl: payload.fileUrl });
         setStorage(payload.storageMode);
         setBaselineHash(payload.baselineHash);
         setDirty(false);
@@ -565,6 +624,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setAutoArchiveNotice(null);
         sentRoundIdsRef.current.clear();
         setConflict(null);
+        setHistoryCompare(null);
+        setHistorySnapshots([]);
+        setHistoryError(null);
         editor.current?.mergeDiff.exit();
         setReview(null);
         setReviewState(null);
@@ -643,7 +705,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       handlers: {
         onSave: () => void saveRef.current(),
         onDocMutated: () => {
-          if (suppressDirty.current) return;
+          if (suppressDirty.current || historyCompareRef.current) return;
           if (!dirtyRef.current) {
             setDirty(true);
             dirtyRef.current = true;
@@ -691,8 +753,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       },
       mergeDiff: {
         collapseUnchanged: collapse,
-        onProgress: (progress) => void onResolveProgress(progress),
+        onProgress: (progress) => void onResolveProgressRef.current(progress),
         onActiveChange: (active, remaining) => {
+          if (editor.current?.mergeDiff.currentMode === "history" || historyCompareRef.current !== null) {
+            return;
+          }
           const wasActive = prevMergeActiveRef.current;
           prevMergeActiveRef.current = active;
           setReview(active ? { remaining } : null);
@@ -931,6 +996,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       dirtyRef.current = false;
       reanchor();
       if (fileKind(path) === "tex") scheduleTexCompileRef.current();
+      if (historyOpenRef.current) void loadHistoryRef.current();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -939,9 +1005,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   }, [adapter, workdir, busy, reanchor, replaceDoc]);
   saveRef.current = save;
 
-  /** A human Accept/Reject happened in the merge view → write the decision to disk. */
+  /** A human Accept/Reject happened in the merge view → write the decision to disk (or stage in history compare). */
   const onResolveProgress = useCallback(
     async (progress: ResolveProgress) => {
+      if (progress.mode === "history") {
+        setHistoryCompare((prev) => {
+          if (!prev) return null;
+          const picked = progress.kind === "reject" || progress.kind === "reject-all" ? prev.pickedCount + 1 : prev.pickedCount;
+          return {
+            ...prev,
+            stagedContent: progress.content,
+            pickedCount: picked,
+            remaining: progress.remainingChunks,
+          };
+        });
+        return;
+      }
       const path = fileRef.current;
       if (!path) return;
       try {
@@ -964,11 +1043,273 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (progress.remainingChunks === 0 && fileKind(path) === "tex") {
           scheduleTexCompileRef.current();
         }
+        if (progress.remainingChunks === 0 && historyOpenRef.current) {
+          void loadHistoryRef.current();
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
     },
     [adapter, workdir, replaceDoc, reanchor],
+  );
+  onResolveProgressRef.current = onResolveProgress;
+
+  // ---- Version history actions ----
+  const loadHistory = useCallback(async () => {
+    const path = fileRef.current;
+    if (!path || !adapter.historyList) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const res = await adapter.historyList(workdir, path, { limit: 100 });
+      if (fileRef.current === path) setHistorySnapshots(res.snapshots);
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [adapter, workdir]);
+  loadHistoryRef.current = loadHistory;
+
+  useEffect(() => {
+    if (historyOpen && file) void loadHistory();
+  }, [historyOpen, file, loadHistory]);
+
+  const exitHistoryCompare = useCallback(() => {
+    const hc = historyCompareRef.current;
+    if (!hc) return;
+    editor.current?.mergeDiff.exit();
+    replaceDoc(hc.currentContent, { preserveScroll: true });
+    setDirty(false);
+    dirtyRef.current = false;
+    setHistoryCompare(null);
+    setModeTracked(hc.prevMode);
+    if (fileRef.current && fileKind(fileRef.current) === "tex") {
+      setTexViewMode(hc.prevTexView);
+    }
+    reanchor();
+  }, [replaceDoc, setModeTracked, reanchor]);
+
+  const enterHistoryCompare = useCallback(
+    async (snap: SnapshotEntry) => {
+      const path = fileRef.current;
+      const mergeCtl = editor.current?.mergeDiff;
+      if (!path || !mergeCtl || !adapter.historySnapshot) return;
+      if (dirtyRef.current || reviewStateRef.current || review || conflict || cmdkRef.current.open) {
+        setError("请先保存当前编辑或完成进行中的审阅，再对比历史版本。");
+        return;
+      }
+      setHistoryBusy(true);
+      setHistoryError(null);
+      try {
+        const res = await adapter.historySnapshot(workdir, path, snap.id);
+        if (fileRef.current !== path) return;
+        const prevHc = historyCompareRef.current;
+        const currentContent = prevHc ? prevHc.currentContent : getDoc();
+        const prevMode = prevHc ? prevHc.prevMode : modeRef.current;
+        const prevTexView = prevHc ? prevHc.prevTexView : texViewModeRef.current;
+        if (modeRef.current === "read") setModeTracked("live");
+        mergeCtl.exit();
+        replaceDoc(currentContent, { preserveScroll: false });
+        mergeCtl.enter(res.content, { mode: "history" });
+        setHistoryCompare({
+          snapshot: res.entry,
+          snapshotContent: res.content,
+          currentContent,
+          stagedContent: currentContent,
+          pickedCount: 0,
+          remaining: mergeCtl.remaining,
+          group: res.group,
+          prevMode,
+          prevTexView,
+        });
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [adapter, workdir, review, conflict, replaceDoc, setModeTracked],
+  );
+
+  const applyHistoryRestore = useCallback(
+    async (restoreMode: "full" | "picked", restoreGroup = false) => {
+      const hc = historyCompareRef.current;
+      const path = fileRef.current;
+      if (!hc || !path || !adapter.historyRestore) return;
+      setHistoryBusy(true);
+      setHistoryError(null);
+      try {
+        const res = await adapter.historyRestore({
+          workdir,
+          file: path,
+          snapshotId: hc.snapshot.id,
+          ...(restoreMode === "picked" ? { content: hc.stagedContent } : {}),
+          expectedHash: baselineHashRef.current || undefined,
+          restoreGroup,
+        });
+        editor.current?.mergeDiff.exit();
+        setHistoryCompare(null);
+        const nextDoc = res.updatedDocText ?? res.content;
+        replaceDoc(nextDoc, { preserveScroll: false });
+        setBaselineHash(res.baselineHash);
+        setDirty(false);
+        dirtyRef.current = false;
+        setModeTracked(hc.prevMode);
+        if (fileKind(path) === "tex") {
+          setTexViewMode(hc.prevTexView);
+          scheduleTexCompileRef.current({ immediate: true });
+        }
+        reanchor();
+        void loadHistory();
+        const groupSuffix = res.restoredFiles.length > 1 ? `（共 ${res.restoredFiles.length} 个文件）` : "";
+        showToast(
+          restoreMode === "picked"
+            ? "已应用逐块恢复（当前版本已自动备份）"
+            : `已恢复至该历史版本${groupSuffix}（当前版本已自动备份）`,
+        );
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [adapter, workdir, replaceDoc, setModeTracked, reanchor, loadHistory, showToast],
+  );
+
+  const handleCreateMilestone = useCallback(
+    async (label: string, includeTexProject: boolean) => {
+      const path = fileRef.current;
+      if (!path || !adapter.historyCreateMilestone) return;
+      setHistoryBusy(true);
+      setHistoryError(null);
+      try {
+        const res = await adapter.historyCreateMilestone({ workdir, file: path, label, includeTexProject });
+        await loadHistory();
+        showToast(
+          res.group && res.group.files.length > 1
+            ? `已保存项目里程碑「${label}」（${res.group.files.length} 个 .tex 文件）`
+            : `已保存里程碑「${label}」`,
+        );
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [adapter, workdir, loadHistory, showToast],
+  );
+
+  const handleTogglePin = useCallback(
+    async (snap: SnapshotEntry) => {
+      const path = fileRef.current;
+      if (!path || !adapter.historyUpdate) return;
+      try {
+        const res = await adapter.historyUpdate({ workdir, file: path, snapshotId: snap.id, pinned: !snap.pinned });
+        setHistorySnapshots((prev) => prev.map((s) => (s.id === snap.id ? res.entry : s)));
+        showToast(res.entry.pinned ? "已标为里程碑（永久保留）" : "已取消里程碑置顶");
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir, showToast],
+  );
+
+  const handleRenameLabel = useCallback(
+    async (snap: SnapshotEntry, label: string | null) => {
+      const path = fileRef.current;
+      if (!path || !adapter.historyUpdate) return;
+      try {
+        const res = await adapter.historyUpdate({ workdir, file: path, snapshotId: snap.id, label });
+        setHistorySnapshots((prev) => prev.map((s) => (s.id === snap.id ? res.entry : s)));
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir],
+  );
+
+  const handleHistoryExport = useCallback(
+    async (snapshotId: string) => {
+      const path = fileRef.current;
+      if (!path || !adapter.historyExport) return;
+      setHistoryBusy(true);
+      try {
+        const res = await adapter.historyExport({ workdir, file: path, snapshotId });
+        showToast(`已另存副本：${res.exportedFile}`);
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [adapter, workdir, showToast],
+  );
+
+  // ---- Overflow menu file quick-actions (Reveal in Finder / Open / Copy path & link) ----
+  const isMacPlatform = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const isWinPlatform = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
+  const revealMenuLabel = isMacPlatform ? "在 Finder 中显示" : isWinPlatform ? "在资源管理器中显示" : "在文件管理器中显示";
+  const revealPdfMenuLabel = isMacPlatform ? "在 Finder 中显示编译 PDF" : "在文件管理器中显示编译 PDF";
+
+  const copyToClipboard = useCallback(
+    async (text: string, label: string) => {
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch {
+        // Fall through to legacy execCommand fallback (handles restricted webviews / headless).
+      }
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) showToast(`已复制${label}`);
+      else setError(`无法写入剪贴板，请手动复制：${text}`);
+    },
+    [showToast],
+  );
+
+  const handleRevealFile = useCallback(
+    async (action: "reveal" | "open", target: "doc" | "pdf" = "doc") => {
+      const path = fileRef.current;
+      if (!path || !adapter.revealFile) return;
+      try {
+        await adapter.revealFile({
+          workdir,
+          file: path,
+          action,
+          target,
+          ...(target === "pdf" && texRootRef.current ? { rootFile: texRootRef.current } : {}),
+        });
+        showToast(
+          action === "open"
+            ? "已用系统默认应用打开"
+            : target === "pdf"
+              ? "已定位编译后的 PDF"
+              : isMacPlatform
+                ? "已在 Finder 中显示"
+                : "已在文件管理器中显示",
+        );
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [adapter, workdir, isMacPlatform, showToast],
   );
 
   /** 💬 批注: open a local draft (no request yet); floats beside the text when the rail is closed. */
@@ -1855,6 +2196,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     />
   ) : null;
   const [moreOpen, setMoreOpen] = useState(false);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest?.(".ds-more")) setMoreOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
   const [importFiles, setImportFiles] = useState<string[] | null>(null);
   const [importSource, setImportSource] = useState("");
   const [importNotice, setImportNotice] = useState("");
@@ -1986,7 +2343,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       <button
         type="button"
         className={`ds-btn ds-icon-btn ds-rail-toggle ${railVisible ? "ds-on" : ""}`}
-        onClick={() => setRailPinned((v) => !v)}
+        onClick={() => {
+          setRailPinned((v) => {
+            const next = !v;
+            if (next) setHistoryOpen(false);
+            return next;
+          });
+        }}
         aria-expanded={railVisible}
         aria-label={`${railVisible ? "收起" : "打开"}批注栏，${openCount} 条未解决`}
         title={
@@ -2004,13 +2367,111 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           </span>
         )}
       </button>
-      {/* storage format and the raw source view live in one menu: rarely needed, never in the way */}
+      {historySupported && (
+        <button
+          type="button"
+          className={`ds-btn ds-icon-btn ds-history-toggle ${historyOpen || historyCompare ? "ds-on" : ""}`}
+          onClick={() => {
+            setHistoryOpen((v) => {
+              const next = !v;
+              if (next) setRailPinned(false);
+              return next;
+            });
+          }}
+          aria-expanded={historyOpen}
+          aria-label={`${historyOpen ? "收起" : "打开"}版本历史`}
+          title={`${historyOpen ? "收起" : "打开"}版本历史`}
+        >
+          <HistoryIcon />
+        </button>
+      )}
+      {/* File actions, storage format and raw source view live in one clean overflow menu */}
       <span className="ds-more">
         <button type="button" className={`ds-btn ds-icon-btn ${moreOpen ? "ds-on" : ""}`} aria-label="更多" title="更多" onClick={() => setMoreOpen((v) => !v)}>
           <MoreIcon />
         </button>
         {moreOpen && (
           <div className="ds-popover ds-popover-menu" role="menu">
+            {file && (
+              <>
+                <span className="ds-popover-label">文件</span>
+                {adapter.revealFile && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ds-btn"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        void handleRevealFile("reveal", "doc");
+                      }}
+                    >
+                      {revealMenuLabel}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ds-btn"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        void handleRevealFile("open", "doc");
+                      }}
+                    >
+                      用默认应用打开
+                    </button>
+                    {kind === "tex" && texPdfVersion && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="ds-btn"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          void handleRevealFile("reveal", "pdf");
+                        }}
+                      >
+                        {revealPdfMenuLabel}
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ds-btn"
+                  onClick={() => {
+                    const full = docMeta.absPath ?? `${workdir.replace(/\/$/, "")}/${file}`;
+                    setMoreOpen(false);
+                    void copyToClipboard(full, "完整路径");
+                  }}
+                >
+                  复制完整路径
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ds-btn"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void copyToClipboard(file, "相对路径");
+                  }}
+                >
+                  复制相对路径
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ds-btn"
+                  onClick={() => {
+                    const link = docMeta.fileUrl ?? `file://${encodeURI(`${workdir.replace(/\/$/, "")}/${file}`)}`;
+                    setMoreOpen(false);
+                    void copyToClipboard(link, "文档链接");
+                  }}
+                >
+                  复制文档链接
+                </button>
+                <div className="ds-menu-divider" role="separator" />
+              </>
+            )}
             {kind === "md" && (
               <button
                 type="button"
@@ -2174,10 +2635,85 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     </div>
   );
 
+  const historyBar = historyCompare && merge && (
+    <div className="ds-history-bar" role="region" aria-label="版本历史对比">
+      <span className="ds-history-bar-title">
+        历史对比 · {new Date(historyCompare.snapshot.createdAt).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
+        {historyCompare.snapshot.label ? `（${historyCompare.snapshot.label}）` : ""}
+      </span>
+      <span className="ds-history-bar-sub">
+        {historyCompare.snapshotContent === historyCompare.currentContent
+          ? "与当前版本完全一致"
+          : historyCompare.pickedCount > 0
+            ? `已挑选恢复 ${historyCompare.pickedCount} 处 · 剩余 ${historyCompare.remaining} 处差异`
+            : `共 ${historyCompare.remaining} 处差异（点「↩ 恢复此块」可逐块捞回）`}
+      </span>
+      <span className="ds-spacer" />
+      {historyCompare.remaining > 0 && (
+        <>
+          <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(-1)} title="上一处差异" aria-label="上一处差异">
+            ‹
+          </button>
+          <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(1)} title="下一处差异" aria-label="下一处差异">
+            ›
+          </button>
+        </>
+      )}
+      {historyCompare.pickedCount > 0 && (
+        <button
+          type="button"
+          className="ds-btn ds-btn-primary"
+          disabled={historyBusy}
+          onClick={() => void applyHistoryRestore("picked", false)}
+          title="将逐块挑回的结果写回当前文档（当前版本会自动备份）"
+        >
+          应用已选恢复
+        </button>
+      )}
+      {historyCompare.snapshotContent !== historyCompare.currentContent && (
+        <button
+          type="button"
+          className={historyCompare.pickedCount > 0 ? "ds-btn" : "ds-btn ds-btn-primary"}
+          disabled={historyBusy}
+          onClick={() => void applyHistoryRestore("full", false)}
+          title="将整篇文档恢复为此历史版本（当前版本会自动备份）"
+        >
+          整篇恢复此版本
+        </button>
+      )}
+      {historyCompare.group && historyCompare.group.files.length > 1 && (
+        <button
+          type="button"
+          className="ds-btn"
+          disabled={historyBusy}
+          onClick={() => void applyHistoryRestore("full", true)}
+          title={`同时恢复此项目里程碑下的全部 ${historyCompare.group.files.length} 个 .tex 文件`}
+        >
+          恢复整个项目（{historyCompare.group.files.length} 文件）
+        </button>
+      )}
+      {adapter.historyExport && (
+        <button
+          type="button"
+          className="ds-btn"
+          disabled={historyBusy}
+          onClick={() => void handleHistoryExport(historyCompare.snapshot.id)}
+          title="在同目录另存一份独立副本，不修改当前文件"
+        >
+          另存副本
+        </button>
+      )}
+      <button type="button" className="ds-btn" onClick={exitHistoryCompare}>
+        退出对比
+      </button>
+    </div>
+  );
+
   return (
-    <div className={["ds-studio", review ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
+    <div className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
       {toolbar}
-      {reviewBar}
+      {historyBar}
+      {!historyCompare && reviewBar}
       {postReviewBar}
       {conflictBar}
       {error && (
@@ -2193,8 +2729,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           className="ds-editor-pane"
           style={{
             display:
-              (kind === "md" && (mode === "read" || (reviewState !== null && !review))) ||
-              (kind === "tex" && !showTexSource)
+              historyCompare === null &&
+              ((kind === "md" && (mode === "read" || (reviewState !== null && !review))) ||
+                (kind === "tex" && !showTexSource))
                 ? "none"
                 : "flex",
           }}
@@ -2256,7 +2793,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             {showTexPdf && !reviewState && floatingComment}
           </div>
         )}
-        {kind === "md" && (mode === "read" || (reviewState !== null && !review)) && file && (
+        {kind === "md" && historyCompare === null && (mode === "read" || (reviewState !== null && !review)) && file && (
           <div className="ds-editor-pane">
             <ReadOnlyView
               file={file}
@@ -2347,6 +2884,26 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               </div>
             )}
           </div>
+        )}
+        {historyOpen && !railVisible && historySupported && (
+          <HistoryPanel
+            snapshots={historySnapshots}
+            loading={historyLoading}
+            busy={historyBusy}
+            error={historyError}
+            activeSnapshotId={historyCompare?.snapshot.id ?? null}
+            currentBaselineHash={baselineHash}
+            texProjectFileCount={kind === "tex" ? texProject?.projectFiles.length ?? 0 : 0}
+            onSelect={(snap) => void enterHistoryCompare(snap)}
+            onCreateMilestone={handleCreateMilestone}
+            onTogglePin={handleTogglePin}
+            onRenameLabel={handleRenameLabel}
+            onRefresh={() => void loadHistory()}
+            onClose={() => {
+              if (historyCompare) exitHistoryCompare();
+              setHistoryOpen(false);
+            }}
+          />
         )}
         {railVisible && (
         <CommentRail
@@ -2466,6 +3023,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         />
         )}
       </div>
+      {toast && (
+        <div className="ds-toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
     </div>
   );
 });

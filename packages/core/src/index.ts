@@ -29,4 +29,5 @@ export * from "./mcp.js";
 export * from "./sync/index.js";
 export * from "./inline-edit/index.js";
 export * from "./tex/index.js";
+export * from "./history/index.js";
 export { PathError, resolveDocPath, resolveWorkdir, toPosix, isInside, shortId } from "./paths.js";

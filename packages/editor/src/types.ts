@@ -110,6 +110,10 @@ export type StorageMode = "sidecar" | "inline";
 
 export interface DocPayload {
   file: string;
+  /** Canonical absolute filesystem path (provided by Host). */
+  absPath?: string;
+  /** Standard `file://` URL for copying/opening links (provided by Host). */
+  fileUrl?: string;
   content: string;
   storageMode: StorageMode;
   threads: CommentThread[];
@@ -286,6 +290,101 @@ export interface DocStudioAdapter {
   texInverseSync?(input: TexInverseSyncInput): Promise<TexInverseSyncResponse>;
   /** LaTeX: fetch all threads & marks across the project's `\input` dependency tree. */
   texProjectAnnotations?(workdir: string, file: string, rootFile?: string): Promise<TexProjectAnnotationsResponse>;
+  /** Local version history: list snapshots for a document (newest first). */
+  historyList?(workdir: string, file: string, options?: { limit?: number; milestonesOnly?: boolean }): Promise<{ file: string; snapshots: SnapshotEntry[] }>;
+  /** Local version history: load a single snapshot's full text (and optional milestone group). */
+  historySnapshot?(workdir: string, file: string, snapshotId: string, options?: { diffWithCurrent?: boolean }): Promise<HistorySnapshotPayload>;
+  /** Local version history: pin a named milestone (optionally across the whole LaTeX project). */
+  historyCreateMilestone?(input: { workdir: string; file: string; label: string; includeTexProject?: boolean }): Promise<{ entry: SnapshotEntry; group?: MilestoneGroup }>;
+  /** Local version history: update pin state or label of a snapshot. */
+  historyUpdate?(input: { workdir: string; file: string; snapshotId: string; pinned?: boolean; label?: string | null }): Promise<{ entry: SnapshotEntry }>;
+  /** Local version history: restore a full snapshot or cherry-picked content (always backs up current doc first). */
+  historyRestore?(input: HistoryRestoreInput): Promise<HistoryRestoreResult>;
+  /** Local version history: export a snapshot to a non-overwriting sibling file. */
+  historyExport?(input: { workdir: string; file: string; snapshotId: string }): Promise<HistoryExportResult>;
+  /** OS file action: reveal file (or compiled PDF) in Finder/Explorer or open with system default app. */
+  revealFile?(input: FileRevealInput): Promise<FileRevealResult>;
+}
+
+export type SnapshotReason =
+  | "initial"
+  | "pre_external"
+  | "external"
+  | "sync_resolved"
+  | "ai_edit"
+  | "manual"
+  | "pre_restore"
+  | "milestone";
+
+export interface SnapshotEntry {
+  id: string;
+  file: string;
+  contentHash: string;
+  bytes: number;
+  lines: number;
+  addedLines: number;
+  removedLines: number;
+  reason: SnapshotReason;
+  createdAt: string;
+  pinned?: boolean;
+  label?: string;
+  groupId?: string;
+}
+
+export interface MilestoneGroup {
+  groupId: string;
+  label: string;
+  rootFile: string;
+  createdAt: string;
+  files: Array<{ file: string; snapshotId: string; contentHash: string }>;
+}
+
+export interface HistorySnapshotPayload {
+  entry: SnapshotEntry;
+  content: string;
+  unifiedDiff?: string;
+  group?: MilestoneGroup;
+}
+
+export interface HistoryRestoreInput {
+  workdir: string;
+  file: string;
+  snapshotId?: string;
+  content?: string;
+  expectedHash?: string;
+  restoreGroup?: boolean;
+}
+
+export interface HistoryRestoreResult {
+  ok: true;
+  file: string;
+  content: string;
+  baselineHash: string;
+  updatedDocText?: string;
+  preRestoreSnapshotId?: string;
+  restoredFiles: string[];
+}
+
+export interface HistoryExportResult {
+  ok: true;
+  file: string;
+  exportedFile: string;
+  snapshotId: string;
+}
+
+export interface FileRevealInput {
+  workdir: string;
+  file: string;
+  action?: "reveal" | "open";
+  target?: "doc" | "pdf";
+  rootFile?: string;
+}
+
+export interface FileRevealResult {
+  revealed: boolean;
+  action: "reveal" | "open";
+  target: "doc" | "pdf";
+  path: string;
 }
 
 export type TexEngineChoice = "auto" | "pdflatex" | "xelatex" | "lualatex" | "tectonic";

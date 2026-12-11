@@ -6,12 +6,15 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { FuzzyAnchorEngine, anchorFromQuote, createTextQuoteAnchor, contextLines, endLineOf, lineOf, lineStartOffsets, type AnchorResolution } from "./anchor.js";
 import { InlineBlockCommentAdapter } from "./adapters/inline.js";
 import { atomicWrite } from "../sync/engine.js";
 import { serialize, withFileLock } from "./lock.js";
 import { SidecarJsonAdapter } from "./adapters/sidecar.js";
+import { HistoryService } from "../history/service.js";
+import type { SnapshotReason } from "../history/types.js";
 import {
   type CommentMessage,
   CommentMessageSchema,
@@ -48,6 +51,10 @@ export class ServiceError extends Error {
 
 export interface LoadedDoc {
   file: string;
+  /** Canonical absolute filesystem path of this document. */
+  absPath: string;
+  /** Properly percent-encoded `file://` URL for copying/opening links. */
+  fileUrl: string;
   content: string;
   storageMode: StorageMode;
   threads: CommentThread[];
@@ -67,6 +74,8 @@ export interface ThreadMutationResult {
 export interface ServiceOptions {
   /** Fallback workspace when a call omits `workdir`. */
   defaultWorkdir?: string;
+  /** Custom HistoryService instance, or `false` to disable automatic version snapshots. */
+  history?: HistoryService | false;
 }
 
 const SKIP_DIRS = new Set(["node_modules", ".git", ".ds-comments", ".DS_Store"]);
@@ -77,8 +86,14 @@ export class CommentService {
   private readonly adapters = new Map<string, { sidecar: SidecarJsonAdapter; inline: InlineBlockCommentAdapter }>();
 
   private sync?: DocSyncEngine;
+  readonly history?: HistoryService;
 
-  constructor(private readonly options: ServiceOptions = {}) {}
+  constructor(private readonly options: ServiceOptions = {}) {
+    if (options.history !== false) {
+      this.history = options.history ?? new HistoryService();
+      this.history.attachComments(this);
+    }
+  }
 
   /** Connect the DocSyncEngine: every write then registers a self-write and mutations broadcast `comments`. */
   attachSync(engine: DocSyncEngine | undefined): void {
@@ -90,6 +105,10 @@ export class CommentService {
         .then((doc) => engine.publishComments(workdir, rel, "sidecar", { threads: doc.threads, storageMode: doc.storageMode, marks: doc.marks }))
         .catch(() => engine.publishComments(workdir, rel, "sidecar"));
     });
+    if (this.history) {
+      const history = this.history;
+      engine?.setExternalChangeHandler((workdir, rel, prev, next) => history.captureExternalChange(workdir, rel, prev, next));
+    }
   }
 
   /** Latest event sequence (clients drop responses older than what they already applied). */
@@ -163,25 +182,44 @@ export class CommentService {
       await this.sync.align(root, rel, content);
       await this.sync.watchComments(root).catch(() => {});
     }
-    return { file: rel, content, storageMode, threads, marks, baselineHash: sha256(content) };
+    if (this.history) {
+      const latest = await this.history.store.latest(root, rel).catch(() => undefined);
+      await this.history.captureQuietly(root, rel, content, { reason: latest ? "external" : "initial" });
+    }
+    return {
+      file: rel,
+      absPath: abs,
+      fileUrl: pathToFileURL(abs).href,
+      content,
+      storageMode,
+      threads,
+      marks,
+      baselineHash: sha256(content),
+    };
   }
 
-  /**
-   * Write edited content. In inline mode the existing blocks are stripped first and the
-   * threads re-anchored against the new text before being re-inserted.
-   */
   /**
    * Save edited content. Pass `expectedHash` (the loaded baselineHash) to refuse overwriting a
    * document someone else changed meanwhile: the call then fails with 409 VERSION_CONFLICT and
    * the current disk content in `details`.
    */
-  async saveDoc(workdir: string | undefined, file: string, content: string, options: { expectedHash?: string } = {}): Promise<{ ok: true; baselineHash: string; content: string; updatedDocText?: string }> {
+  async saveDoc(
+    workdir: string | undefined,
+    file: string,
+    content: string,
+    options: { expectedHash?: string; skipHistory?: boolean; historyReason?: SnapshotReason } = {},
+  ): Promise<{ ok: true; baselineHash: string; content: string; updatedDocText?: string }> {
     const root = await this.workdir(workdir);
     const { rel } = await resolveDocPath(root, file);
     const current = await readOptional(join(root, rel));
     if (current === undefined) throw new ServiceError(`cannot read ${rel}`, 404, "FILE_NOT_FOUND");
     this.assertUnchanged(options.expectedHash, current, rel);
-    return this.writeDoc(root, rel, current, content);
+    const res = await this.writeDoc(root, rel, current, content);
+    if (this.history && !options.skipHistory) {
+      await this.history.captureQuietly(root, rel, current, { reason: "initial" });
+      await this.history.captureQuietly(root, rel, res.content, { reason: options.historyReason ?? "manual" });
+    }
+    return res;
   }
 
   /**
@@ -233,7 +271,14 @@ export class CommentService {
       if (i > 0 && sorted[i - 1]!.from < to) throw new ServiceError(`edit ${i} overlaps another edit`, 400, "BAD_REQUEST");
       content = content.slice(0, from) + insert + content.slice(to);
     }
-    return this.writeDoc(root, rel, current, content);
+    if (this.history) {
+      await this.history.captureQuietly(root, rel, current, { reason: "initial" });
+    }
+    const res = await this.writeDoc(root, rel, current, content);
+    if (this.history) {
+      await this.history.captureQuietly(root, rel, res.content, { reason: "ai_edit" });
+    }
+    return res;
   }
 
   /** Atomically write new document text, re-embed inline comment blocks and refresh the baseline. */
@@ -549,6 +594,9 @@ export class CommentService {
         ? finalText
         : options.baselineContent;
     const snap = await sync.resolve(root, rel, { ...options, content: finalText, baselineContent: nextBaseline });
+    if (this.history && options.remainingChunks <= 0) {
+      await this.history.captureQuietly(root, rel, finalText, { reason: "sync_resolved" });
+    }
     sync.publishComments(root, rel, "mutation", {
       threads: await this.resolveThreads(root, rel, finalText, await adapters[mode].load(rel, finalText), mode),
       storageMode: mode,

@@ -114,13 +114,15 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers thirty-two exact routes, five flat tools and the bundled skill", () => {
+  it("registers thirty-nine exact routes, seven flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
       "GET /api/doc-studio/doc",
       "GET /api/doc-studio/events",
       "GET /api/doc-studio/files",
+      "GET /api/doc-studio/history/list",
+      "GET /api/doc-studio/history/snapshot",
       "GET /api/doc-studio/inline-models",
       "GET /api/doc-studio/marks",
       "GET /api/doc-studio/tex/pdf",
@@ -138,6 +140,11 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "POST /api/doc-studio/comments/resolve",
       "POST /api/doc-studio/comments/storage-mode",
       "POST /api/doc-studio/doc/save",
+      "POST /api/doc-studio/file/reveal",
+      "POST /api/doc-studio/history/export",
+      "POST /api/doc-studio/history/milestone",
+      "POST /api/doc-studio/history/restore",
+      "POST /api/doc-studio/history/update",
       "POST /api/doc-studio/inline-edit",
       "POST /api/doc-studio/marks/import",
       "POST /api/doc-studio/marks/remove",
@@ -153,7 +160,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       expect(route.requestBody).toBe("buffered");
       expect(["GET", "HEAD", "POST"]).toContain(route.methods[0]);
     }
-    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add"]);
+    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add", "doc_history_list", "doc_history_read"]);
     for (const tool of fake.tools) {
       expect(JSON.stringify(tool.parameters)).not.toMatch(/\$ref|anyOf|oneOf/);
       expect(typeof tool.output.render).toBe("function");
