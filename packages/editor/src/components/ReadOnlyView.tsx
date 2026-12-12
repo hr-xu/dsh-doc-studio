@@ -370,7 +370,17 @@ export function ReadOnlyView({
     const highlights = api?.highlights;
     if (highlights) {
       // `::highlight(name)` cannot be wildcarded: aggregate into FIXED names
-      const groups = { open: [] as Range[], active: [] as Range[], resolved: [] as Range[], draft: [] as Range[], "mark-keep": [] as Range[], "mark-like": [] as Range[], "mark-note": [] as Range[] };
+      const groups = {
+        open: [] as Range[],
+        active: [] as Range[],
+        resolved: [] as Range[],
+        draft: [] as Range[],
+        "mark-keep": [] as Range[],
+        "mark-like": [] as Range[],
+        "mark-note": [] as Range[],
+        "mark-ai_tone": [] as Range[],
+        "mark-rewrite": [] as Range[],
+      };
       for (const t of measurable) {
         const range = domRangeOf(pointsRef.current, t.resolvedRange!.from, t.resolvedRange!.to);
         if (!range) continue;

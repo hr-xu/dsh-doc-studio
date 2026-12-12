@@ -66,7 +66,7 @@ export { buildMathDecorations } from "./extensions/math-preview.js";
 export { showFloatingMenu, pointerHandlers } from "./extensions/comments.js";
 export { marksExtension, marksField, marksInRange, setMarksEffect, setActiveMarkEffect, marksHandlers, applyMarkKind } from "./extensions/marks.js";
 export type { MarkEntry, MarkTarget, MarksHandlers } from "./extensions/marks.js";
-export { MARK_KINDS, MARK_LABELS, MARK_MEANINGS } from "./types.js";
+export { MARK_KINDS, ACTIONABLE_MARK_KINDS, REFERENCE_MARK_KINDS, isActionableMarkKind, MARK_LABELS, MARK_MEANINGS } from "./types.js";
 export type { Mark, MarkKind, MarkMutationResult, SetMarkInput, RemoveMarkInput, InlineMarkRef } from "./types.js";
 export type { FloatingMenuItem } from "./extensions/comments.js";
 export { isRailOverlay } from "./components/DocStudioView.js";

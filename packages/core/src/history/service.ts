@@ -9,13 +9,15 @@ import { ServiceError } from "../comments/service.js";
 import { resolveDocPath, shortId, toPosix } from "../paths.js";
 import { atomicWrite } from "../sync/engine.js";
 import { discoverTexProject } from "../tex/project.js";
-import { formatUnifiedDiff } from "./diff-stats.js";
+import { computeChangedLineRanges, computeLineDiffStats, formatUnifiedDiff } from "./diff-stats.js";
+import { collectAiToHumanEditPairs, type EditPairHunk } from "./edit-pairs.js";
 import { HistoryStore, type HistoryStoreOptions } from "./store.js";
 import type {
   HistoryExportResult,
   HistoryListOptions,
   HistoryRecordOptions,
   HistoryRestoreResult,
+  HumanEditSummary,
   MilestoneGroup,
   SnapshotEntry,
   SnapshotWithContent,
@@ -71,10 +73,55 @@ export class HistoryService {
     }
   }
 
-  async listSnapshots(workdir: string | undefined, file: string, options: HistoryListOptions = {}): Promise<{ file: string; snapshots: SnapshotEntry[] }> {
+  async listSnapshots(
+    workdir: string | undefined,
+    file: string,
+    options: HistoryListOptions = {},
+  ): Promise<{ file: string; snapshots: SnapshotEntry[]; humanEditsSinceLastAi: HumanEditSummary | null }> {
     const { root, rel } = await this.resolveTarget(workdir, file);
     const snapshots = await this.store.list(root, rel, options);
-    return { file: rel, snapshots };
+    const humanEditsSinceLastAi = await this.detectHumanEditsSinceLastAi(root, rel).catch(() => null);
+    return { file: rel, snapshots, humanEditsSinceLastAi };
+  }
+
+  /**
+   * Detect whether the human has directly edited the file since the most recent AI/external
+   * baseline (`external`, `ai_edit`, `sync_resolved`, or `initial`). Returns `null` when unchanged.
+   */
+  async detectHumanEditsSinceLastAi(root: string, rel: string): Promise<HumanEditSummary | null> {
+    const all = await this.store.list(root, rel, { limit: 60 });
+    if (all.length === 0) return null;
+    // Find the newest baseline produced by AI/external/resolved/initial BEFORE any manual edits.
+    let sawManual = false;
+    let base: SnapshotEntry | undefined;
+    for (const snap of all) {
+      if (snap.reason === "manual") {
+        sawManual = true;
+        continue;
+      }
+      if (snap.reason === "external" || snap.reason === "ai_edit" || snap.reason === "sync_resolved" || snap.reason === "initial") {
+        base = snap;
+        break;
+      }
+    }
+    if (!sawManual || !base) return null;
+    const baseText = await this.store.readObject(root, base.contentHash);
+    if (baseText === undefined) return null;
+    let currentText: string;
+    try {
+      currentText = await readFile(join(root, rel), "utf8");
+    } catch {
+      return null;
+    }
+    if (baseText === currentText) return null;
+    const stats = computeLineDiffStats(baseText, currentText);
+    if (stats.addedLines === 0 && stats.removedLines === 0) return null;
+    return {
+      baseSnapshotId: base.id,
+      addedLines: stats.addedLines,
+      removedLines: stats.removedLines,
+      changedLineRanges: computeChangedLineRanges(baseText, currentText, 6),
+    };
   }
 
   async getSnapshot(
@@ -315,5 +362,18 @@ export class HistoryService {
       exportedFile: resolved.rel,
       snapshotId: found.entry.id,
     };
+  }
+
+  /** Extract high-signal `(AI draft -> human rewrite)` pairs across one file or the whole workspace. */
+  async extractEditPairs(input: { workdir?: string; file?: string; limit?: number; sinceDays?: number } = {}): Promise<{ pairs: EditPairHunk[]; total: number }> {
+    const root = this.comments ? await this.comments.workdir(input.workdir) : input.workdir ?? "";
+    if (!root) throw new ServiceError("workdir is required", 400, "WORKDIR_REQUIRED");
+    const rel = input.file ? (await resolveDocPath(root, input.file)).rel : undefined;
+    const pairs = await collectAiToHumanEditPairs(this.store, root, {
+      ...(rel ? { file: rel } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.sinceDays !== undefined ? { sinceDays: input.sinceDays } : {}),
+    });
+    return { pairs, total: pairs.length };
   }
 }

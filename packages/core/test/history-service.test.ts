@@ -153,4 +153,75 @@ describe("HistoryService & automatic capture hooks", () => {
     expect(readRes.unifiedDiff).toContain("-Line 2");
     expect(readRes.unifiedDiff).toContain("+Line 2 changed");
   });
+
+  it("auto-clears rewritten ai_tone/rewrite marks while keeping reference marks, and extracts AI->Human edit pairs + humanEditsSinceLastAi", async () => {
+    const root = await makeWorkdir();
+    const docPath = join(root, "article.md");
+    await writeFile(
+      docPath,
+      "# Paper\nThis groundbreaking paradigm significantly empowers modern AI systems.\nKeep this exact definition.\n",
+      "utf8",
+    );
+
+    const sync = new DocSyncEngine({ debounceMs: 20, maxWaitMs: 60 });
+    const service = new CommentService({ defaultWorkdir: root });
+    service.attachSync(sync);
+
+    const loaded = await service.loadDoc(root, "article.md");
+    await sync.attach(root, "article.md", { baselineText: loaded.content });
+
+    // Add both an actionable ai_tone mark and a reference keep mark
+    await service.setMark({
+      workdir: root,
+      file: "article.md",
+      kind: "ai_tone",
+      quote: "This groundbreaking paradigm significantly empowers modern AI systems.",
+    });
+    await service.setMark({
+      workdir: root,
+      file: "article.md",
+      kind: "keep",
+      quote: "Keep this exact definition.",
+    });
+
+    // Simulate AI external write (still sounds AI-ish in another sentence)
+    await writeFile(
+      docPath,
+      "# Paper\nThis revolutionary architecture dramatically enhances downstream generalization across complex scenarios.\nKeep this exact definition.\n",
+      "utf8",
+    );
+    await sync.checkNow(root, "article.md");
+
+    // Human manually rewrites that AI sentence to concrete, natural prose
+    await service.saveDoc(
+      root,
+      "article.md",
+      "# Paper\nOur offline distillation pipeline raises Macro-F1 by 16.09% on noisy logs.\nKeep this exact definition.\n",
+    );
+
+    // Actionable ai_tone mark was auto-cleared once rewritten; keep mark survives!
+    const afterMarks = await service.listMarks(root, "article.md");
+    expect(afterMarks.some((m) => m.kind === "ai_tone")).toBe(false);
+    expect(afterMarks.some((m) => m.kind === "keep")).toBe(true);
+
+    // Track 2: humanEditsSinceLastAi reports the manual rewrite since the AI external snapshot
+    const hist = await service.history!.listSnapshots(root, "article.md");
+    expect(hist.humanEditsSinceLastAi).not.toBeNull();
+    expect(hist.humanEditsSinceLastAi?.addedLines).toBeGreaterThanOrEqual(1);
+    expect(hist.humanEditsSinceLastAi?.changedLineRanges.length).toBeGreaterThanOrEqual(1);
+
+    // Track 3: doc_history_edit_pairs extracts the high-signal AI -> Human rewrite pair
+    const tools = createCommentTools(service);
+    expect(() => validateTools(tools)).not.toThrow();
+    const pairsTool = tools.find((t) => t.name === "doc_history_edit_pairs")!;
+    const pairsRes = (await pairsTool.execute({ file: "article.md" })) as {
+      total: number;
+      pairs: Array<{ beforeAi: string; afterHuman: string }>;
+    };
+    expect(pairsRes.total).toBeGreaterThanOrEqual(1);
+    expect(pairsRes.pairs[0]!.beforeAi).toContain("revolutionary architecture");
+    expect(pairsRes.pairs[0]!.afterHuman).toContain("Macro-F1 by 16.09%");
+
+    sync.dispose();
+  });
 });

@@ -97,3 +97,11 @@ export interface HistoryExportResult {
   exportedFile: string;
   snapshotId: string;
 }
+
+/** Summary of direct human edits since the last AI/external snapshot (used for 1-line AI handoff reminder). */
+export interface HumanEditSummary {
+  baseSnapshotId: string;
+  addedLines: number;
+  removedLines: number;
+  changedLineRanges: string[];
+}

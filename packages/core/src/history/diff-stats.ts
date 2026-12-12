@@ -8,6 +8,37 @@ export interface LineDiffStats {
   removedLines: number;
 }
 
+/** Compact 1-based changed line ranges in `newText` (e.g. `["L12-L15", "L48"]`). */
+export function computeChangedLineRanges(oldText: string, newText: string, maxRanges = 8): string[] {
+  if (oldText === newText) return [];
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  const ops = diffLines(a, b);
+  if (!ops) {
+    const { prefix, bMid } = trimCommon(a, b);
+    const start = prefix + 1;
+    const end = Math.max(start, prefix + bMid.length);
+    return [start === end ? `L${start}` : `L${start}-L${end}`];
+  }
+  const ranges: Array<{ start: number; end: number }> = [];
+  let bLine = 1;
+  for (const op of ops) {
+    if (op.kind === "eq") {
+      bLine++;
+      continue;
+    }
+    const lineNo = Math.max(1, op.kind === "add" ? bLine : Math.min(bLine, Math.max(1, b.length)));
+    const prev = ranges[ranges.length - 1];
+    if (prev && lineNo <= prev.end + 2) {
+      prev.end = Math.max(prev.end, lineNo);
+    } else {
+      ranges.push({ start: lineNo, end: lineNo });
+    }
+    if (op.kind === "add") bLine++;
+  }
+  return ranges.slice(0, maxRanges).map((r) => (r.start === r.end ? `L${r.start}` : `L${r.start}-L${r.end}`));
+}
+
 type DiffOp = { kind: "eq" | "del" | "add"; line: string };
 
 const MAX_LCS_CELLS = 4_000_000;

@@ -768,15 +768,50 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
     },
     async historyList(_workdir, file, options) {
       await wait();
-      const all = (mockHistory.get(file) ?? []).map((x) => structuredClone(x.entry)).reverse();
+      const raw = mockHistory.get(file) ?? [];
+      const all = raw.map((x) => structuredClone(x.entry)).reverse();
+      let sawManual = false;
+      let base: (typeof raw)[number] | undefined;
+      for (let i = raw.length - 1; i >= 0; i--) {
+        const item = raw[i]!;
+        if (item.entry.reason === "manual") {
+          sawManual = true;
+          continue;
+        }
+        if (item.entry.reason === "external" || item.entry.reason === "ai_edit" || item.entry.reason === "sync_resolved" || item.entry.reason === "initial") {
+          base = item;
+          break;
+        }
+      }
+      const cur = doc(file).content;
+      const humanEditsSinceLastAi =
+        sawManual && base && base.content !== cur
+          ? {
+              baseSnapshotId: base.entry.id,
+              addedLines: Math.max(1, cur.split("\n").length - base.content.split("\n").length + 1),
+              removedLines: Math.max(1, base.content.split("\n").length - cur.split("\n").length + 1),
+              changedLineRanges: ["L1"],
+            }
+          : null;
       const filtered = options?.milestonesOnly ? all.filter((e) => e.pinned) : all;
-      return { file, snapshots: options?.limit ? filtered.slice(0, options.limit) : filtered };
+      return { file, snapshots: options?.limit ? filtered.slice(0, options.limit) : filtered, humanEditsSinceLastAi };
     },
-    async historySnapshot(_workdir, file, snapshotId) {
+    async historySnapshot(_workdir, file, snapshotId, options) {
       await wait();
       const found = (mockHistory.get(file) ?? []).find((x) => x.entry.id === snapshotId);
       if (!found) throw new HttpError(404, `snapshot not found: ${snapshotId}`);
-      return { entry: structuredClone(found.entry), content: found.content };
+      const cur = doc(file).content;
+      const unifiedDiff =
+        options?.diffWithCurrent && found.content !== cur
+          ? `--- ${file}@${found.entry.id}\n+++ ${file} (current)\n${found.content
+              .split("\n")
+              .map((l) => `-${l}`)
+              .join("\n")}\n${cur
+              .split("\n")
+              .map((l) => `+${l}`)
+              .join("\n")}`
+          : "";
+      return { entry: structuredClone(found.entry), content: found.content, ...(options?.diffWithCurrent ? { unifiedDiff } : {}) };
     },
     async historyCreateMilestone(input) {
       await wait();

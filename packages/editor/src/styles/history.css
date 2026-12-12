@@ -260,12 +260,20 @@
 }
 
 .ds-hist-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 12px;
   border-top: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
   font-size: 11px;
   line-height: 1.5;
   color: var(--dsw-alias-label-tertiary, #8b929a);
   flex: 0 0 auto;
+}
+
+.ds-hist-distill-btn {
+  align-self: flex-start;
+  font-size: 11.5px;
 }
 
 .ds-hist-foot code {

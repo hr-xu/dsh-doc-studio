@@ -23,7 +23,7 @@ export interface InlineEditPromptInput {
 
 /** One human highlighter mark handed to the model with a Cmd+K request. */
 export interface InlineMarkRef {
-  kind: "keep" | "like" | "note";
+  kind: "keep" | "like" | "note" | "ai_tone" | "rewrite";
   /** The marked passage, verbatim. */
   quote: string;
   /** The human's optional reason. */
@@ -35,8 +35,10 @@ export interface InlineMarkRef {
   insideSelection: boolean;
 }
 
-const MARK_ORDER: Record<InlineMarkRef["kind"], number> = { keep: 0, like: 1, note: 2 };
+const MARK_ORDER: Record<InlineMarkRef["kind"], number> = { ai_tone: 0, rewrite: 1, keep: 2, like: 3, note: 4 };
 const MARK_RULES = `Human highlighter marks (strict):
+- "ai_tone" passages sound overly AI-generated (cliché, stiff, inflated): rewrite them to sound natural, concrete and human (match any "like" passages when present).
+- "rewrite" passages are flagged by the human as poorly written or awkward: improve their clarity, flow and substance.
 - "keep" passages are protected: never reword, shorten, move or delete them. If the instruction seems to require changing one, leave the passage as it is and explain the conflict instead.
 - "like" passages show a style the human prefers: keep them, and match their voice for any new text you write.
 - "note" passages are details the human cares about: keep them accurate.

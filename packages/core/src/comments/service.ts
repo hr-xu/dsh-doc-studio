@@ -22,6 +22,7 @@ import {
   CommentThreadSchema,
   ListStatusSchema,
   MARK_KINDS,
+  isActionableMarkKind,
   type Mark,
   type MarkKind,
   MarkNoteMaxLength,
@@ -293,6 +294,7 @@ export class CommentService {
     const raw = await this.adaptersFor(root)[storageMode].load(rel, current);
     this.sync?.recordSelfWrite(root, rel, content, { updateBaseline: true });
     await atomicWrite(join(root, rel), content);
+    await this.pruneResolvedActionableMarks(root, rel, content, storageMode);
     const persisted = await this.persist(root, rel, content, raw, storageMode);
     return { ok: true, content: persisted.content, baselineHash: sha256(persisted.content), ...(persisted.updatedDocText ? { updatedDocText: persisted.updatedDocText } : {}) };
     });
@@ -594,8 +596,9 @@ export class CommentService {
         ? finalText
         : options.baselineContent;
     const snap = await sync.resolve(root, rel, { ...options, content: finalText, baselineContent: nextBaseline });
-    if (this.history && options.remainingChunks <= 0) {
-      await this.history.captureQuietly(root, rel, finalText, { reason: "sync_resolved" });
+    if (options.remainingChunks <= 0) {
+      if (this.history) await this.history.captureQuietly(root, rel, finalText, { reason: "sync_resolved" });
+      await this.pruneResolvedActionableMarks(root, rel, finalText, mode);
     }
     sync.publishComments(root, rel, "mutation", {
       threads: await this.resolveThreads(root, rel, finalText, await adapters[mode].load(rel, finalText), mode),
@@ -830,6 +833,15 @@ export class CommentService {
         candidate: resolution.orphaned ? undefined : { quote: content.slice(from, to), range },
       };
     });
+  }
+
+  /** Auto-clear actionable rewrite marks (`ai_tone`, `rewrite`) whose flagged passage has been rewritten. */
+  private async pruneResolvedActionableMarks(root: string, rel: string, content: string, mode: StorageMode): Promise<void> {
+    const resolved = await this.marksOf(root, rel, content, mode);
+    if (resolved.length === 0) return;
+    const kept = resolved.filter((mark) => !(isActionableMarkKind(mark.kind) && mark.orphaned === true));
+    if (kept.length === resolved.length) return;
+    await this.adaptersFor(root).sidecar.saveMarks(rel, this.runtimeless(kept));
   }
 
   /** Write marks to the sidecar and broadcast the re-anchored set; the document is never touched. */

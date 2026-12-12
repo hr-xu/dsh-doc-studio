@@ -75,17 +75,34 @@ export interface CommentThread {
 
 /**
  * Highlighter mark kinds. Shape encodes strength, colour encodes the kind:
- *  - `keep` 保留 — solid underline; the wording must survive verbatim.
- *  - `like` 佳作 — highlighter; a style to keep and match.
- *  - `note` 留意 — dotted underline; a detail to keep accurate.
+ *  - Actionable rewrite flags (auto-cleared once rewritten & accepted):
+ *    - `ai_tone` AI 味重 — orange-red wavy underline; rewrite naturally & concretely.
+ *    - `rewrite` 需重写 — red solid underline; poorly phrased / awkward, rewrite.
+ *  - Reference signals (persistent attributes):
+ *    - `keep` 保留 — green solid underline; the wording must survive verbatim.
+ *    - `like` 佳作 — violet highlighter; a style to keep and match.
+ *    - `note` 留意 — blue dotted underline; a detail to keep accurate.
  */
-export type MarkKind = "keep" | "like" | "note";
-export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
-export const MARK_LABELS: Record<MarkKind, string> = { keep: "保留", like: "佳作", note: "留意" };
+export type MarkKind = "keep" | "like" | "note" | "ai_tone" | "rewrite";
+export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note", "ai_tone", "rewrite"];
+export const ACTIONABLE_MARK_KINDS: readonly MarkKind[] = ["ai_tone", "rewrite"];
+export const REFERENCE_MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
+export function isActionableMarkKind(kind: MarkKind): boolean {
+  return kind === "ai_tone" || kind === "rewrite";
+}
+export const MARK_LABELS: Record<MarkKind, string> = {
+  keep: "保留",
+  like: "佳作",
+  note: "留意",
+  ai_tone: "AI 味重",
+  rewrite: "需重写",
+};
 export const MARK_MEANINGS: Record<MarkKind, string> = {
   keep: "一字不改地保留",
   like: "喜欢的写法，新写的文字照这个风格来",
   note: "在意的细节，保持准确",
+  ai_tone: "AI 腔太重，改得更自然扎实像人话",
+  rewrite: "这里写得不好或别扭，需要重写",
 };
 
 /** A highlighter mark; structurally identical to `Mark` in `packages/core`. */
@@ -291,7 +308,7 @@ export interface DocStudioAdapter {
   /** LaTeX: fetch all threads & marks across the project's `\input` dependency tree. */
   texProjectAnnotations?(workdir: string, file: string, rootFile?: string): Promise<TexProjectAnnotationsResponse>;
   /** Local version history: list snapshots for a document (newest first). */
-  historyList?(workdir: string, file: string, options?: { limit?: number; milestonesOnly?: boolean }): Promise<{ file: string; snapshots: SnapshotEntry[] }>;
+  historyList?(workdir: string, file: string, options?: { limit?: number; milestonesOnly?: boolean }): Promise<{ file: string; snapshots: SnapshotEntry[]; humanEditsSinceLastAi?: HumanEditSummary | null }>;
   /** Local version history: load a single snapshot's full text (and optional milestone group). */
   historySnapshot?(workdir: string, file: string, snapshotId: string, options?: { diffWithCurrent?: boolean }): Promise<HistorySnapshotPayload>;
   /** Local version history: pin a named milestone (optionally across the whole LaTeX project). */
@@ -370,6 +387,13 @@ export interface HistoryExportResult {
   file: string;
   exportedFile: string;
   snapshotId: string;
+}
+
+export interface HumanEditSummary {
+  baseSnapshotId: string;
+  addedLines: number;
+  removedLines: number;
+  changedLineRanges: string[];
 }
 
 export interface FileRevealInput {

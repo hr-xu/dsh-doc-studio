@@ -14,10 +14,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AnchorY } from "../extensions/comments.js";
 import { readSuggestion, type ThreadSuggestion } from "../thread-suggestion.js";
-import { buildPointer } from "../pointer.js";
+import { buildPointer, type HumanEditPointerSummary } from "../pointer.js";
 import { CommentDraftController, type PendingDraft } from "../comment-draft.js";
 import { partitionThreads } from "../thread-state.js";
-import type { CommentMessage, CommentThread, ComposerPointer, Mark } from "../types.js";
+import { isActionableMarkKind, type CommentMessage, type CommentThread, type ComposerPointer, type Mark } from "../types.js";
 import { DirectNoteEditor, getDirectEditableSoloMessage } from "./DirectNoteEditor.js";
 
 export interface CommentRailProps {
@@ -55,6 +55,8 @@ export interface CommentRailProps {
   onCompose(pointer: ComposerPointer): void;
   /** Document revision handed to the AI (baselineHash) so it can check staleness. */
   revision?: string;
+  /** Optional summary of direct human edits since the last AI turn (Track 2). */
+  humanEdits?: HumanEditPointerSummary | null;
   /** 「生成修改建议」: the same threads, with intent `suggest`. */
   onSuggest?(pointer: ComposerPointer): void;
   onReviewSuggestion?(thread: CommentThread, edit: ThreadSuggestion): void;
@@ -226,6 +228,10 @@ export function CommentRail(props: CommentRailProps) {
   const selectableThreads = aiHandledOpen ? [...pending, ...aiHandled] : pending;
   const selected = selectableThreads.filter((t) => checked.has(t.id));
   const target = multiSelect ? selected : pending;
+  const actionableMarks = useMemo(
+    () => (props.marks ?? []).filter((m) => isActionableMarkKind(m.kind) && !m.orphaned),
+    [props.marks],
+  );
   const navThreads = pending.length > 0 ? pending : aiHandledOpen ? aiHandled : [];
   const activeNavIndex = activeId ? navThreads.findIndex((t) => t.id === activeId) : -1;
 
@@ -271,12 +277,20 @@ export function CommentRail(props: CommentRailProps) {
   };
 
   const compose = (intent: "discuss" | "suggest" = "discuss") => {
-    if (target.length === 0) return;
+    if (target.length === 0 && actionableMarks.length === 0) return;
     const ids = target.map((t) => t.id);
-    const pointer = buildPointer({ workdir: props.workdir, file: props.file, threads: target, marks: props.marks, intent, revision: props.revision });
+    const pointer = buildPointer({
+      workdir: props.workdir,
+      file: props.file,
+      threads: target,
+      marks: props.marks,
+      intent,
+      revision: props.revision,
+      humanEdits: props.humanEdits,
+    });
     if (intent === "suggest" && props.onSuggest) props.onSuggest(pointer);
     else props.onCompose(pointer);
-    props.onHandOff?.(ids);
+    if (ids.length > 0) props.onHandOff?.(ids);
     setChecked(new Set());
     setMultiSelect(false);
   };
@@ -307,7 +321,7 @@ export function CommentRail(props: CommentRailProps) {
     });
   };
 
-  const showFooter = !archiveOpen && (pending.length > 0 || multiSelect);
+  const showFooter = !archiveOpen && (pending.length > 0 || multiSelect || actionableMarks.length > 0);
   const handledOnly = !archiveOpen && pending.length === 0 && !props.draft && aiHandled.length > 0;
 
   return (
@@ -570,20 +584,34 @@ export function CommentRail(props: CommentRailProps) {
               <button
                 type="button"
                 className="ds-btn"
-                disabled={target.length === 0}
+                disabled={target.length === 0 && actionableMarks.length === 0}
                 onClick={() => compose("suggest")}
-                title={multiSelect ? "让 AI 根据勾选的批注生成逐处可审的修改建议" : "让 AI 根据全部待处理批注生成修改建议"}
+                title={
+                  target.length === 0 && actionableMarks.length > 0
+                    ? "让 AI 根据划出的待改标记生成逐处可审的修改建议"
+                    : multiSelect
+                      ? "让 AI 根据勾选的批注生成逐处可审的修改建议"
+                      : "让 AI 根据全部待处理批注生成修改建议"
+                }
               >
                 修改建议
               </button>
               <button
                 type="button"
                 className="ds-btn ds-btn-primary"
-                disabled={target.length === 0}
+                disabled={target.length === 0 && actionableMarks.length === 0}
                 onClick={() => compose("discuss")}
-                title={multiSelect ? "把勾选的批注发给左侧对话" : "把全部待处理批注发给左侧对话"}
+                title={
+                  target.length === 0 && actionableMarks.length > 0
+                    ? "把这批待改划线标记（AI 味重 / 需重写）发给 AI 直接修改"
+                    : multiSelect
+                      ? "把勾选的批注发给左侧对话"
+                      : "把全部待处理批注发给左侧对话"
+                }
               >
-                与 AI 讨论{multiSelect ? `这 ${selected.length} 条` : `这 ${pending.length} 条`}
+                {target.length === 0 && actionableMarks.length > 0
+                  ? `发给 AI 修改 (${actionableMarks.length} 处标记)`
+                  : `与 AI 讨论${multiSelect ? `这 ${selected.length} 条` : `这 ${pending.length} 条`}`}
               </button>
             </div>
           </div>

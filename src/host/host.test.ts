@@ -114,7 +114,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers thirty-nine exact routes, seven flat tools and the bundled skill", () => {
+  it("registers thirty-nine exact routes, eight flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
@@ -160,7 +160,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       expect(route.requestBody).toBe("buffered");
       expect(["GET", "HEAD", "POST"]).toContain(route.methods[0]);
     }
-    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add", "doc_history_list", "doc_history_read"]);
+    expect(fake.tools.map((t) => t.name)).toEqual(["comments_list", "marks_list", "comments_reply", "comments_resolve", "comments_add", "doc_history_list", "doc_history_read", "doc_history_edit_pairs"]);
     for (const tool of fake.tools) {
       expect(JSON.stringify(tool.parameters)).not.toMatch(/\$ref|anyOf|oneOf/);
       expect(typeof tool.output.render).toBe("function");

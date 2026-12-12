@@ -5,7 +5,7 @@
  */
 import { z } from "zod";
 import type { CommentService } from "./comments/service.js";
-import { MARK_MEANINGS } from "./comments/schema.js";
+import { MARK_MEANINGS, isActionableMarkKind } from "./comments/schema.js";
 
 export interface DocTool {
   name: string;
@@ -99,6 +99,12 @@ const HistoryReadArgs = z.object({
   snapshotId: z.string().min(1),
   diffWithCurrent: z.boolean().default(true),
 });
+const HistoryEditPairsArgs = z.object({
+  workdir: z.string().optional(),
+  file: z.string().optional(),
+  limit: z.number().int().positive().max(100).default(30),
+  sinceDays: z.number().int().positive().max(365).default(30),
+});
 
 const threadOutput = object(
   {
@@ -183,7 +189,8 @@ const marksOutput = object(
             items: object(
               {
                 id: str("Stable mark id."),
-                kind: optEnum(["keep", "like", "note"], "keep = must stay verbatim; like = a style the human prefers; note = a detail the human cares about."),
+                kind: optEnum(["keep", "like", "note", "ai_tone", "rewrite"], "Actionable: ai_tone = overly AI-sounding, rewrite = poorly written. Reference: keep = verbatim, like = preferred style, note = detail to keep accurate."),
+                actionable: { type: "boolean", description: "True for rewrite targets (ai_tone, rewrite); false for reference signals (keep, like, note)." },
                 meaning: str("What the kind asks of you."),
                 orphaned: { type: "boolean", description: "True when the marked text could not be found again; ask the human instead of guessing." },
                 currentStartLine: optInt("1-based start line in the current text."),
@@ -192,7 +199,7 @@ const marksOutput = object(
                 originalQuote: optStr("The first quote, when the human has since reattached the mark."),
                 note: optStr("The human's reason, when given."),
               },
-              ["id", "kind", "meaning", "orphaned", "exact"],
+              ["id", "kind", "actionable", "meaning", "orphaned", "exact"],
               "One highlighter mark.",
             ),
           },
@@ -239,7 +246,7 @@ export function createCommentTools(service: CommentService): DocTool[] {
     {
       name: "marks_list",
       description:
-        "List the human's highlighter marks on a document (or every marked document) before you rewrite, summarise or translate it. keep = the passage must stay verbatim; like = a style the human prefers, match it in new text; note = a detail to keep accurate. Marks are signals, not tasks: never reply to or resolve them, just respect them.",
+        "List the human's highlighter marks on a document (or every marked document) before you rewrite, summarise or translate it. Actionable marks (`ai_tone` = sounds overly AI-generated, `rewrite` = poorly written/awkward) are passages the human wants rewritten. Reference marks (`keep` = stay verbatim, `like` = match this preferred voice, `note` = keep accurate) are guardrails/positive examples.",
       parameters: object(
         {
           file: optStr("Workspace-relative path of one document; omit to scan every marked document."),
@@ -258,6 +265,7 @@ export function createCommentTools(service: CommentService): DocTool[] {
             marks: group.marks.map((m) => ({
               id: m.id,
               kind: m.kind,
+              actionable: isActionableMarkKind(m.kind),
               meaning: MARK_MEANINGS[m.kind],
               orphaned: m.orphaned === true,
               ...(m.currentStartLine !== undefined ? { currentStartLine: m.currentStartLine } : {}),
@@ -449,6 +457,73 @@ export function createCommentTools(service: CommentService): DocTool[] {
           ...(snap.entry.label ? { label: snap.entry.label } : {}),
           content: snap.content,
           ...(snap.unifiedDiff !== undefined ? { unifiedDiff: snap.unifiedDiff } : {}),
+        };
+      },
+    },
+    {
+      name: "doc_history_edit_pairs",
+      description:
+        "Read-only: extract high-signal (beforeAi -> afterHuman) rewrite pairs from local version history across one document or the entire workspace, filtering out whitespace and trivial punctuation noise. Use this to distill the human's personal writing style preferences and anti-AI-tone rules.",
+      parameters: object(
+        {
+          file: optStr("Optional workspace-relative document path. Omit to scan all documents with history in the workspace."),
+          limit: optInt("Maximum rewrite pairs to return (default 30, max 100)."),
+          sinceDays: optInt("Only include rewrites within the last N days (default 30)."),
+          workdir: workdir(),
+        },
+        [],
+        "Extract AI-to-human rewrite pairs for style distillation.",
+      ),
+      outputSchema: object(
+        {
+          total: optInt("Number of rewrite pairs returned."),
+          pairs: {
+            type: "array",
+            description: "High-signal rewrite hunks, newest first.",
+            items: object(
+              {
+                file: str("Workspace-relative document path."),
+                fileKind: optEnum(["md", "tex"], "Document format."),
+                fromSnapshotId: str("AI/external snapshot id before human rewrite."),
+                toSnapshotId: str("Human-edited snapshot id after rewrite."),
+                createdAt: str("ISO-8601 timestamp of the human rewrite."),
+                startLine: optInt("Approximate 1-based start line in the rewritten document."),
+                beforeAi: str("Original AI/external wording that the human replaced."),
+                afterHuman: str("Human's preferred rewritten wording."),
+                contextBefore: optStr("Optional preceding line for context."),
+                contextAfter: optStr("Optional following line for context."),
+              },
+              ["file", "fromSnapshotId", "toSnapshotId", "createdAt", "beforeAi", "afterHuman"],
+              "One AI-to-human rewrite pair.",
+            ),
+          },
+        },
+        ["total", "pairs"],
+        "Extracted AI-to-human rewrite pairs.",
+      ),
+      async execute(args) {
+        const a = parse(HistoryEditPairsArgs, args);
+        if (!service.history) return { total: 0, pairs: [] };
+        const res = await service.history.extractEditPairs({
+          workdir: a.workdir,
+          ...(a.file ? { file: a.file } : {}),
+          limit: a.limit,
+          sinceDays: a.sinceDays,
+        });
+        return {
+          total: res.total,
+          pairs: res.pairs.map((p) => ({
+            file: p.file,
+            fileKind: p.fileKind,
+            fromSnapshotId: p.fromSnapshotId,
+            toSnapshotId: p.toSnapshotId,
+            createdAt: p.createdAt,
+            startLine: p.startLine,
+            beforeAi: p.beforeAi,
+            afterHuman: p.afterHuman,
+            ...(p.contextBefore ? { contextBefore: p.contextBefore } : {}),
+            ...(p.contextAfter ? { contextAfter: p.contextAfter } : {}),
+          })),
         };
       },
     },

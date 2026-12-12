@@ -316,26 +316,72 @@ def main() -> int:
                 timeout=5000,
             )
 
-            # 8. Dark theme visual capture with History Compare open (use real Playground dark toggle)
+            # 7b. Track 1: One-click grouped mark popup (`AI 味重` / `需重写`) + 0-comment send to AI
+            # Select text in Section 1 paragraph and click `标记` on the floating capsule
+            para = page.locator(".cm-line", has_text="original motivation paragraph").first
+            box = para.bounding_box()
+            assert box is not None
+            page.mouse.move(box["x"] + 20, box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.mouse.move(box["x"] + 260, box["y"] + box["height"] / 2, steps=8)
+            page.mouse.up()
+            page.wait_for_selector(".ds-capsule", timeout=5000)
+            page.locator(".ds-capsule button", has_text="标记").click()
+            page.wait_for_selector(".ds-markcard", timeout=5000)
+            card_text = page.locator(".ds-markcard").inner_text()
+            for expected_lbl in ["待改", "AI 味重", "需重写", "参考信号", "保留", "佳作", "留意"]:
+                assert expected_lbl in card_text, f"Missing mark menu item {expected_lbl!r}"
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "mark-menu-light.png"))
+
+            # ONE CLICK on `AI 味重` immediately applies wavy orange underline and closes menu!
+            page.locator(".ds-markcard button.ds-mark-ai_tone").click()
+            page.wait_for_selector(".ds-markcard", state="detached", timeout=5000)
+            page.wait_for_selector(".ds-mark-ai_tone", timeout=5000)
+            send_mark_btn = page.locator(".ds-mark-legend button", has_text="发给 AI 修改")
+            assert send_mark_btn.is_visible(), "Expected 0-comment one-click 发给 AI 修改 button"
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "ai-tone-light.png"))
+
+            # Click `发给 AI 修改` and verify left Composer receives actionable mark pointer
+            send_mark_btn.click()
+            time.sleep(0.2)
+            left_pane_text = page.locator("body").inner_text()
+            assert "待改标记 ×1" in left_pane_text, "Expected actionable mark pointer chip in left composer"
+            # Dismiss Playground pointer modal if it opened
+            if page.locator(".ds-modal-backdrop").is_visible():
+                page.locator(".ds-modal-backdrop").click(position={"x": 5, "y": 5})
+                page.wait_for_selector(".ds-modal-backdrop", state="detached", timeout=3000)
+
+            # 8. Dark theme visual capture with History Compare + Track 2 `发差异给 AI` + Track 3 `总结我的改稿偏好`
             page.locator("label", has_text="暗色").click()
             time.sleep(0.2)
+            assert page.locator(".ds-history-panel button", has_text="总结我的改稿偏好").is_visible()
             # Pick a snapshot that differs from INITIAL_MD (the milestone)
             page.locator(".ds-hist-item", has_text="AI 改写后版本").first.click()
             page.wait_for_selector(".ds-history-bar", timeout=8000)
-            time.sleep(0.3)
+            assert page.locator(".ds-history-bar button", has_text="发差异给 AI").is_visible()
+            page.locator(".ds-history-bar button", has_text="发差异给 AI").click()
+            page.wait_for_function(
+                "() => (document.querySelector('.ds-toast')?.textContent || '').includes('已将手改差异插入左侧对话')",
+                timeout=5000,
+            )
+            time.sleep(0.2)
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "history-compare-dark.png"))
 
             browser.close()
 
         assert not console_errors, f"Console/page errors: {console_errors}"
-        print("HISTORY & FILE ACTIONS E2E CHECKS PASSED:")
+        print("HISTORY, FILE ACTIONS & AI-TONE MARKS E2E CHECKS PASSED:")
         print(f"  - Initial + external snapshots captured ({snap_count} initial items)")
         print("  - Named milestone created & pinned")
         print("  - Chunk-level pick-back restored Section 1 only + auto pre_restore backup")
         print(f"  - Sibling export copy written: {exported_files[0]}")
         print("  - Full rollback restored exact original document")
         print("  - Overflow `⋯` file actions menu & copy toast verified")
+        print("  - One-click `AI 味重` mark menu + 0-comment `发给 AI 修改` verified")
+        print("  - Track 2 `发差异给 AI` & Track 3 `总结我的改稿偏好` verified")
         return 0
     finally:
         proc.terminate()

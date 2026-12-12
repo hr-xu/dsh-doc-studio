@@ -268,7 +268,9 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
       const anchor = body.anchor;
       if (anchor !== undefined && !isRecord(anchor)) throw new ServiceError("anchor must be an object", 400, "BAD_REQUEST");
       const kind = body.kind;
-      if (kind !== undefined && kind !== "keep" && kind !== "like" && kind !== "note") throw new ServiceError("kind must be one of keep | like | note", 400, "BAD_REQUEST");
+      if (kind !== undefined && kind !== "keep" && kind !== "like" && kind !== "note" && kind !== "ai_tone" && kind !== "rewrite") {
+        throw new ServiceError("kind must be one of keep | like | note | ai_tone | rewrite", 400, "BAD_REQUEST");
+      }
       return service.setMark({
         workdir: typeof body.workdir === "string" ? body.workdir : undefined,
         file: str(typeof body.file === "string" ? body.file : null, "file"),
@@ -318,7 +320,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** A highlighter mark reference as the editor sends it (see `InlineMarkRef` in core). */
 function inlineMarkRef(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  return (value.kind === "keep" || value.kind === "like" || value.kind === "note") && typeof value.quote === "string"
+  return (value.kind === "keep" || value.kind === "like" || value.kind === "note" || value.kind === "ai_tone" || value.kind === "rewrite") && typeof value.quote === "string"
     && typeof value.startLine === "number" && typeof value.endLine === "number" && typeof value.insideSelection === "boolean"
     && (value.note === undefined || typeof value.note === "string");
 }

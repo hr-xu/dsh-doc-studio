@@ -66,21 +66,37 @@ export const CommentThreadSchema = z.object({
 export type CommentThread = z.infer<typeof CommentThreadSchema>;
 
 /**
- * Highlighter mark: an attribute of the text (no lifecycle, nothing to "resolve").
- * Unlike a comment thread it is not a conversation but a signal for whoever edits the document next.
- *  - `keep`: hard constraint — the wording must survive verbatim.
- *  - `like`: style preference — keep it and write new text in this voice.
- *  - `note`: attention — keep the detail accurate; mention it when a change touches it.
+ * Highlighter mark:
+ *  - Reference signals (persistent attributes of the text):
+ *    - `keep`: hard constraint — the wording must survive verbatim.
+ *    - `like`: style preference — keep it and write new text in this voice.
+ *    - `note`: attention — keep the detail accurate; mention it when a change touches it.
+ *  - Actionable rewrite flags (auto-cleared once the passage is rewritten and accepted):
+ *    - `ai_tone`: sounds overly AI-generated / cliché / stiff — rewrite naturally and concretely (align with `like` marks when present).
+ *    - `rewrite`: awkward, weak or poorly written — rewrite for clarity, flow and substance.
  */
-export const MarkKindSchema = z.enum(["keep", "like", "note"]);
+export const MarkKindSchema = z.enum(["keep", "like", "note", "ai_tone", "rewrite"]);
 export type MarkKind = z.infer<typeof MarkKindSchema>;
-export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
-export const MARK_LABELS: Record<MarkKind, string> = { keep: "保留", like: "佳作", note: "留意" };
+export const MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note", "ai_tone", "rewrite"];
+export const ACTIONABLE_MARK_KINDS: readonly MarkKind[] = ["ai_tone", "rewrite"];
+export const REFERENCE_MARK_KINDS: readonly MarkKind[] = ["keep", "like", "note"];
+export function isActionableMarkKind(kind: MarkKind): boolean {
+  return kind === "ai_tone" || kind === "rewrite";
+}
+export const MARK_LABELS: Record<MarkKind, string> = {
+  keep: "保留",
+  like: "佳作",
+  note: "留意",
+  ai_tone: "AI 味重",
+  rewrite: "需重写",
+};
 /** Short machine-facing gloss of each kind, used in prompts and tool output. */
 export const MARK_MEANINGS: Record<MarkKind, string> = {
   keep: "must stay verbatim; never reword, shorten or move it unless the human explicitly asks",
   like: "a style the human likes; keep it and match its voice when writing nearby text",
   note: "a detail the human cares about; keep it accurate and say so when a change touches it",
+  ai_tone: "sounds overly AI-generated (cliché, stiff, inflated or formulaic); rewrite to sound natural, specific and human, matching any 'like' passages",
+  rewrite: "poorly phrased, awkward or weak; diagnose the issue and rewrite cleanly (following the optional note when present)",
 };
 export const MarkNoteMaxLength = 500;
 

@@ -18,6 +18,8 @@ export interface HistoryPanelProps {
   onCreateMilestone: (label: string, includeTexProject: boolean) => Promise<void>;
   onTogglePin: (snapshot: SnapshotEntry) => Promise<void>;
   onRenameLabel: (snapshot: SnapshotEntry, label: string | null) => Promise<void>;
+  onSendDiff?: (snapshot: SnapshotEntry) => Promise<void>;
+  onDistillPreferences?: () => void;
   onRefresh: () => void;
   onClose: () => void;
 }
@@ -84,6 +86,8 @@ export function HistoryPanel({
   onCreateMilestone,
   onTogglePin,
   onRenameLabel,
+  onSendDiff,
+  onDistillPreferences,
   onRefresh,
   onClose,
 }: HistoryPanelProps) {
@@ -272,6 +276,19 @@ export function HistoryPanel({
                         </span>
                       )}
                       <span className="ds-spacer" />
+                      {!isRenaming && !isCurrent && onSendDiff && (
+                        <button
+                          type="button"
+                          className="ds-hist-rename-btn"
+                          title="将此版本到当前正文的精简手改 Diff 发给 AI 参考"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onSendDiff(snap);
+                          }}
+                        >
+                          发差异
+                        </button>
+                      )}
                       {!isRenaming && (
                         <button
                           type="button"
@@ -319,7 +336,18 @@ export function HistoryPanel({
       </div>
 
       <div className="ds-hist-foot">
-        点击任意版本可在左侧红绿对比并整篇回滚或逐块捞回。本地快照随项目存于 <code>.ds-comments/.history/</code>。
+        <div>点击任意版本可在左侧红绿对比并整篇回滚或逐块捞回。本地快照随项目存于 <code>.ds-comments/.history/</code>。</div>
+        {onDistillPreferences && (
+          <button
+            type="button"
+            className="ds-btn ds-hist-distill-btn"
+            disabled={busy}
+            onClick={onDistillPreferences}
+            title="让 AI 批量分析近期「AI 原稿 → 人类手改」的差异对子与佳作/AI味标记，提炼个人写作偏好规范"
+          >
+            总结我的改稿偏好
+          </button>
+        )}
       </div>
     </aside>
   );

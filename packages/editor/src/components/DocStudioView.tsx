@@ -37,8 +37,20 @@ import type {
   PdfRect,
   SnapshotEntry,
   MilestoneGroup,
+  HumanEditSummary,
 } from "../types.js";
-import { fileKind, isSupportedFile, MARK_KINDS, MARK_LABELS, MARK_MEANINGS, type Mark, type MarkKind } from "../types.js";
+import {
+  ACTIONABLE_MARK_KINDS,
+  REFERENCE_MARK_KINDS,
+  fileKind,
+  isActionableMarkKind,
+  isSupportedFile,
+  MARK_KINDS,
+  MARK_LABELS,
+  MARK_MEANINGS,
+  type Mark,
+  type MarkKind,
+} from "../types.js";
 import { CommentRail } from "./CommentRail.js";
 import { HistoryPanel } from "./HistoryPanel.js";
 import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
@@ -190,7 +202,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [threads, setThreads] = useState<CommentThread[]>([]);
   const [marks, setMarks] = useState<Mark[]>([]);
   /** Per-kind visual visibility for highlighter marks (the marks themselves always stay available to AI). */
-  const [visibleMarkKinds, setVisibleMarkKinds] = useState<Record<MarkKind, boolean>>({ keep: true, like: true, note: true });
+  const [visibleMarkKinds, setVisibleMarkKinds] = useState<Record<MarkKind, boolean>>({
+    keep: true,
+    like: true,
+    note: true,
+    ai_tone: true,
+    rewrite: true,
+  });
   /** The kind picker / mark card: `{ target }` creates a mark, `{ markId }` edits one. */
   const [markPop, setMarkPop] = useState<{ target?: MarkTarget; markId?: string; top: number } | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -236,6 +254,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const historyOpenRef = useRef(false);
   historyOpenRef.current = historyOpen;
   const [historySnapshots, setHistorySnapshots] = useState<SnapshotEntry[]>([]);
+  const [humanEditsSummary, setHumanEditsSummary] = useState<HumanEditSummary | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -626,6 +645,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setConflict(null);
         setHistoryCompare(null);
         setHistorySnapshots([]);
+        setHumanEditsSummary(null);
         setHistoryError(null);
         editor.current?.mergeDiff.exit();
         setReview(null);
@@ -996,7 +1016,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       dirtyRef.current = false;
       reanchor();
       if (fileKind(path) === "tex") scheduleTexCompileRef.current();
-      if (historyOpenRef.current) void loadHistoryRef.current();
+      void loadHistoryRef.current();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1043,7 +1063,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (progress.remainingChunks === 0 && fileKind(path) === "tex") {
           scheduleTexCompileRef.current();
         }
-        if (progress.remainingChunks === 0 && historyOpenRef.current) {
+        if (progress.remainingChunks === 0) {
           void loadHistoryRef.current();
         }
       } catch (e) {
@@ -1062,7 +1082,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     setHistoryError(null);
     try {
       const res = await adapter.historyList(workdir, path, { limit: 100 });
-      if (fileRef.current === path) setHistorySnapshots(res.snapshots);
+      if (fileRef.current === path) {
+        setHistorySnapshots(res.snapshots);
+        setHumanEditsSummary(res.humanEditsSinceLastAi ?? null);
+      }
     } catch (e) {
       setHistoryError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1072,8 +1095,88 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   loadHistoryRef.current = loadHistory;
 
   useEffect(() => {
-    if (historyOpen && file) void loadHistory();
-  }, [historyOpen, file, loadHistory]);
+    if (file && adapter.historyList) void loadHistory();
+  }, [historyOpen, file, adapter.historyList, loadHistory]);
+
+  const copyToClipboard = useCallback(
+    async (text: string, label: string) => {
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch {
+        // Fall through to legacy execCommand fallback (handles restricted webviews / headless).
+      }
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) showToast(`已复制${label}`);
+      else setError(`无法写入剪贴板，请手动复制：${text}`);
+    },
+    [showToast],
+  );
+
+  const sendHistoryDiffToAi = useCallback(
+    async (snap: SnapshotEntry) => {
+      const path = fileRef.current;
+      if (!path || !adapter.historySnapshot) return;
+      setHistoryBusy(true);
+      try {
+        const res = await adapter.historySnapshot(workdir, path, snap.id, { diffWithCurrent: true });
+        const rawDiff = (res.unifiedDiff ?? "").trim();
+        if (!rawDiff) {
+          showToast("该版本与当前正文完全一致，暂无差异可发送");
+          return;
+        }
+        const diffLines = rawDiff.split("\n");
+        const truncated = diffLines.length > 140;
+        const snippet = truncated ? `${diffLines.slice(0, 140).join("\n")}\n...（余下 ${diffLines.length - 140} 行已省略，可调用 doc_history_read(snapshotId="${snap.id}", diffWithCurrent=true) 查看完整差异）` : rawDiff;
+        const prompt = [
+          `以下是我相对于历史版本 \`${snap.id}\` 手动修改的差异，请理解我的改写偏好和语气，不要回退这些手改，并在后续写作/修改中与这种风格保持一致：`,
+          `文档：${path}`,
+          ...(workdir && !workdir.startsWith("playground:") ? [`工作目录：${workdir}`] : []),
+          "",
+          "```diff",
+          snippet,
+          "```",
+        ].join("\n");
+        const pointer: ComposerPointer = {
+          text: prompt,
+          summary: {
+            label: `手改差异 · ${snap.label || snap.id}`,
+            title: path,
+            detail: "发送人类手改 Diff 给 AI 参考",
+            body: snippet.slice(0, 160),
+          },
+        };
+        if (onCompose) {
+          onCompose(pointer);
+          showToast("已将手改差异插入左侧对话");
+        } else {
+          await copyToClipboard(prompt, "手改差异指令");
+        }
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [adapter, workdir, onCompose, showToast, copyToClipboard],
+  );
 
   const exitHistoryCompare = useCallback(() => {
     const hc = historyCompareRef.current;
@@ -1251,38 +1354,6 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const isWinPlatform = typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
   const revealMenuLabel = isMacPlatform ? "在 Finder 中显示" : isWinPlatform ? "在资源管理器中显示" : "在文件管理器中显示";
   const revealPdfMenuLabel = isMacPlatform ? "在 Finder 中显示编译 PDF" : "在文件管理器中显示编译 PDF";
-
-  const copyToClipboard = useCallback(
-    async (text: string, label: string) => {
-      let copied = false;
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
-          copied = true;
-        }
-      } catch {
-        // Fall through to legacy execCommand fallback (handles restricted webviews / headless).
-      }
-      if (!copied) {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.setAttribute("readonly", "");
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          copied = document.execCommand("copy");
-          document.body.removeChild(ta);
-        } catch {
-          copied = false;
-        }
-      }
-      if (copied) showToast(`已复制${label}`);
-      else setError(`无法写入剪贴板，请手动复制：${text}`);
-    },
-    [showToast],
-  );
 
   const handleRevealFile = useCallback(
     async (action: "reveal" | "open", target: "doc" | "pdf" = "doc") => {
@@ -1984,13 +2055,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   }, [markPop]);
 
   const markCounts = useMemo(() => {
-    const counts: Record<MarkKind, number> = { keep: 0, like: 0, note: 0 };
+    const counts: Record<MarkKind, number> = { keep: 0, like: 0, note: 0, ai_tone: 0, rewrite: 0 };
     let orphaned = 0;
     for (const mark of effectiveMarks) {
       if (mark.orphaned || (!showTexPdf && (!mark.resolvedRange || mark.resolvedRange.to <= mark.resolvedRange.from))) orphaned += 1;
       else counts[mark.kind] += 1;
     }
-    return { counts, orphaned };
+    const actionableTotal = counts.ai_tone + counts.rewrite;
+    return { counts, orphaned, actionableTotal };
   }, [effectiveMarks, showTexPdf]);
   const editingMark = markPop?.markId ? effectiveMarks.find((m) => m.id === markPop.markId) ?? null : null;
 
@@ -2029,30 +2101,65 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     />
   ) : null;
 
+  const MARK_SHORTCUTS: Record<MarkKind, string> = {
+    keep: "⌘⇧1",
+    like: "⌘⇧2",
+    note: "⌘⇧3",
+    ai_tone: "⌘⇧4",
+    rewrite: "⌘⇧5",
+  };
+  const sendActionableMarksToAi = () => {
+    const path = fileRef.current;
+    if (!path || markCounts.actionableTotal === 0) return;
+    const pointer = buildPointer({
+      workdir,
+      file: path,
+      threads: [],
+      marks: effectiveMarks,
+      intent: "discuss",
+      revision: baselineHash,
+      humanEdits: humanEditsSummary,
+    });
+    if (onCompose) onCompose(pointer);
+    else void copyToClipboard(pointer.text, "待改标记指令");
+  };
+
   const markLegend = (
     <span className={`ds-mark-legend${activeMarkKinds.length === 0 ? " ds-mark-legend-off" : ""}`} role="group" aria-label="荧光笔标记">
-      {MARK_KINDS.map((k) => {
+      {[...ACTIONABLE_MARK_KINDS, ...REFERENCE_MARK_KINDS].map((k) => {
+        const count = markCounts.counts[k];
         const shown = visibleMarkKinds[k];
+        if (count === 0 && shown) return null;
         return (
           <button
             key={k}
             type="button"
             className={`ds-mark-chip ds-mark-${k}${shown ? "" : " ds-mark-chip-off"}`}
-            title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]}${k === "keep" ? " (⌘⇧1)" : k === "like" ? " (⌘⇧2)" : " (⌘⇧3)"} · 点击单独${shown ? "隐藏" : "显示"}（不影响发给 AI）`}
+            title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]} (${MARK_SHORTCUTS[k]}) · 点击单独${shown ? "隐藏" : "显示"}（不影响发给 AI）`}
             onClick={() => setVisibleMarkKinds((prev) => ({ ...prev, [k]: !prev[k] }))}
             aria-pressed={shown}
           >
             <span className="ds-mark-swatch" />
-            {MARK_LABELS[k]} {markCounts.counts[k]}
+            {MARK_LABELS[k]} {count}
           </button>
         );
       })}
+      {markCounts.actionableTotal > 0 && (
+        <button
+          type="button"
+          className="ds-mark-chip ds-mark-chip-send"
+          title="将文中划出的「AI 味重 / 需重写」待改标记一键发给 AI 批量修改（无需写批注）"
+          onClick={sendActionableMarksToAi}
+        >
+          发给 AI 修改 ({markCounts.actionableTotal})
+        </button>
+      )}
       {!allMarksVisible && (
         <button
           type="button"
           className="ds-mark-chip ds-mark-chip-reset"
-          title="恢复显示全部三类荧光笔标记"
-          onClick={() => setVisibleMarkKinds({ keep: true, like: true, note: true })}
+          title="恢复显示全部荧光笔标记"
+          onClick={() => setVisibleMarkKinds({ keep: true, like: true, note: true, ai_tone: true, rewrite: true })}
         >
           全部显示
         </button>
@@ -2692,6 +2799,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           恢复整个项目（{historyCompare.group.files.length} 文件）
         </button>
       )}
+      {historyCompare.snapshotContent !== historyCompare.currentContent && (
+        <button
+          type="button"
+          className="ds-btn"
+          disabled={historyBusy}
+          onClick={() => void sendHistoryDiffToAi(historyCompare.snapshot)}
+          title="把此历史版本到当前版本的精简手改 Diff 发给 AI，让它理解你的修改偏好"
+        >
+          发差异给 AI
+        </button>
+      )}
       {adapter.historyExport && (
         <button
           type="button"
@@ -2898,6 +3016,35 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             onCreateMilestone={handleCreateMilestone}
             onTogglePin={handleTogglePin}
             onRenameLabel={handleRenameLabel}
+            onSendDiff={sendHistoryDiffToAi}
+            onDistillPreferences={() => {
+              const path = fileRef.current;
+              const prompt = [
+                "请帮我复盘近期积累的人类手改记录，提炼一份简洁可复用的「个人写作偏好与去 AI 味准则」（供后续写作参考）：",
+                ...(path ? [`当前文档：${path}`] : []),
+                ...(workdir && !workdir.startsWith("playground:") ? [`工作目录：${workdir}`] : []),
+                "",
+                "请按以下步骤操作：",
+                "1. 先调用 `doc_history_edit_pairs` 读取近期高价值的「AI 原稿 → 人类手改」成对修改样本；",
+                "2. 同时调用 `marks_list` 查看我标过的「佳作（正样本）」和「AI 味重 / 需重写（负样本）」；",
+                "3. 按文体（如中文汇报 / 英文学术论文）归纳出 5–10 条具体、可执行的表达偏好和避坑清单（附 1–2 个前后对照例句），先给我审阅确认，不要直接修改正文。",
+              ].join("\n");
+              const pointer: ComposerPointer = {
+                text: prompt,
+                summary: {
+                  label: "总结改稿偏好",
+                  title: path ?? workdir,
+                  detail: "从历史手改 Diff 蒸馏写作规范",
+                  body: "调用 doc_history_edit_pairs + marks_list 归纳个人写作偏好",
+                },
+              };
+              if (onCompose) {
+                onCompose(pointer);
+                showToast("已将「总结改稿偏好」指令插入左侧对话");
+              } else {
+                void copyToClipboard(prompt, "总结改稿偏好指令");
+              }
+            }}
             onRefresh={() => void loadHistory()}
             onClose={() => {
               if (historyCompare) exitHistoryCompare();
@@ -3004,6 +3151,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             if (kind === "tex") void refreshTexAnnotations();
           }}
           revision={baselineHash}
+          humanEdits={humanEditsSummary}
           onCompose={(pointer) => {
             if (onCompose) onCompose(pointer);
             else void navigator.clipboard?.writeText(pointer.text);
@@ -3032,7 +3180,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   );
 });
 
-/** Kind picker (new mark) and mark card (existing mark): choose a kind, add a reason, or remove. */
+/** Kind picker (one-click grouped popup for new marks) & edit card (existing mark). */
 function MarkCard(props: {
   top: number;
   kind: MarkKind;
@@ -3054,12 +3202,44 @@ function MarkCard(props: {
   const [note, setNote] = useState(props.note);
   useEffect(() => { setKind(props.kind); setNote(props.note); }, [props.kind, props.note]);
   const dirty = !props.existing || kind !== props.kind || note !== props.note;
+  const shortcuts: Record<MarkKind, string> = {
+    keep: "⌘⇧1",
+    like: "⌘⇧2",
+    note: "⌘⇧3",
+    ai_tone: "⌘⇧4",
+    rewrite: "⌘⇧5",
+  };
+  const renderOption = (k: MarkKind) => (
+    <button
+      key={k}
+      type="button"
+      role={props.existing ? "radio" : "menuitem"}
+      aria-checked={props.existing ? kind === k : undefined}
+      disabled={props.busy}
+      className={`ds-mark-opt ds-mark-${k}${props.existing && kind === k ? " ds-on" : ""}`}
+      onClick={() => {
+        if (!props.existing) {
+          // One-click instant mark for new selections (zero typing required; optional note respected if already typed)
+          props.onSave(k, note);
+        } else {
+          setKind(k);
+        }
+      }}
+    >
+      <span className="ds-mark-swatch" />
+      <span className="ds-mark-opt-body">
+        <span className="ds-mark-opt-label">{MARK_LABELS[k]}</span>
+        <span className="ds-mark-opt-hint">{MARK_MEANINGS[k]}</span>
+      </span>
+      <span className="ds-mark-opt-key">{shortcuts[k]}</span>
+    </button>
+  );
   return (
     <div
       className="ds-markcard"
-      style={{ top: `clamp(8px, ${props.top}px, max(8px, calc(100% - 340px)))` }}
+      style={{ top: `clamp(8px, ${props.top}px, max(8px, calc(100% - 400px)))` }}
       role="dialog"
-      aria-label={props.existing ? "标记" : "荧光笔标记"}
+      aria-label={props.existing ? "编辑标记" : "选择荧光笔标记"}
       onKeyDown={(e) => {
         e.stopPropagation();
         if (CommentDraftController.isComposing(e)) return;
@@ -3075,28 +3255,32 @@ function MarkCard(props: {
       }}
     >
       <div className="ds-markcard-title">
-        <span>{props.existing ? "标记" : "荧光笔标记"}</span>
+        <span>{props.existing ? "编辑标记" : "选择标记（单击即标）"}</span>
         <span className="ds-spacer" />
         <button type="button" className="ds-btn ds-icon-btn" aria-label="关闭" onClick={props.onClose}>✕</button>
       </div>
-      <div className="ds-markcard-kinds" role="radiogroup" aria-label="标记类型">
-        {MARK_KINDS.map((k) => (
-          <button key={k} type="button" role="radio" aria-checked={kind === k} className={`ds-mark-kind ds-mark-${k}${kind === k ? " ds-on" : ""}`} onClick={() => setKind(k)}>
-            <span className="ds-mark-swatch" />
-            <span className="ds-mark-kind-label">{MARK_LABELS[k]}</span>
-            <span className="ds-mark-kind-hint">{MARK_MEANINGS[k]}</span>
-          </button>
-        ))}
+      <div className="ds-markcard-group-label">待改（发给 AI 批量重写）</div>
+      <div className="ds-markcard-list" role={props.existing ? "radiogroup" : "menu"} aria-label="待改型标记">
+        {ACTIONABLE_MARK_KINDS.map(renderOption)}
       </div>
-      {props.originalQuote && props.originalQuote !== props.excerpt && <div className="ds-markcard-excerpt" title={props.originalQuote}>最初标记 · {props.originalQuote}</div>}
-      <div className="ds-markcard-excerpt" title={props.excerpt}>{props.pending ? `上次关联 · ${props.excerpt}` : props.excerpt}</div>
-      {props.pending && <div className="ds-markcard-excerpt" title={props.candidate}>{props.candidate ? `候选文字 · ${props.candidate}` : "找不到合适的候选文字。"}</div>}
-      {props.onReselect && <button type="button" className="ds-btn" disabled={props.busy} onClick={props.onReselect}>重新选择文字</button>}
+      <div className="ds-markcard-sep" role="separator" />
+      <div className="ds-markcard-group-label">参考信号（风格与保护）</div>
+      <div className="ds-markcard-list" role={props.existing ? "radiogroup" : "menu"} aria-label="参考型标记">
+        {REFERENCE_MARK_KINDS.map(renderOption)}
+      </div>
+      {props.existing && (
+        <>
+          {props.originalQuote && props.originalQuote !== props.excerpt && <div className="ds-markcard-excerpt" title={props.originalQuote}>最初标记 · {props.originalQuote}</div>}
+          <div className="ds-markcard-excerpt" title={props.excerpt}>{props.pending ? `上次关联 · ${props.excerpt}` : props.excerpt}</div>
+          {props.pending && <div className="ds-markcard-excerpt" title={props.candidate}>{props.candidate ? `候选文字 · ${props.candidate}` : "找不到合适的候选文字。"}</div>}
+          {props.onReselect && <button type="button" className="ds-btn" disabled={props.busy} onClick={props.onReselect}>重新选择文字</button>}
+        </>
+      )}
       <input
         className="ds-markcard-note"
         value={note}
         aria-label="标记理由（可选）"
-        placeholder="一句话理由（可选，AI 会参考）"
+        placeholder={props.existing ? "一句话理由（可选，AI 会参考）" : "可选：先写一句话理由，再点上方类型即标"}
         maxLength={500}
         onChange={(e) => setNote(e.target.value)}
         onKeyDown={(e) => {
@@ -3109,22 +3293,23 @@ function MarkCard(props: {
           }
           if (e.key === "Enter" && !props.busy) {
             if (props.onConfirmLocation) props.onConfirmLocation(kind, note);
-            else if (dirty) props.onSave(kind, note);
+            else if (props.existing && dirty) props.onSave(kind, note);
+            else if (!props.existing) props.onSave("ai_tone", note);
           }
         }}
       />
       {props.error && <div className="ds-markcard-error">{props.error}</div>}
-      <div className="ds-markcard-actions">
-        {props.existing ? (
+      {props.existing && (
+        <div className="ds-markcard-actions">
           <button type="button" className="ds-btn ds-btn-danger" disabled={props.busy} onClick={props.onRemove}>移除标记</button>
-        ) : <span />}
-        <span className="ds-spacer" />
-        <button type="button" className="ds-btn" onClick={props.onClose}>取消</button>
-        {props.onConfirmLocation && <button type="button" className="ds-btn ds-btn-primary" disabled={props.busy} onClick={() => props.onConfirmLocation?.(kind, note)}>确认关联</button>}
-        <button type="button" className={props.onConfirmLocation ? "ds-btn" : "ds-btn ds-btn-primary"} disabled={props.busy || !dirty} onClick={() => props.onSave(kind, note)}>
-          {props.busy ? "保存中…" : props.existing ? "保存" : "添加标记"}
-        </button>
-      </div>
+          <span className="ds-spacer" />
+          <button type="button" className="ds-btn" onClick={props.onClose}>取消</button>
+          {props.onConfirmLocation && <button type="button" className="ds-btn ds-btn-primary" disabled={props.busy} onClick={() => props.onConfirmLocation?.(kind, note)}>确认关联</button>}
+          <button type="button" className={props.onConfirmLocation ? "ds-btn" : "ds-btn ds-btn-primary"} disabled={props.busy || !dirty} onClick={() => props.onSave(kind, note)}>
+            {props.busy ? "保存中…" : "保存"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

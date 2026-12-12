@@ -112,4 +112,38 @@ describe("buildPointer with marks", () => {
     expect(buildPointerPrompt({ workdir: "/w", file: "paper.md", threads })).not.toContain("荧光笔");
     expect(buildPointerPrompt({ workdir: "/w", file: "paper.md", threads, marks: [mark({})], intent: "suggest" })).not.toContain("荧光笔");
   });
+
+  it("supports 0-comment actionable marks (ai_tone / rewrite) and appends the 1-line human edit reminder", () => {
+    const prompt = buildPointerPrompt({
+      workdir: "/w",
+      file: "paper.md",
+      threads: [],
+      marks: [
+        mark({ id: "k_ai", kind: "ai_tone", anchor: { exact: "This paradigm empowers everything.", prefix: "", suffix: "" } }),
+        mark({ id: "k_rw", kind: "rewrite", note: "too vague", anchor: { exact: "It works very well.", prefix: "", suffix: "" } }),
+        mark({ id: "k_like", kind: "like", anchor: { exact: "Macro-F1 rises by 16.09%.", prefix: "", suffix: "" } }),
+      ],
+      humanEdits: {
+        baseSnapshotId: "snap_base01",
+        addedLines: 4,
+        removedLines: 2,
+        changedLineRanges: ["L12-L15"],
+      },
+    });
+    expect(prompt).toContain("【待修改内容】");
+    expect(prompt).toContain("【AI 味重】共 1 处");
+    expect(prompt).toContain("【需重写】共 1 处");
+    expect(prompt).toContain("【佳作】共 1 处");
+    expect(prompt).toContain("doc_history_read");
+    expect(prompt).toContain("snap_base01");
+    expect(prompt).not.toContain("comments_list");
+
+    const ptr = buildPointer({
+      workdir: "/w",
+      file: "paper.md",
+      threads: [],
+      marks: [mark({ id: "k_ai", kind: "ai_tone" })],
+    });
+    expect(ptr.summary.label).toBe("待改标记 ×1");
+  });
 });
