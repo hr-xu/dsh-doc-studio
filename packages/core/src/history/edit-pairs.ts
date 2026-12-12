@@ -34,12 +34,36 @@ function normalizeForNoiseCheck(text: string): string {
     .toLowerCase();
 }
 
-/** True when a hunk is just whitespace, punctuation, or a 1–2 char typo tweak. */
+function smallEditDistance(a: string, b: string, maxDist = 2): boolean {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return false;
+  if (m > 200 || n > 200) return false;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return false;
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n]! <= maxDist;
+}
+
+/** True when a hunk is just whitespace, punctuation, or a 1–2 char typo/spelling tweak. */
 export function isLowSignalNoise(before: string, after: string): boolean {
   const a = normalizeForNoiseCheck(before);
   const b = normalizeForNoiseCheck(after);
   if (a === b) return true;
   if (Math.abs(a.length - b.length) <= 2 && (a.includes(b) || b.includes(a))) return true;
+  if (smallEditDistance(a, b, 2)) return true;
   // Require at least some real prose/content change
   if (before.trim().length < 4 && after.trim().length < 4) return true;
   return false;
@@ -53,10 +77,8 @@ export function extractHunkPairs(
   if (oldText === newText) return [];
   const a = oldText.replace(/\r\n/g, "\n").split("\n");
   const b = newText.replace(/\r\n/g, "\n").split("\n");
-  const maxLines = 2500;
-  if (a.length > maxLines || b.length > maxLines) return [];
 
-  // Prefix/suffix trim
+  // Prefix/suffix trim FIRST so editing a few lines inside a 5,000+ line paper still extracts cleanly!
   let prefix = 0;
   const minLen = Math.min(a.length, b.length);
   while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
@@ -213,12 +235,19 @@ export async function collectAiToHumanEditPairs(
     for (let i = 0; i < chrono.length - 1; i++) {
       const prev = chrono[i]!;
       if (!AI_ORIGIN_REASONS.has(prev.reason)) continue;
-      // Walk forward across consecutive human manual/sync_resolved edits until the next non-human event
+      // Walk forward across consecutive human edits (ignoring metadata-only milestone/pre_restore entries)
       let humanEnd: SnapshotEntry | null = null;
       let j = i + 1;
-      while (j < chrono.length && HUMAN_EDIT_REASONS.has(chrono[j]!.reason)) {
-        humanEnd = chrono[j]!;
-        j++;
+      while (j < chrono.length) {
+        const cur = chrono[j]!;
+        if (HUMAN_EDIT_REASONS.has(cur.reason)) {
+          humanEnd = cur;
+          j++;
+        } else if (cur.reason === "milestone" || cur.reason === "pre_restore") {
+          j++;
+        } else {
+          break;
+        }
       }
       if (!humanEnd) continue;
       i = j - 1;

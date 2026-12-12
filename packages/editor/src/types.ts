@@ -18,6 +18,8 @@ export interface PdfAnchorHint {
   page: number;
   rects: PdfRect[];
   kind: "text" | "region";
+  /** PDF build version at creation time; stale hints fall back to live SyncTeX rects. */
+  pdfVersion?: string;
 }
 
 /** W3C TextQuoteSelector-style anchor captured from an editor selection. */
@@ -263,7 +265,7 @@ export interface DocStudioAdapter {
   listFiles(workdir: string): Promise<FileListPayload>;
   openDoc(workdir: string, file: string): Promise<DocPayload>;
   /** `expectedHash` (the loaded baselineHash) makes a stale save fail with 409 VERSION_CONFLICT. */
-  saveDoc(workdir: string, file: string, content: string, options?: { expectedHash?: string }): Promise<{ ok: true; baselineHash: string; content?: string; updatedDocText?: string }>;
+  saveDoc(workdir: string, file: string, content: string, options?: { expectedHash?: string; historyReason?: "manual" | "ai_edit" }): Promise<{ ok: true; baselineHash: string; content?: string; updatedDocText?: string }>;
   addComment(input: AddCommentInput): Promise<ThreadMutationResult>;
   replyComment(input: ReplyInput): Promise<ThreadMutationResult>;
   resolveComment(input: ResolveInput): Promise<ThreadMutationResult>;

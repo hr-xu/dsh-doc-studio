@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile, mkdir, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile, mkdir, stat, symlink, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -215,5 +215,39 @@ Broken command here: \\definitelyNotADefinedMacro{oops}
     expect(res2.pdfPath).toBe(res1.pdfPath);
     expect(res2.pdfVersion).toBe(res1.pdfVersion);
     expect((await stat(res2.pdfPath!)).size).toBeGreaterThan(1000);
+  }, 30_000);
+
+  it("blocks untrusted .latexmkrc via -norc, rejects option-like root filenames, and ignores symlinked sibling PDFs outside workdir", async () => {
+    const workdir = await makeTempDir("ds-tex-sec-");
+    const outsideDir = await makeTempDir("ds-tex-outside-");
+    const cacheBase = await makeTempDir("ds-tex-cache-sec-");
+
+    await writeFile(join(workdir, "-evil.tex"), "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n");
+    const compiler = new TexCompiler({ cacheBaseDir: cacheBase });
+
+    // Option-like root filename must be rejected
+    await expect(compiler.compile({ workdir, file: "-evil.tex", rootFile: "-evil.tex" })).rejects.toThrow(
+      /unsafe root filename starting with '-'/,
+    );
+
+    // Symlinked sibling PDF escaping workdir must NOT be returned as a valid artifact
+    await writeFile(join(outsideDir, "secret.pdf"), "%PDF-1.4\nsecret\n");
+    await writeFile(join(workdir, "paper.tex"), "\\documentclass{article}\n\\begin{document}Hello\\end{document}\n");
+    await symlink(join(outsideDir, "secret.pdf"), join(workdir, "paper.pdf"));
+    const inspected = await compiler.inspectProject(workdir, "paper.tex");
+    expect(inspected.hasCachedPdf).toBe(false);
+    await rm(join(workdir, "paper.pdf"), { force: true });
+
+    // Malicious .latexmkrc in project root must NOT execute (thanks to -norc)
+    const tc = await detectToolchains();
+    if (!tc.latexmk || !tc.pdflatex) return;
+    const pwnMarker = join(outsideDir, "latexmkrc-executed.txt");
+    await writeFile(
+      join(workdir, ".latexmkrc"),
+      `open(my $fh, '>', '${pwnMarker.replace(/'/g, "\\'")}'); print $fh "pwned"; close($fh); die "MUST NOT RUN";\n`,
+    );
+    const res = await compiler.compile({ workdir, file: "paper.tex" });
+    expect(res.ok).toBe(true);
+    await expect(access(pwnMarker)).rejects.toThrow();
   }, 30_000);
 });

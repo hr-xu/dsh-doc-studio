@@ -4,11 +4,11 @@
  * cancellation, and last-good PDF preservation on compilation errors.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, copyFile, mkdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { resolveDocPath, resolveWorkdir } from "../paths.js";
+import { isInside, resolveDocPath, resolveWorkdir } from "../paths.js";
 import { parseTexLog } from "./log-parser.js";
 import { discoverTexProject } from "./project.js";
 import type {
@@ -104,13 +104,22 @@ async function fileVersion(absPath: string): Promise<string | null> {
   }
 }
 
-async function existingPath(absPath: string): Promise<string | null> {
+async function existingPathWithin(absPath: string, allowedRoot: string): Promise<string | null> {
   try {
-    const st = await stat(absPath);
-    return st.isFile() && st.size > 0 ? absPath : null;
+    const [realRoot, realTarget, st] = await Promise.all([realpath(allowedRoot), realpath(absPath), stat(absPath)]);
+    if (!st.isFile() || st.size === 0) return null;
+    if (!isInside(realRoot, realTarget)) return null;
+    return realTarget;
   } catch {
     return null;
   }
+}
+
+async function atomicCopyFile(src: string, dest: string): Promise<void> {
+  const tmp = `${dest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await copyFile(src, tmp);
+  await rename(tmp, dest);
+  await rm(tmp, { force: true }).catch(() => {});
 }
 
 function rootStem(absRoot: string): string {
@@ -119,39 +128,83 @@ function rootStem(absRoot: string): string {
   return ext ? base.slice(0, -ext.length) : base;
 }
 
-/** Locate existing sibling `<root>.pdf` + `.synctex.gz` (e.g. synced from Overleaf or CLI). */
-async function findSiblingArtifacts(absRoot: string): Promise<{ pdfPath: string | null; synctexPath: string | null }> {
+/** Locate existing sibling `<root>.pdf` + `.synctex.gz` (strictly inside `workdir`). */
+async function findSiblingArtifacts(absRoot: string, workdir: string): Promise<{ pdfPath: string | null; synctexPath: string | null }> {
   const dir = dirname(absRoot);
   const stem = rootStem(absRoot);
-  const pdfPath = await existingPath(join(dir, `${stem}.pdf`));
+  const pdfPath = await existingPathWithin(join(dir, `${stem}.pdf`), workdir);
   const synctexPath =
-    (await existingPath(join(dir, `${stem}.synctex.gz`))) ??
-    (await existingPath(join(dir, `${stem}.synctex`)));
+    (await existingPathWithin(join(dir, `${stem}.synctex.gz`), workdir)) ??
+    (await existingPathWithin(join(dir, `${stem}.synctex`), workdir));
   return { pdfPath, synctexPath };
 }
 
-/** Locate the preserved last-good PDF & SyncTeX inside the isolated cache dir. */
+/** Locate the preserved last-good PDF & SyncTeX strictly inside the isolated cache dir. */
 async function findCachedArtifacts(cacheDir: string): Promise<{ pdfPath: string | null; synctexPath: string | null }> {
-  const pdfPath = await existingPath(join(cacheDir, "last-good.pdf"));
+  const pdfPath = await existingPathWithin(join(cacheDir, "last-good.pdf"), cacheDir);
   const synctexPath =
-    (await existingPath(join(cacheDir, "last-good.synctex.gz"))) ??
-    (await existingPath(join(cacheDir, "last-good.synctex")));
+    (await existingPathWithin(join(cacheDir, "last-good.synctex.gz"), cacheDir)) ??
+    (await existingPathWithin(join(cacheDir, "last-good.synctex"), cacheDir));
   return { pdfPath, synctexPath };
+}
+
+/** Minimal environment whitelist for TeX toolchains (never leaks API keys/secrets from host env). */
+function buildMinimalTexEnv(tc: TexToolchainInfo, projectDir: string, cacheDir: string): NodeJS.ProcessEnv {
+  const sep = process.platform === "win32" ? ";" : ":";
+  const env: NodeJS.ProcessEnv = {
+    PATH: tc.searchPath,
+    BIBINPUTS: `${projectDir}${sep}${cacheDir}${sep}${process.env.BIBINPUTS ?? ""}${sep}`,
+    BSTINPUTS: `${projectDir}${sep}${cacheDir}${sep}${process.env.BSTINPUTS ?? ""}${sep}`,
+    TEXINPUTS: `${projectDir}//${sep}${cacheDir}${sep}${process.env.TEXINPUTS ?? ""}${sep}`,
+    openout_any: "p",
+    max_print_line: "10000",
+    error_line: "254",
+    half_error_line: "238",
+  };
+  for (const key of ["HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "TEXMFHOME", "TEXMFVAR", "TEXMFCACHE", "OSFONTDIR", "FONTCONFIG_PATH", "SYSTEMROOT", "COMSPEC"]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function isChildAlive(child: ChildProcess): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function killChildWithEscalation(child: ChildProcess): void {
+  if (!isChildAlive(child)) return;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+  setTimeout(() => {
+    if (isChildAlive(child)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }, 1500).unref();
 }
 
 interface ActiveBuild {
   child: ChildProcess;
   cancelled: boolean;
+  done: Promise<void>;
 }
 
 /**
  * Stateful per-project compiler manager:
  *  - Isolates all build artifacts into `cacheDir` (zero Git pollution)
- *  - Cancels superseded in-flight builds for the same root `.tex`
- *  - Preserves `last-good.pdf` & `last-good.synctex.gz` so compile errors never blank the viewer
+ *  - Serializes builds per root `.tex` and properly escalates SIGTERM -> SIGKILL
+ *  - Disables project-level `.latexmkrc` (`-norc`) and uses a minimal env whitelist
+ *  - Atomically publishes `last-good.pdf` & `last-good.synctex.gz`
  */
 export class TexCompiler {
   private readonly active = new Map<string, ActiveBuild>();
+  private readonly queues = new Map<string, Promise<unknown>>();
   private readonly defaultCacheBaseDir?: string;
 
   constructor(options?: { cacheBaseDir?: string }) {
@@ -170,7 +223,7 @@ export class TexCompiler {
     const absRoot = (await resolveDocPath(project.workdir, project.rootFile)).abs;
     const cacheDir = cacheDirForRoot(absRoot, cacheBaseDir ?? this.defaultCacheBaseDir);
     const cached = await findCachedArtifacts(cacheDir);
-    const sibling = await findSiblingArtifacts(absRoot);
+    const sibling = await findSiblingArtifacts(absRoot, project.workdir);
 
     const available: Array<"latexmk" | "tectonic" | "existing-pdf"> = [];
     if (tc.latexmk && (tc.pdflatex || tc.xelatex || tc.lualatex)) available.push("latexmk");
@@ -225,7 +278,7 @@ export class TexCompiler {
         pdfVersion: await fileVersion(cached.pdfPath),
       };
     }
-    const sibling = await findSiblingArtifacts(absRoot);
+    const sibling = await findSiblingArtifacts(absRoot, project.workdir);
     return {
       rootFile: project.rootFile,
       pdfPath: sibling.pdfPath,
@@ -234,41 +287,52 @@ export class TexCompiler {
     };
   }
 
-  /** Cancel any in-flight build for `absRoot`. */
-  cancel(absRoot: string): void {
+  /** Cancel any in-flight build for `absRoot` and return a promise that resolves when it exits. */
+  cancel(absRoot: string): Promise<void> {
     const running = this.active.get(absRoot);
-    if (!running) return;
+    if (!running) return Promise.resolve();
     running.cancelled = true;
-    try {
-      running.child.kill("SIGTERM");
-      setTimeout(() => {
-        if (!running.child.killed) {
-          try {
-            running.child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      }, 1500).unref();
-    } catch {
-      // ignore
-    }
-    this.active.delete(absRoot);
+    killChildWithEscalation(running.child);
+    return running.done;
   }
 
   /** Cancel all active builds (called on plugin disposal). */
   dispose(): void {
-    for (const key of [...this.active.keys()]) this.cancel(key);
+    for (const key of [...this.active.keys()]) void this.cancel(key);
   }
 
   /** Run an isolated incremental build and return structured diagnostics + preserved PDF path. */
   async compile(options: TexCompileOptions): Promise<TexCompileResult> {
-    const startedAt = Date.now();
     const workdir = await resolveWorkdir(options.workdir);
     const project = await discoverTexProject(workdir, options.file, options.rootFile);
     const absRoot = (await resolveDocPath(project.workdir, project.rootFile)).abs;
+
+    // Cancel any superseded build for this root and queue strictly behind its exit so
+    // concurrent saves never write simultaneously into the same cache directory.
+    void this.cancel(absRoot);
+    const prev = this.queues.get(absRoot) ?? Promise.resolve();
+    const runPromise = prev
+      .catch(() => {})
+      .then(() => this.compileSerialized(options, project, absRoot));
+    this.queues.set(absRoot, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.queues.get(absRoot) === runPromise) this.queues.delete(absRoot);
+    }
+  }
+
+  private async compileSerialized(
+    options: TexCompileOptions,
+    project: Awaited<ReturnType<typeof discoverTexProject>>,
+    absRoot: string,
+  ): Promise<TexCompileResult> {
+    const startedAt = Date.now();
     const projectDir = dirname(absRoot);
     const rootFileName = basename(absRoot);
+    if (rootFileName.startsWith("-")) {
+      throw new Error(`unsafe root filename starting with '-': ${rootFileName}`);
+    }
     const stem = rootStem(absRoot);
     const cacheDir = cacheDirForRoot(absRoot, options.cacheBaseDir ?? this.defaultCacheBaseDir);
     await mkdir(cacheDir, { recursive: true });
@@ -279,7 +343,7 @@ export class TexCompiler {
 
     // Fallback when no compiler binary is installed on this machine
     if (toolchain === "none") {
-      const sibling = await findSiblingArtifacts(absRoot);
+      const sibling = await findSiblingArtifacts(absRoot, project.workdir);
       const cached = await findCachedArtifacts(cacheDir);
       const usablePdf = cached.pdfPath ?? sibling.pdfPath;
       const usableSynctex = cached.pdfPath ? cached.synctexPath : sibling.synctexPath;
@@ -328,24 +392,7 @@ export class TexCompiler {
       };
     }
 
-    // Cancel any superseded build for this root before spawning a fresh one
-    this.cancel(absRoot);
-
-    const sep = process.platform === "win32" ? ";" : ":";
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: tc.searchPath,
-      // Ensure bibtex/biber & `\input` find project files when `-outdir` points to cacheDir
-      BIBINPUTS: `${projectDir}${sep}${cacheDir}${sep}${process.env.BIBINPUTS ?? ""}${sep}`,
-      BSTINPUTS: `${projectDir}${sep}${cacheDir}${sep}${process.env.BSTINPUTS ?? ""}${sep}`,
-      TEXINPUTS: `${projectDir}//${sep}${cacheDir}${sep}${process.env.TEXINPUTS ?? ""}${sep}`,
-      // Never allow shell-escape via environment override
-      openout_any: "p",
-      // Prevent TeX's 79-column log line wrapping so `-file-line-error` paths stay intact
-      max_print_line: "10000",
-      error_line: "254",
-      half_error_line: "238",
-    };
+    const env = buildMinimalTexEnv(tc, projectDir, cacheDir);
 
     let cmd: string;
     let args: string[];
@@ -364,13 +411,15 @@ export class TexCompiler {
             ? "-lualatex=lualatex -synctex=1 -interaction=nonstopmode -file-line-error -no-shell-escape %O %S"
             : "-pdflatex=pdflatex -synctex=1 -interaction=nonstopmode -file-line-error -no-shell-escape %O %S";
       args = [
+        // Never execute untrusted project-level `.latexmkrc` Perl scripts!
+        "-norc",
         engineFlag,
         driverOpt,
         "-interaction=nonstopmode",
         "-file-line-error",
         `-outdir=${cacheDir}`,
         `-auxdir=${cacheDir}`,
-        rootFileName,
+        `./${rootFileName}`,
       ];
     } else {
       cmd = tc.tectonic!;
@@ -392,24 +441,24 @@ export class TexCompiler {
     const parsed = parseTexLog(combinedOutput, project.workdir, projectDir);
     const rawLogTail = (run.stdout + "\n" + run.stderr).trim().slice(-4000);
 
-    const builtPdf = await existingPath(join(cacheDir, `${stem}.pdf`));
+    const builtPdf = await existingPathWithin(join(cacheDir, `${stem}.pdf`), cacheDir);
     const builtSynctex =
-      (await existingPath(join(cacheDir, `${stem}.synctex.gz`))) ??
-      (await existingPath(join(cacheDir, `${stem}.synctex`)));
+      (await existingPathWithin(join(cacheDir, `${stem}.synctex.gz`), cacheDir)) ??
+      (await existingPathWithin(join(cacheDir, `${stem}.synctex`), cacheDir));
 
     const ok = !run.cancelled && !run.timedOut && run.exitCode === 0 && builtPdf !== null;
 
     if (ok && builtPdf) {
-      await copyFile(builtPdf, join(cacheDir, "last-good.pdf"));
       if (builtSynctex) {
         const destName = builtSynctex.endsWith(".gz") ? "last-good.synctex.gz" : "last-good.synctex";
-        await copyFile(builtSynctex, join(cacheDir, destName));
+        await atomicCopyFile(builtSynctex, join(cacheDir, destName));
       }
+      await atomicCopyFile(builtPdf, join(cacheDir, "last-good.pdf"));
     }
 
     // Always preserve the last good PDF & SyncTeX when a build fails
     const preserved = await findCachedArtifacts(cacheDir);
-    const sibling = preserved.pdfPath ? { pdfPath: null, synctexPath: null } : await findSiblingArtifacts(absRoot);
+    const sibling = preserved.pdfPath ? { pdfPath: null, synctexPath: null } : await findSiblingArtifacts(absRoot, project.workdir);
     const usablePdf = preserved.pdfPath ?? sibling.pdfPath;
     const usableSynctex = preserved.pdfPath ? preserved.synctexPath : sibling.synctexPath;
     const pdfVersion = usablePdf ? await fileVersion(usablePdf) : null;
@@ -478,12 +527,17 @@ export class TexCompiler {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const entry: ActiveBuild = { child, cancelled: false };
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => {
+        resolveDone = r;
+      });
+      const entry: ActiveBuild = { child, cancelled: false, done };
       this.active.set(absRoot, entry);
 
       let stdout = "";
       let stderr = "";
       let timedOut = false;
+      let settled = false;
       const cap = 256 * 1024;
       child.stdout?.on("data", (chunk: Buffer) => {
         if (stdout.length < cap) stdout += chunk.toString("utf8");
@@ -494,17 +548,16 @@ export class TexCompiler {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        killChildWithEscalation(child);
       }, timeoutMs);
       timer.unref();
 
       const finish = (exitCode: number | null) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         if (this.active.get(absRoot) === entry) this.active.delete(absRoot);
+        resolveDone();
         resolvePromise({ exitCode, stdout, stderr, timedOut, cancelled: entry.cancelled });
       };
 

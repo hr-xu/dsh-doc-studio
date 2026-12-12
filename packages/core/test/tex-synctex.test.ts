@@ -127,5 +127,11 @@ describe("Pure-JS SyncTeX bidirectional mapping on a real multi-file build", () 
     const aligned = alignPdfSelectionToTex(childSrc, inv!.line, "adaptive verification framework");
     expect(aligned.anchor.exact).toContain("adaptive verification");
     expect(aligned.startLine).toBe(2);
+
+    // P0-10 / P2-2: huge line span & invalid lines return safely without spinning
+    const huge = forwardSync(index!, { file: "sections/method.tex", startLine: 1, endLine: 9_999_999 });
+    expect(huge.length).toBeGreaterThan(0);
+    expect(forwardSync(index!, { file: "sections/method.tex", startLine: -5, endLine: 10 })).toEqual([]);
+    expect(forwardSync(index!, { file: "sections/method.tex", startLine: Number.NaN })).toEqual([]);
   }, 30_000);
 });

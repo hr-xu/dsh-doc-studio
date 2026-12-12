@@ -145,5 +145,34 @@ describe("buildPointer with marks", () => {
       marks: [mark({ id: "k_ai", kind: "ai_tone" })],
     });
     expect(ptr.summary.label).toBe("待改标记 ×1");
+    expect(prompt).toContain('file="paper.md"');
+  });
+
+  it("tags multi-file threads/marks with [file], harmonizes discuss+actionable wording, and reports omitted marks over 40", () => {
+    const multiPrompt = buildPointerPrompt({
+      workdir: "/w",
+      file: "main.tex",
+      intent: "discuss",
+      threads: [
+        {
+          ...threads[0]!,
+          file: "sections/method.tex",
+        },
+      ],
+      marks: [
+        ...Array.from({ length: 42 }, (_, i) =>
+          mark({
+            id: `k_ai_${i}`,
+            file: i === 0 ? "sections/intro.tex" : "main.tex",
+            kind: "ai_tone",
+            anchor: { exact: `AI phrase ${i}`, prefix: "", suffix: "" },
+          }),
+        ),
+      ],
+    });
+    expect(multiPrompt).toContain("[sections/method.tex]");
+    expect(multiPrompt).toContain("[sections/intro.tex]");
+    expect(multiPrompt).toContain("同时针对下文标出的【待修改内容】直接改写对应段落");
+    expect(multiPrompt).toContain("余下 2 处请调 marks_list 查看");
   });
 });

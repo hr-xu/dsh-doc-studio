@@ -12,6 +12,7 @@ import { discoverTexProject } from "../tex/project.js";
 import { computeChangedLineRanges, computeLineDiffStats, formatUnifiedDiff } from "./diff-stats.js";
 import { collectAiToHumanEditPairs, type EditPairHunk } from "./edit-pairs.js";
 import { HistoryStore, type HistoryStoreOptions } from "./store.js";
+import { MAX_SNAPSHOT_BYTES } from "./types.js";
 import type {
   HistoryExportResult,
   HistoryListOptions,
@@ -89,14 +90,18 @@ export class HistoryService {
    * baseline (`external`, `ai_edit`, `sync_resolved`, or `initial`). Returns `null` when unchanged.
    */
   async detectHumanEditsSinceLastAi(root: string, rel: string): Promise<HumanEditSummary | null> {
-    const all = await this.store.list(root, rel, { limit: 60 });
+    const all = await this.store.list(root, rel, { limit: 120 });
     if (all.length === 0) return null;
     // Find the newest baseline produced by AI/external/resolved/initial BEFORE any manual edits.
+    // Skip non-mutating milestone / pre_restore metadata markers while scanning back.
     let sawManual = false;
     let base: SnapshotEntry | undefined;
     for (const snap of all) {
       if (snap.reason === "manual") {
         sawManual = true;
+        continue;
+      }
+      if (snap.reason === "milestone" || snap.reason === "pre_restore") {
         continue;
       }
       if (snap.reason === "external" || snap.reason === "ai_edit" || snap.reason === "sync_resolved" || snap.reason === "initial") {
@@ -277,53 +282,118 @@ export class HistoryService {
       throw new ServiceError("missing target content for restore", 400, "BAD_REQUEST");
     }
 
-    // Read current file and take a mandatory `pre_restore` backup before mutating disk.
-    let currentContent: string;
-    try {
-      currentContent = await readFile(abs, "utf8");
-    } catch (err) {
-      throw new ServiceError(`cannot read ${rel}: ${(err as Error).message}`, 404, "FILE_NOT_FOUND");
+    // Preflight: validate every target file's path, current readability, and mandatory pre_restore backup eligibility
+    // BEFORE mutating any file on disk (prevents partial restore or unbacked overwrite).
+    interface RestorePlanItem {
+      rel: string;
+      abs: string;
+      currentContent: string;
+      targetContent: string;
+      expectedHash?: string;
     }
+    const readCurrentChecked = async (targetRel: string, targetAbs: string): Promise<string> => {
+      let cur: string;
+      try {
+        cur = await readFile(targetAbs, "utf8");
+      } catch (err) {
+        throw new ServiceError(`cannot read ${targetRel}: ${(err as Error).message}`, 404, "FILE_NOT_FOUND");
+      }
+      if (Buffer.byteLength(cur, "utf8") > MAX_SNAPSHOT_BYTES) {
+        throw new ServiceError(
+          `${targetRel} exceeds the 10 MB snapshot backup limit; restore aborted to avoid overwriting without backup`,
+          413,
+          "BACKUP_TOO_LARGE",
+        );
+      }
+      return cur;
+    };
 
-    const preBackup = await this.store.record(root, rel, currentContent, { reason: "pre_restore" });
-    const saved = await this.comments.saveDoc(root, rel, targetContent, {
-      expectedHash: input.expectedHash,
-      skipHistory: true,
-    });
-    // Record cherry-picked partial restores as a new snapshot so the merged result is itself preserved.
-    if (input.content !== undefined && saved.content !== currentContent) {
-      await this.store.record(root, rel, saved.content, { reason: "sync_resolved" });
-    }
-    const restoredFiles = [rel];
+    const primaryCurrent = await readCurrentChecked(rel, abs);
+    const plan: RestorePlanItem[] = [
+      {
+        rel,
+        abs,
+        currentContent: primaryCurrent,
+        targetContent,
+        ...(input.expectedHash !== undefined ? { expectedHash: input.expectedHash } : {}),
+      },
+    ];
 
-    // Optional project-level LaTeX milestone restore for sibling files.
     if (input.restoreGroup && snapEntry?.groupId) {
       const group = await this.store.getMilestoneGroup(root, snapEntry.groupId);
-      if (group) {
-        for (const item of group.files) {
-          if (item.file === rel) continue;
-          const siblingSnap = await this.store.get(root, item.file, item.snapshotId);
-          if (!siblingSnap) continue;
-          const siblingAbs = join(root, item.file);
-          try {
-            const sibCurrent = await readFile(siblingAbs, "utf8");
-            await this.store.record(root, item.file, sibCurrent, { reason: "pre_restore" });
-            await this.comments.saveDoc(root, item.file, siblingSnap.content, { skipHistory: true });
-            restoredFiles.push(item.file);
-          } catch {
-            // Skip missing/deleted sibling rather than failing the primary restore.
-          }
-        }
+      if (!group) {
+        throw new ServiceError(`milestone group ${snapEntry.groupId} not found`, 404, "GROUP_NOT_FOUND");
       }
+      for (const item of group.files) {
+        if (item.file === rel) continue;
+        const resolvedSibling = await resolveDocPath(root, item.file);
+        const siblingSnap = await this.store.get(root, resolvedSibling.rel, item.snapshotId);
+        if (!siblingSnap) {
+          throw new ServiceError(
+            `milestone snapshot ${item.snapshotId} missing for ${resolvedSibling.rel}; project restore aborted`,
+            404,
+            "SNAPSHOT_NOT_FOUND",
+          );
+        }
+        const sibCurrent = await readCurrentChecked(resolvedSibling.rel, resolvedSibling.abs);
+        plan.push({
+          rel: resolvedSibling.rel,
+          abs: resolvedSibling.abs,
+          currentContent: sibCurrent,
+          targetContent: siblingSnap.content,
+        });
+      }
+    }
+
+    // Phase 1: mandatory `pre_restore` backups for every file in the plan (abort if any fails).
+    const backups = new Map<string, string>();
+    for (const item of plan) {
+      const backup = await this.store.record(root, item.rel, item.currentContent, { reason: "pre_restore" });
+      if (!backup) {
+        throw new ServiceError(`failed to create mandatory pre_restore backup for ${item.rel}`, 500, "BACKUP_FAILED");
+      }
+      backups.set(item.rel, backup.id);
+    }
+
+    // Phase 2: write every file and record the restored state so subsequent loads never misclassify it as `external`.
+    const primaryItem = plan[0]!;
+    const saved = await this.comments.saveDoc(root, primaryItem.rel, primaryItem.targetContent, {
+      expectedHash: primaryItem.expectedHash,
+      skipHistory: true,
+    });
+    if (saved.content !== primaryItem.currentContent) {
+      await this.store.record(root, primaryItem.rel, saved.content, { reason: "sync_resolved", force: true });
+    }
+
+    const restoredFiles = [primaryItem.rel];
+    const failedSiblings: string[] = [];
+    for (const item of plan.slice(1)) {
+      try {
+        const sibSaved = await this.comments.saveDoc(root, item.rel, item.targetContent, { skipHistory: true });
+        if (sibSaved.content !== item.currentContent) {
+          await this.store.record(root, item.rel, sibSaved.content, { reason: "sync_resolved", force: true });
+        }
+        restoredFiles.push(item.rel);
+      } catch (err) {
+        failedSiblings.push(`${item.rel}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (failedSiblings.length > 0) {
+      throw new ServiceError(
+        `project milestone restore partially failed (${failedSiblings.join("; ")}); pre_restore backups were created for all files`,
+        500,
+        "PARTIAL_RESTORE",
+        { restoredFiles, failedSiblings },
+      );
     }
 
     return {
       ok: true,
-      file: rel,
+      file: primaryItem.rel,
       content: saved.content,
       baselineHash: saved.baselineHash,
       ...(saved.updatedDocText ? { updatedDocText: saved.updatedDocText } : {}),
-      ...(preBackup ? { preRestoreSnapshotId: preBackup.id } : {}),
+      ...(backups.get(primaryItem.rel) ? { preRestoreSnapshotId: backups.get(primaryItem.rel) } : {}),
       restoredFiles,
     };
   }

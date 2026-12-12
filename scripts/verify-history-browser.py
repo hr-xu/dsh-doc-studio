@@ -270,6 +270,14 @@ def main() -> int:
             # 5. Chunk-level pick-back: restore ONLY Section 1 (first chunk), keep Section 2!
             chunk_btns.first.click()
             time.sleep(0.25)
+            # P0-4 regression guard: pressing Cmd/Ctrl+S in History Compare must NOT write staged text to disk!
+            page.locator(".cm-content").click()
+            page.keyboard.press("Meta+s" if sys.platform == "darwin" else "Control+s")
+            page.wait_for_function(
+                "() => (document.querySelector('.ds-toast')?.textContent || '').includes('历史对比模式不能直接保存')",
+                timeout=5000,
+            )
+            assert doc_path.read_text(encoding="utf-8") == REWRITE_V2, "Cmd+S in History Compare must not mutate disk"
             apply_btn = page.locator(".ds-history-bar button", has_text="应用已选恢复")
             assert apply_btn.is_visible(), "Expected 应用已选恢复 button after chunk pick-back"
             apply_btn.click()
@@ -352,6 +360,16 @@ def main() -> int:
             if page.locator(".ds-modal-backdrop").is_visible():
                 page.locator(".ds-modal-backdrop").click(position={"x": 5, "y": 5})
                 page.wait_for_selector(".ds-modal-backdrop", state="detached", timeout=3000)
+
+            # P1-2 regression guard: one-click `清空待改` removes actionable marks cleanly
+            clear_btn = page.locator(".ds-mark-legend button", has_text="清空待改")
+            assert clear_btn.is_visible(), "Expected 清空待改 button when actionable marks exist"
+            clear_btn.click()
+            page.wait_for_selector(".ds-mark-legend button:has-text('发给 AI 修改')", state="detached", timeout=5000)
+            page.wait_for_function(
+                "() => (document.querySelector('.ds-toast')?.textContent || '').includes('已清空 1 条待改标记')",
+                timeout=5000,
+            )
 
             # 8. Dark theme visual capture with History Compare + Track 2 `发差异给 AI` + Track 3 `总结我的改稿偏好`
             page.locator("label", has_text="暗色").click()

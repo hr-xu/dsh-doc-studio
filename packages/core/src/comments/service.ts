@@ -835,13 +835,23 @@ export class CommentService {
     });
   }
 
-  /** Auto-clear actionable rewrite marks (`ai_tone`, `rewrite`) whose flagged passage has been rewritten. */
+  /**
+   * Auto-clear actionable rewrite marks (`ai_tone`, `rewrite`) ONLY when the flagged passage
+   * itself is truly gone / rewritten (`resolution.orphaned === true`), never when repeated exact
+   * text merely dropped confidence to 0.85–0.94 due to surrounding context edits.
+   */
   private async pruneResolvedActionableMarks(root: string, rel: string, content: string, mode: StorageMode): Promise<void> {
-    const resolved = await this.marksOf(root, rel, content, mode);
-    if (resolved.length === 0) return;
-    const kept = resolved.filter((mark) => !(isActionableMarkKind(mark.kind) && mark.orphaned === true));
-    if (kept.length === resolved.length) return;
-    await this.adaptersFor(root).sidecar.saveMarks(rel, this.runtimeless(kept));
+    const adapters = this.adaptersFor(root);
+    const raw = await adapters.sidecar.loadMarks(rel);
+    if (raw.length === 0) return;
+    const text = mode === "inline" ? adapters.inline.strip(content) : content;
+    const kept = raw.filter((mark) => {
+      if (!isActionableMarkKind(mark.kind)) return true;
+      const resolution = this.engine.resolve(mark.anchor, text);
+      return !resolution.orphaned;
+    });
+    if (kept.length === raw.length) return;
+    await adapters.sidecar.saveMarks(rel, this.runtimeless(kept));
   }
 
   /** Write marks to the sidecar and broadcast the re-anchored set; the document is never touched. */

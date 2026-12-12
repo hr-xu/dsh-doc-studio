@@ -1,4 +1,5 @@
-import { appendFile, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -116,5 +117,23 @@ describe("HistoryStore", () => {
     const historyFiles = await readdir(join(historyRoot(root), "docs"));
     expect(historyFiles.every((f) => f.endsWith(".jsonl"))).toBe(true);
     sync.dispose();
+  });
+
+  it("rejects symlinked history roots escaping workdir and discards corrupted object hashes", async () => {
+    const root = await makeWorkdir();
+    const outside = await makeWorkdir();
+    await mkdir(join(root, ".ds-comments"), { recursive: true });
+    await symlink(outside, join(root, ".ds-comments", ".history"));
+
+    const store = new HistoryStore();
+    await expect(store.record(root, "escape.md", "secret\n", { reason: "manual" })).rejects.toThrow(/symlink/i);
+
+    // Corrupted object blob must return undefined on readObject()
+    const cleanRoot = await makeWorkdir();
+    const snap = await store.record(cleanRoot, "ok.md", "authentic text\n", { reason: "initial" });
+    expect(snap).not.toBeNull();
+    const objPath = join(historyRoot(cleanRoot), "objects", snap!.contentHash.slice(0, 2), `${snap!.contentHash}.gz`);
+    await writeFile(objPath, gzipSync(Buffer.from("tampered text\n", "utf8")));
+    expect(await store.readObject(cleanRoot, snap!.contentHash)).toBeUndefined();
   });
 });

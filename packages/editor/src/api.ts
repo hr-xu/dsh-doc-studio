@@ -92,7 +92,14 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     kind: "http",
     listFiles: (workdir) => get(`files?${q({ workdir })}`),
     openDoc: (workdir, file) => get(`doc?${q({ workdir, file })}`),
-    saveDoc: (workdir, file, content, options) => post("doc/save", { workdir, file, content, ...(options?.expectedHash ? { expectedHash: options.expectedHash } : {}) }),
+    saveDoc: (workdir, file, content, options) =>
+      post("doc/save", {
+        workdir,
+        file,
+        content,
+        ...(options?.expectedHash ? { expectedHash: options.expectedHash } : {}),
+        ...(options?.historyReason ? { historyReason: options.historyReason } : {}),
+      }),
     addComment: (input: AddCommentInput) => post("comments/add", input),
     replyComment: (input: ReplyInput) => post("comments/reply", input),
     resolveComment: (input: ResolveInput) => post("comments/resolve", input),
@@ -434,7 +441,7 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
         baselineHash: hashOf(s.baseline),
       };
     },
-    async saveDoc(workdir, file, content) {
+    async saveDoc(workdir, file, content, options) {
       await wait();
       const entry = doc(file);
       recordMockSnap(file, entry.content, "initial");
@@ -445,7 +452,7 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       s.disk = content;
       s.editorDirty = false;
       s.draft = undefined;
-      recordMockSnap(file, content, "manual");
+      recordMockSnap(file, content, options?.historyReason ?? "manual");
       emit({ type: "sync", seq: 0, workdir, state: snapshot(file) });
       return { ok: true, baselineHash: hashOf(content) };
     },

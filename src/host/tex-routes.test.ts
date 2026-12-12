@@ -157,5 +157,19 @@ describe("Host /api/doc-studio/tex/* routes (bundled dist/host/index.js)", () =>
     expect(ann.projectFiles).toEqual(["main.tex", "sections/method.tex"]);
     expect(ann.threads).toHaveLength(1);
     expect(ann.threads[0]!.file).toBe("sections/method.tex");
+
+    // 7. P0-10: reject oversized target batch and invalid line numbers
+    const tooMany = Array.from({ length: 201 }, () => ({ file: "sections/method.tex", startLine: 1 }));
+    const tooManyRes = await call("POST", "/tex/synctex/forward", { workdir, file: "main.tex", targets: tooMany });
+    expect(tooManyRes.status).toBe(400);
+
+    const badLineRes = await call("POST", "/tex/synctex/forward", {
+      workdir,
+      file: "main.tex",
+      targets: [{ file: "sections/method.tex", startLine: 0 }],
+    });
+    expect(badLineRes.status).toBe(200);
+    const badLineBody = (await badLineRes.json()) as { hits: unknown[][] };
+    expect(badLineBody.hits).toEqual([[]]);
   }, 30_000);
 });

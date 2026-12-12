@@ -17,6 +17,8 @@ export const PdfAnchorHintSchema = z.object({
   page: z.number().int().positive(),
   rects: z.array(PdfRectSchema),
   kind: z.enum(["text", "region"]),
+  /** PDF build version (`mtime-size`) at creation time; stale hints fall back to live SyncTeX rects. */
+  pdfVersion: z.string().optional(),
 });
 
 /** W3C TextQuoteSelector-style anchor resolved against the raw plain text (`exact: ""` marks an insertion point). */

@@ -224,4 +224,98 @@ describe("HistoryService & automatic capture hooks", () => {
 
     sync.dispose();
   });
+
+  it("aborts group restore before mutating primary if a sibling snapshot is missing, and never marks restored doc as external on reload", async () => {
+    const root = await makeWorkdir();
+    await mkdir(join(root, "sections"), { recursive: true });
+    await writeFile(join(root, "main.tex"), "\\documentclass{article}\n\\begin{document}\n\\input{sections/a}\n\\end{document}\n", "utf8");
+    await writeFile(join(root, "sections/a.tex"), "\\section{A}\nOriginal A.\n", "utf8");
+
+    const service = new CommentService({ defaultWorkdir: root });
+    const created = await service.history!.createMilestone({
+      workdir: root,
+      file: "sections/a.tex",
+      label: "M1",
+      includeTexProject: true,
+    });
+
+    await service.saveDoc(root, "main.tex", "\\documentclass{article}\n% v2\n\\begin{document}\n\\end{document}\n");
+    await service.saveDoc(root, "sections/a.tex", "\\section{A}\nModified A.\n");
+
+    // Corrupt sibling object blob on disk so sibling restore preflight fails
+    const mainList = await service.history!.listSnapshots(root, "main.tex");
+    const mainSnap = mainList.snapshots.find((s) => s.groupId === created.group!.groupId)!;
+    const objPath = join(root, ".ds-comments", ".history", "objects", mainSnap.contentHash.slice(0, 2), `${mainSnap.contentHash}.gz`);
+    await rm(objPath, { force: true });
+
+    await expect(
+      service.history!.restore({ workdir: root, file: "sections/a.tex", snapshotId: created.entry.id, restoreGroup: true }),
+    ).rejects.toThrow(/aborted/i);
+    // Primary file must remain completely untouched because preflight aborted first!
+    expect(await readFile(join(root, "sections/a.tex"), "utf8")).toBe("\\section{A}\nModified A.\n");
+
+    // Now test single-file full restore + reload: next loadDoc must NOT create an "external" snapshot
+    await service.history!.restore({ workdir: root, file: "sections/a.tex", snapshotId: created.entry.id });
+    const beforeReload = await service.history!.listSnapshots(root, "sections/a.tex");
+    await service.loadDoc(root, "sections/a.tex");
+    const afterReload = await service.history!.listSnapshots(root, "sections/a.tex");
+    expect(afterReload.snapshots[0]!.id).toBe(beforeReload.snapshots[0]!.id);
+    expect(afterReload.snapshots[0]!.reason).not.toBe("external");
+  });
+
+  it("keeps unchanged repeated actionable marks when surrounding text shifts, and extracts edit pairs on >2500-line docs across milestones", async () => {
+    const root = await makeWorkdir();
+    const docPath = join(root, "long.md");
+    const filler = Array.from({ length: 2700 }, (_, i) => `Filler line ${i + 1} with stable wording.`).join("\n");
+    const initial = `# Doc\nIntro line before.\nTarget phrase empowers workflows.\nTarget phrase empowers workflows.\n${filler}\n`;
+    await writeFile(docPath, initial, "utf8");
+
+    const sync = new DocSyncEngine({ debounceMs: 20, maxWaitMs: 60 });
+    const service = new CommentService({ defaultWorkdir: root });
+    service.attachSync(sync);
+    const loaded = await service.loadDoc(root, "long.md");
+    await sync.attach(root, "long.md", { baselineText: loaded.content });
+
+    // Mark the second duplicate occurrence with ai_tone
+    await service.setMark({
+      workdir: root,
+      file: "long.md",
+      kind: "ai_tone",
+      anchor: {
+        exact: "Target phrase empowers workflows.",
+        prefix: "Intro line before.\nTarget phrase empowers workflows.\n",
+        suffix: "\nFiller line 1",
+      },
+    });
+
+    // Change only surrounding context above so match score drops into 0.85..0.94 while exact phrase is untouched
+    const contextEdited = `# Doc\nCompletely rewritten opening sentence here.\nTarget phrase empowers workflows.\nTarget phrase empowers workflows.\n${filler}\n`;
+    await service.saveDoc(root, "long.md", contextEdited, { historyReason: "ai_edit" });
+    const marksStillThere = await service.listMarks(root, "long.md");
+    expect(marksStillThere.some((m) => m.kind === "ai_tone")).toBe(true);
+
+    // Insert a milestone in the middle, then human rewrites a 2-line sentence near the bottom of the 2700-line doc
+    await service.history!.createMilestone({ workdir: root, file: "long.md", label: "Checkpoint" });
+    const humanEdited = contextEdited
+      .replace("Completely rewritten opening sentence here.", "Measured latency fell from 420ms to 110ms on real logs.")
+      .replace("Target phrase empowers workflows.\nTarget phrase empowers workflows.", "Plain sentence one.\nPlain sentence two.");
+    await service.saveDoc(root, "long.md", humanEdited, { historyReason: "manual" });
+
+    // Once the marked phrase itself is rewritten, ai_tone mark auto-clears!
+    const marksAfterRewrite = await service.listMarks(root, "long.md");
+    expect(marksAfterRewrite.some((m) => m.kind === "ai_tone")).toBe(false);
+
+    // Edit-pair extraction succeeds on >2500-line doc AND bridges across the intermediate milestone!
+    const pairResult = await service.history!.extractEditPairs({ workdir: root, file: "long.md", limit: 10 });
+    expect(pairResult.pairs.length).toBeGreaterThanOrEqual(1);
+    expect(pairResult.pairs[0]!.afterHuman).toContain("420ms to 110ms");
+
+    // 1-char typo save should NOT be emitted as a style edit pair
+    const typoEdited = humanEdited.replace("Measured latency fell", "Measured latenci fell");
+    await service.saveDoc(root, "long.md", typoEdited, { historyReason: "manual" });
+    const afterTypoPairs = await service.history!.extractEditPairs({ workdir: root, file: "long.md", limit: 10 });
+    expect(afterTypoPairs.pairs.some((p) => p.afterHuman.includes("latenci") && p.beforeAi.includes("latency"))).toBe(false);
+
+    sync.dispose();
+  });
 });

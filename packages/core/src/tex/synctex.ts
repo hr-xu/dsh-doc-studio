@@ -268,7 +268,11 @@ export function parseSyncTexText(
   return { pages, pageSizes, byFileLine, pageCount };
 }
 
-/** Load and parse a `.synctex.gz` (or uncompressed `.synctex`) file with mtime+size caching. */
+const MAX_SYNCTEX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+const MAX_SYNCTEX_CACHE_ENTRIES = 16;
+const MAX_FORWARD_LINE_SPAN = 2000;
+
+/** Load and parse a `.synctex.gz` (or uncompressed `.synctex`) file with bounded LRU caching. */
 export class SyncTexStore {
   private readonly cache = new Map<string, { key: string; index: SyncTexIndex }>();
 
@@ -279,16 +283,26 @@ export class SyncTexStore {
     } catch {
       return null;
     }
+    if (st.size > MAX_SYNCTEX_DECOMPRESSED_BYTES) return null;
     const key = `${Math.round(st.mtimeMs)}-${st.size}`;
     const hit = this.cache.get(synctexPath);
-    if (hit && hit.key === key) return hit.index;
+    if (hit && hit.key === key) {
+      this.cache.delete(synctexPath);
+      this.cache.set(synctexPath, hit);
+      return hit.index;
+    }
 
     const rawBytes = await readFile(synctexPath);
     const text = synctexPath.endsWith(".gz")
-      ? gunzipSync(rawBytes).toString("utf8")
+      ? gunzipSync(rawBytes, { maxOutputLength: MAX_SYNCTEX_DECOMPRESSED_BYTES }).toString("utf8")
       : rawBytes.toString("utf8");
     const index = parseSyncTexText(text, workdir, projectDir);
     this.cache.set(synctexPath, { key, index });
+    while (this.cache.size > MAX_SYNCTEX_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cache.delete(oldestKey);
+    }
     return index;
   }
 
@@ -345,11 +359,19 @@ export function forwardSync(
   const fileMap = index.byFileLine.get(fileKey);
   if (!fileMap) return [];
 
-  const startLine = Math.max(1, target.startLine);
-  const endLine = Math.max(startLine, target.endLine ?? startLine);
+  if (!Number.isFinite(target.startLine) || target.startLine < 1 || target.startLine > 1_000_000) return [];
+  const startLine = Math.max(1, Math.floor(target.startLine));
+  const rawEnd = target.endLine !== undefined && Number.isFinite(target.endLine) ? Math.floor(target.endLine) : startLine;
+  const endLine = Math.min(startLine + MAX_FORWARD_LINE_SPAN, Math.max(startLine, rawEnd));
 
   const collectLines = (lo: number, hi: number): SyncTexNode[] => {
     const out: SyncTexNode[] = [];
+    if (hi - lo > 64) {
+      for (const [ln, nodes] of fileMap) {
+        if (ln >= lo && ln <= hi) out.push(...nodes);
+      }
+      return out;
+    }
     for (let ln = lo; ln <= hi; ln++) {
       const nodes = fileMap.get(ln);
       if (nodes) out.push(...nodes);

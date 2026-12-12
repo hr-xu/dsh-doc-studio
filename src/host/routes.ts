@@ -177,7 +177,11 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
     { method: "POST", path: `${API_PREFIX}/doc/save`, handler: async ({ body }) => {
       const content = typeof body.content === "string" ? body.content : null;
       if (content === null || typeof body.file !== "string") throw new ServiceError("file and content are required", 400, "BAD_REQUEST");
-      return service.saveDoc(typeof body.workdir === "string" ? body.workdir : undefined, body.file, content, typeof body.expectedHash === "string" ? { expectedHash: body.expectedHash } : {});
+      const historyReason = body.historyReason === "ai_edit" ? "ai_edit" : body.historyReason === "manual" ? "manual" : undefined;
+      return service.saveDoc(typeof body.workdir === "string" ? body.workdir : undefined, body.file, content, {
+        ...(typeof body.expectedHash === "string" ? { expectedHash: body.expectedHash } : {}),
+        ...(historyReason ? { historyReason } : {}),
+      });
     } },
     { method: "GET", path: `${API_PREFIX}/comments`, handler: async ({ query }) => {
       const status = enumOr(query.get("status"), ["open", "resolved", "all"] as const, "open" as const);

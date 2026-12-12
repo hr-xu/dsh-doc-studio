@@ -189,6 +189,9 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const file = reqStr(body.file, "file");
         const rootFile = optStr(body.rootFile);
         const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+        if (rawTargets.length > 200) {
+          throw new ServiceError("too many forward sync targets (max 200)", 400, "BAD_REQUEST");
+        }
         const artifacts = await compiler.resolveArtifacts(workdir, file, rootFile);
         if (!artifacts.synctexPath) {
           return { synctexReady: false, hits: rawTargets.map(() => []) };
@@ -214,13 +217,17 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const hits = rawTargets.map((item) => {
           if (typeof item !== "object" || item === null) return [];
           const t = item as Record<string, unknown>;
-          if (typeof t.file !== "string" || typeof t.startLine !== "number") return [];
+          if (typeof t.file !== "string" || typeof t.startLine !== "number" || !Number.isSafeInteger(t.startLine) || t.startLine < 1 || t.startLine > 1_000_000) return [];
+          const endLine =
+            typeof t.endLine === "number" && Number.isSafeInteger(t.endLine) && t.endLine >= t.startLine
+              ? Math.min(t.endLine, t.startLine + 2000)
+              : undefined;
           return forwardSync(
             index,
             {
               file: t.file,
               startLine: t.startLine,
-              ...(typeof t.endLine === "number" ? { endLine: t.endLine } : {}),
+              ...(endLine !== undefined ? { endLine } : {}),
             },
             pageSizes.size > 0 ? pageSizes : undefined,
           );

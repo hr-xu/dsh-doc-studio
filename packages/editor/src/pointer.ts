@@ -35,14 +35,15 @@ function excerpt(text: string, limit: number): string {
   return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : chars.join("");
 }
 
-function threadLocation(thread: CommentThread): string {
-  if (thread.orphaned) return " (原文位置已变化)";
-  if (thread.scope === "file") return " (整篇文档)";
+function threadLocation(thread: CommentThread, primaryFile: string): string {
+  const fileTag = thread.file && thread.file !== primaryFile ? ` [${thread.file}]` : "";
+  if (thread.orphaned) return `${fileTag} (原文位置已变化)`;
+  if (thread.scope === "file") return `${fileTag} (整篇文档)`;
   const range = thread.resolvedRange;
   const isInsertion = thread.anchor?.exact === "";
-  if (!range) return isInsertion ? " (插入点)" : "";
+  if (!range) return isInsertion ? `${fileTag} (插入点)` : fileTag;
   const lines = range.startLine === range.endLine ? `L${range.startLine}` : `L${range.startLine}–L${range.endLine}`;
-  return isInsertion ? ` (${lines} 插入点)` : ` (${lines})`;
+  return isInsertion ? `${fileTag} (${lines} 插入点)` : `${fileTag} (${lines})`;
 }
 
 export function buildPointerPrompt(options: PointerOptions): string {
@@ -50,16 +51,29 @@ export function buildPointerPrompt(options: PointerOptions): string {
   const actionableMarks = marks.filter((m) => isActionableMarkKind(m.kind) && !m.orphaned);
   const referenceMarks = marks.filter((m) => !isActionableMarkKind(m.kind));
   const marksOnlyMode = threads.length === 0 && actionableMarks.length > 0;
+  const mixedMode = threads.length > 0 && actionableMarks.length > 0;
 
   const headerLine = marksOnlyMode
     ? intent === "suggest"
       ? "请根据以下划线待改标记提出修改建议，列出建议原文和替换文字，供我逐处审阅。"
       : "请根据以下划线待改标记直接改写对应段落（若下方标有「佳作」，优先对齐其风格；「保留」段落一字不改）。"
-    : intent === "suggest"
-      ? "请根据以下批注提出修改建议，列出建议原文和替换文字，供我逐处审阅。"
-      : "请阅读以下批注并逐条讨论，保留文档原文。";
+    : mixedMode
+      ? intent === "suggest"
+        ? "请结合以下批注与待修改划线标记提出修改建议，列出建议原文和替换文字，供我逐处审阅。"
+        : "请逐条讨论以下批注（批注部分暂保留原文待我确认），同时针对下文标出的【待修改内容】直接改写对应段落。"
+      : intent === "suggest"
+        ? "请根据以下批注提出修改建议，列出建议原文和替换文字，供我逐处审阅。"
+        : "请阅读以下批注并逐条讨论，保留文档原文。";
 
-  const lines = [headerLine, `文档：${file}`];
+  const involvedFiles = new Set<string>([
+    file,
+    ...threads.map((t) => t.file).filter(Boolean),
+    ...marks.map((m) => m.file).filter(Boolean),
+  ]);
+  const lines = [
+    headerLine,
+    involvedFiles.size > 1 ? `当前文档：${file}（涉及多文件：${[...involvedFiles].join("、")}）` : `文档：${file}`,
+  ];
   if (intent === "suggest" && threads.length > 0) {
     lines.push(
       '请在对应批注用 comments_reply 说明理由，并在回复末尾附上以下格式。original 必须是所引范围内唯一匹配的原文片段。',
@@ -74,7 +88,7 @@ export function buildPointerPrompt(options: PointerOptions): string {
     lines.push("请先用 comments_list 获取这些讨论的最新原文、定位和完整回复。请保持批注状态，等我确认。", "");
     const limit = options.maxSummaries ?? threads.length;
     for (const [index, thread] of threads.entries()) {
-      const label = `- \`${thread.id}\`${threadLocation(thread)}`;
+      const label = `- \`${thread.id}\`${threadLocation(thread, file)}`;
       if (index >= limit) {
         lines.push(label);
         continue;
@@ -94,22 +108,26 @@ export function buildPointerPrompt(options: PointerOptions): string {
   }
 
   if (actionableMarks.length > 0) {
-    lines.push(
-      "",
-      "以下是我用划线标出的【待修改内容】（请逐处重写改进，改前可先用 marks_list 获取最新行号与完整原文）：",
-    );
+    const actionLead =
+      intent === "suggest"
+        ? "以下是我用划线标出的【待修改内容】（请逐处给出替换建议，不要直接写盘；可先用 marks_list 获取最新行号与完整原文）："
+        : "以下是我用划线标出的【待修改内容】（请逐处重写改进，改前可先用 marks_list 获取最新行号与完整原文）：";
+    lines.push("", actionLead);
     for (const kind of ACTIONABLE_MARK_KINDS) {
-      const group = actionableMarks.filter((m) => m.kind === kind).slice(0, 40);
+      const allOfKind = actionableMarks.filter((m) => m.kind === kind);
+      const group = allOfKind.slice(0, 40);
       if (group.length === 0) continue;
       const gloss =
         kind === "ai_tone"
-          ? "——腔调太像 AI（空话、套话、端着或过度工整），请重写得更自然、具体、像人话；若下文标有「佳作」，优先对齐其风格"
-          : "——表达不好、拗口或逻辑偏弱，请结合上下文直接重写改进";
-      lines.push(`【${MARK_LABELS[kind]}】共 ${group.length} 处${gloss}`);
+          ? "——腔调太像 AI（空话、套话、端着或过度工整），请改得更自然、具体、像人话；若下文标有「佳作」，优先对齐其风格"
+          : "——表达不好、拗口或逻辑偏弱，请结合上下文改进";
+      const omitted = allOfKind.length > group.length ? `（以下列出前 ${group.length} 处，余下 ${allOfKind.length - group.length} 处请调 marks_list 查看）` : "";
+      lines.push(`【${MARK_LABELS[kind]}】共 ${allOfKind.length} 处${gloss}${omitted}`);
       for (const mark of group) {
+        const fileTag = mark.file && mark.file !== file ? `[${mark.file}] ` : "";
         const range = mark.resolvedRange;
         const where = !range ? "" : range.startLine === range.endLine ? ` (L${range.startLine})` : ` (L${range.startLine}–L${range.endLine})`;
-        lines.push(`- ${where} ${excerpt(mark.anchor.exact, 240)}${mark.note ? ` —— ${excerpt(mark.note, 200)}` : ""}`);
+        lines.push(`- ${fileTag}${where} ${excerpt(mark.anchor.exact, 240)}${mark.note ? ` —— ${excerpt(mark.note, 200)}` : ""}`);
       }
     }
   }
@@ -118,13 +136,15 @@ export function buildPointerPrompt(options: PointerOptions): string {
     lines.push("", "文中还有我用荧光笔做的标记（它们是信号，不是待办，不要逐条回复或处理）：", "先用 marks_list 获取这些标记的最新位置和完整原文。");
     const limitPerKind = { keep: 40, like: 30, note: 30 } as const;
     for (const kind of REFERENCE_MARK_KINDS) {
-      const group = referenceMarks.filter((m) => m.kind === kind && !m.orphaned).slice(0, limitPerKind[kind as "keep" | "like" | "note"]);
+      const allOfKind = referenceMarks.filter((m) => m.kind === kind && !m.orphaned);
+      const group = allOfKind.slice(0, limitPerKind[kind as "keep" | "like" | "note"]);
       if (group.length === 0) continue;
-      lines.push(`【${MARK_LABELS[kind]}】共 ${group.length} 处${kind === "keep" ? "——原文一字不改" : kind === "like" ? "——按这种风格写新内容" : "——保持这些细节准确"}`);
+      lines.push(`【${MARK_LABELS[kind]}】共 ${allOfKind.length} 处${kind === "keep" ? "——原文一字不改" : kind === "like" ? "——按这种风格写新内容" : "——保持这些细节准确"}`);
       for (const mark of group) {
+        const fileTag = mark.file && mark.file !== file ? `[${mark.file}] ` : "";
         const range = mark.resolvedRange;
         const where = !range ? "" : range.startLine === range.endLine ? ` (L${range.startLine})` : ` (L${range.startLine}–L${range.endLine})`;
-        lines.push(`- ${where} ${excerpt(mark.anchor.exact, 200)}${mark.note ? ` —— ${excerpt(mark.note, 200)}` : ""}`);
+        lines.push(`- ${fileTag}${where} ${excerpt(mark.anchor.exact, 200)}${mark.note ? ` —— ${excerpt(mark.note, 200)}` : ""}`);
       }
     }
     const orphaned = referenceMarks.filter((m) => m.orphaned).length;
@@ -135,7 +155,7 @@ export function buildPointerPrompt(options: PointerOptions): string {
     const loc = humanEdits.changedLineRanges.length > 0 ? `（${humanEdits.changedLineRanges.slice(0, 6).join("、")}，+${humanEdits.addedLines}/-${humanEdits.removedLines} 行）` : `（+${humanEdits.addedLines}/-${humanEdits.removedLines} 行）`;
     lines.push(
       "",
-      `注：自上一版（\`${humanEdits.baseSnapshotId}\`）以来，我直接手改了文档${loc}。请尊重这些手改不要回退；如需了解我的修改意图与口吻，可调用 \`doc_history_read\`（snapshotId="${humanEdits.baseSnapshotId}", diffWithCurrent=true）查看差异。`,
+      `注：自上一版（\`${humanEdits.baseSnapshotId}\`）以来，我直接手改了文档${loc}。请尊重这些手改不要回退；如需了解我的修改意图与口吻，可调用 \`doc_history_read\`（file="${file}", snapshotId="${humanEdits.baseSnapshotId}", diffWithCurrent=true）查看差异。`,
     );
   }
 

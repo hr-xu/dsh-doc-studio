@@ -517,7 +517,14 @@ export function PdfReviewView({
       const syncHits = threadPdfBoxes.get(t.id);
       const title = `${t.file}${t.resolvedRange ? ` · L${t.resolvedRange.startLine}` : ""}: ${t.messages[0]?.body.slice(0, 60) ?? ""}`;
 
-      if (hint && hint.rects.length > 0 && (!syncHits || syncHits.length === 0 || syncHits.some((h) => h.page === hint.page))) {
+      const useHint =
+        Boolean(hint && hint.rects.length > 0) &&
+        (!syncHits ||
+          syncHits.length === 0 ||
+          (syncHits.some((h) => h.page === hint!.page) &&
+            (hint!.pdfVersion ? hint!.pdfVersion === pdfVersion : hint!.kind === "region")));
+
+      if (useHint && hint) {
         push(hint.page, { id: t.id, kind: "comment", rects: hint.rects, statusClass, region: hint.kind === "region", title });
       } else if (syncHits && syncHits.length > 0) {
         for (const hit of syncHits) {
@@ -531,7 +538,13 @@ export function PdfReviewView({
       const syncHits = markPdfBoxes.get(m.id);
       const statusClass = `ds-pdf-mark-${m.kind}`;
       const title = m.note ? `${m.file}: ${m.note}` : m.file;
-      if (hint && hint.rects.length > 0 && (!syncHits || syncHits.length === 0 || syncHits.some((h) => h.page === hint.page))) {
+      const useHint =
+        Boolean(hint && hint.rects.length > 0) &&
+        (!syncHits ||
+          syncHits.length === 0 ||
+          (syncHits.some((h) => h.page === hint!.page) &&
+            (hint!.pdfVersion ? hint!.pdfVersion === pdfVersion : hint!.kind === "region")));
+      if (useHint && hint) {
         push(hint.page, { id: m.id, kind: "mark", rects: hint.rects, statusClass, title });
       } else if (syncHits && syncHits.length > 0) {
         for (const hit of syncHits) {
@@ -540,7 +553,7 @@ export function PdfReviewView({
       }
     }
     return map;
-  }, [threads, marks, activeId, threadPdfBoxes, markPdfBoxes]);
+  }, [threads, marks, activeId, threadPdfBoxes, markPdfBoxes, pdfVersion]);
 
   // Text selection mouseup → show floating `.ds-capsule`
   const handleScrollerMouseUp = useCallback(

@@ -8,12 +8,12 @@
  *   - Never writes `.json` files inside `.ds-comments/`, so `watchComments` never fires.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { SIDECAR_DIR } from "../comments/schema.js";
-import { serialize } from "../comments/lock.js";
-import { shortId, toPosix } from "../paths.js";
+import { serialize, withFileLock } from "../comments/lock.js";
+import { isInside, shortId, toPosix } from "../paths.js";
 import { computeLineDiffStats, countLines } from "./diff-stats.js";
 import {
   DEFAULT_GC_GRACE_MS,
@@ -53,6 +53,24 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+async function isWithinRealDir(rootDir: string, targetPath: string): Promise<boolean> {
+  try {
+    const realRoot = await realpath(rootDir);
+    let cur = targetPath;
+    for (;;) {
+      try {
+        return isInside(realRoot, await realpath(cur));
+      } catch {
+        const parent = dirname(cur);
+        if (parent === cur) return false;
+        cur = parent;
+      }
+    }
+  } catch {
+    return false;
+  }
+}
+
 async function atomicWriteBytes(abs: string, data: Buffer | string): Promise<void> {
   await mkdir(dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
@@ -86,9 +104,13 @@ export class HistoryStore {
     return join(historyRoot(workdir), "milestones.jsonl");
   }
 
-  /** Write immutable gzipped content blob once (idempotent if already present). */
+  /** Write immutable gzipped content blob once (idempotent if already present, symlink-guarded). */
   async writeObject(workdir: string, content: string, hash = sha256(content)): Promise<string> {
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("invalid content hash");
     const abs = this.objectPath(workdir, hash);
+    if (!(await isWithinRealDir(workdir, abs))) {
+      throw new Error("history object escapes workdir through a symlink");
+    }
     try {
       const st = await stat(abs);
       if (st.isFile() && st.size > 0) return hash;
@@ -101,9 +123,14 @@ export class HistoryStore {
   }
 
   async readObject(workdir: string, contentHash: string): Promise<string | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(contentHash)) return undefined;
+    const abs = this.objectPath(workdir, contentHash);
+    if (!(await isWithinRealDir(workdir, abs))) return undefined;
     try {
-      const gz = await readFile(this.objectPath(workdir, contentHash));
-      return gunzipSync(gz).toString("utf8");
+      const gz = await readFile(abs);
+      const text = gunzipSync(gz, { maxOutputLength: MAX_SNAPSHOT_BYTES }).toString("utf8");
+      if (sha256(text) !== contentHash) return undefined;
+      return text;
     } catch {
       return undefined;
     }
@@ -174,7 +201,16 @@ export class HistoryStore {
     const bytes = Buffer.byteLength(content, "utf8");
     if (bytes > MAX_SNAPSHOT_BYTES) return null;
 
-    return serialize(`history::${workdir}::${rel}`, async () => {
+    const logAbs = this.docLogPath(workdir, rel);
+    if (!(await isWithinRealDir(workdir, logAbs))) {
+      throw new Error("history index escapes workdir through a symlink");
+    }
+    await mkdir(dirname(logAbs), { recursive: true });
+    if (!(await isWithinRealDir(workdir, logAbs))) {
+      throw new Error("history index escapes workdir through a symlink");
+    }
+    return serialize(`history::${workdir}::${rel}`, () =>
+      withFileLock(logAbs, async () => {
       const entries = await this.readDocEntries(workdir, rel);
       const latest = entries[entries.length - 1];
       const hash = sha256(content);
@@ -256,7 +292,8 @@ export class HistoryStore {
         await this.appendDocRecord(workdir, rel, { kind: "snapshot", entry });
       }
       return entry;
-    });
+      }),
+    );
   }
 
   /** Keep all pinned snapshots forever + newest `maxAutoSnapshots` unpinned snapshots. */
@@ -303,7 +340,16 @@ export class HistoryStore {
     patch: { pinned?: boolean; label?: string | null },
   ): Promise<SnapshotEntry | undefined> {
     const rel = toPosix(relFile);
-    return serialize(`history::${workdir}::${rel}`, async () => {
+    const logAbs = this.docLogPath(workdir, rel);
+    if (!(await isWithinRealDir(workdir, logAbs))) {
+      throw new Error("history index escapes workdir through a symlink");
+    }
+    await mkdir(dirname(logAbs), { recursive: true });
+    if (!(await isWithinRealDir(workdir, logAbs))) {
+      throw new Error("history index escapes workdir through a symlink");
+    }
+    return serialize(`history::${workdir}::${rel}`, () =>
+      withFileLock(logAbs, async () => {
       const entries = await this.readDocEntries(workdir, rel);
       const idx = entries.findIndex((e) => e.id === snapshotId);
       if (idx === -1) return undefined;
@@ -327,11 +373,15 @@ export class HistoryStore {
         ...(patch.label !== undefined ? { label: patch.label } : {}),
       });
       return next;
-    });
+      }),
+    );
   }
 
   async recordMilestoneGroup(workdir: string, group: MilestoneGroup): Promise<void> {
     const abs = this.milestonesPath(workdir);
+    if (!(await isWithinRealDir(workdir, abs))) {
+      throw new Error("history milestones escapes workdir through a symlink");
+    }
     await mkdir(dirname(abs), { recursive: true });
     await appendFile(abs, `${JSON.stringify(group)}\n`, "utf8");
   }
@@ -357,9 +407,10 @@ export class HistoryStore {
     return found;
   }
 
-  /** Conservative GC: remove unreferenced `.gz` objects older than `gcGraceMs`. */
+  /** Conservative GC: abort immediately if ANY doc log is unreadable; verify realpath before rm. */
   async gcUnreferencedObjects(workdir: string, nowMs = Date.now()): Promise<number> {
     const root = historyRoot(workdir);
+    if (!(await isWithinRealDir(workdir, root))) return 0;
     const docsDir = join(root, "docs");
     const objectsDir = join(root, "objects");
     const referenced = new Set<string>();
@@ -368,22 +419,26 @@ export class HistoryStore {
       const docLogs = await readdir(docsDir);
       for (const name of docLogs) {
         if (!name.endsWith(".jsonl")) continue;
+        const logAbs = join(docsDir, name);
+        if (!(await isWithinRealDir(root, logAbs))) return 0;
+        let raw: string;
         try {
-          const raw = await readFile(join(docsDir, name), "utf8");
-          for (const line of raw.split("\n")) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            try {
-              const rec = JSON.parse(trimmed) as Record<string, unknown>;
-              if (rec.kind === "snapshot" && rec.entry && typeof (rec.entry as Record<string, unknown>).contentHash === "string") {
-                referenced.add((rec.entry as Record<string, unknown>).contentHash as string);
-              }
-            } catch {
-              // ignore
-            }
-          }
+          raw = await readFile(logAbs, "utf8");
         } catch {
-          // ignore
+          // Conservative: if any index is temporarily unreadable (e.g. cloud sync lock), skip GC completely!
+          return 0;
+        }
+        for (const line of raw.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const rec = JSON.parse(trimmed) as Record<string, unknown>;
+            if (rec.kind === "snapshot" && rec.entry && typeof (rec.entry as Record<string, unknown>).contentHash === "string") {
+              referenced.add((rec.entry as Record<string, unknown>).contentHash as string);
+            }
+          } catch {
+            // ignore corrupted line
+          }
         }
       }
     } catch {
@@ -396,12 +451,14 @@ export class HistoryStore {
       for (const bucket of buckets) {
         if (!bucket.isDirectory()) continue;
         const bucketDir = join(objectsDir, bucket.name);
+        if (!(await isWithinRealDir(objectsDir, bucketDir))) continue;
         const files = await readdir(bucketDir);
         for (const file of files) {
           if (!file.endsWith(".gz")) continue;
           const hash = file.slice(0, -3);
           if (referenced.has(hash)) continue;
           const abs = join(bucketDir, file);
+          if (!(await isWithinRealDir(objectsDir, abs))) continue;
           try {
             const st = await stat(abs);
             if (nowMs - st.mtimeMs >= this.gcGraceMs) {
