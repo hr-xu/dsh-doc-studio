@@ -33,26 +33,39 @@ always work from fresh line numbers.
 
 ## Highlighter marks (`marks_list`)
 
-The human may also have highlighted passages with three kinds of marks. A mark is a **signal, not a task**:
-never reply to it, resolve it or ask about it — just respect it whenever you rewrite, summarise, translate,
-polish or restructure the document.
+The human may also highlight passages with five kinds of marks grouped into two categories:
 
-- Call `marks_list({ file })` before any editing pass that goes beyond the commented passages.
+- Call `marks_list({ file })` before any editing pass that goes beyond the commented passages (or whenever the user sends actionable marks directly with zero comment threads).
+
+### Actionable marks (rewrite targets — change these passages)
+- `ai_tone` — passage reads overly AI-generated (clichéd, stiff, hollow, or over-symmetric). Rewrite it to sound concrete, direct, and natural; if the document has `like` marks, match their voice.
+- `rewrite` — passage is unclear, verbose, or weak and needs rewriting.
+- Actionable marks auto-clear once their quoted text is genuinely rewritten in the document; you do not need to reply to or manually remove them.
+
+### Reference signals (constraints — not tasks to reply to)
 - `keep` — the passage must survive **verbatim**: do not reword, shorten, split, merge or move it. When an
   instruction seems to require changing a `keep` passage, leave it untouched and say so in your reply
   (or on the related thread) instead of silently changing it.
 - `like` — a style the human prefers. Keep the passage and match its voice, rhythm and register in any
   new text you write nearby.
 - `note` — a detail the human cares about. Keep it accurate; if a change touches it, mention that in your reply.
-- A `note` field on a mark is the human's own reason and is the best style hint you have — follow it.
+- A `note` field on any mark is the human's own reason and is the best style hint you have — follow it.
 - When `orphaned: true`, the highlighted text needs human confirmation. Use the last confirmed quote as historical context and ask before applying a mark to another passage. `originalQuote`, when present, records the initial selection.
+
+## Local version history & human-edit learning (`doc_history_*`)
+
+Read-only tools let you understand how the human edited the draft without overwriting their manual work:
+
+- `doc_history_list({ file, limit?, milestonesOnly? })` — inspect recent local snapshots (`initial`, `manual`, `ai_edit`, `external`, `milestone`, `pre_restore`).
+- `doc_history_read({ file, snapshotId, diffWithCurrent? })` — read a historical snapshot or inspect the unified diff between a snapshot and the current document. When the user's prompt mentions recent human edits since a snapshot ID, read the diff on demand so you respect their phrasing and do not revert manual polish.
+- `doc_history_edit_pairs({ file?, limit?, maxDays? })` — retrieve high-signal `AI draft -> human manual rewrite` paragraph pairs across recent revisions to distill reusable personal writing preferences (pair with `marks_list` positive `like` / negative `ai_tone` examples).
 
 Example:
 
 ```
 marks_list({ file: "paper.md" })
-→ keep the two `keep` passages byte-for-byte, match the `like` voice in the new paragraph
-→ comments_reply({ file: "paper.md", threadId: "c_…", body: "Added the paragraph; kept both protected sentences unchanged." })
+→ rewrite the `ai_tone` / `rewrite` passages, keep the `keep` passages byte-for-byte, match the `like` voice
+→ comments_reply({ file: "paper.md", threadId: "c_…", body: "Rewrote the two flagged sentences; kept protected definitions unchanged." })
 ```
 
 ## Suggestions from chat
