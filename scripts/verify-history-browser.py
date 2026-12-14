@@ -342,12 +342,16 @@ def main() -> int:
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "mark-menu-light.png"))
 
-            # ONE CLICK on `AI 味重` immediately applies wavy orange underline and closes menu!
+            # ONE CLICK on `AI 味重` immediately applies wavy orange underline and floats the bottom mark dock!
             page.locator(".ds-markcard button.ds-mark-ai_tone").click()
             page.wait_for_selector(".ds-markcard", state="detached", timeout=5000)
             page.wait_for_selector(".ds-mark-ai_tone", timeout=5000)
-            send_mark_btn = page.locator(".ds-mark-legend button", has_text="发给 AI 修改")
-            assert send_mark_btn.is_visible(), "Expected 0-comment one-click 发给 AI 修改 button"
+            # Top toolbar must stay ultra-clean (zero mark chips) and Edit/Preview buttons must stay single-line
+            assert page.locator(".ds-toolbar .ds-mark-chip").count() == 0, "Top toolbar must not contain mark chips"
+            edit_tab_box = page.locator(".ds-toolbar .ds-seg button", has_text="编辑").bounding_box()
+            assert edit_tab_box and edit_tab_box["height"] <= 34, f"Edit tab wrapped vertically: {edit_tab_box}"
+            send_mark_btn = page.locator(".ds-mark-dock button", has_text="发给 AI 修改")
+            assert send_mark_btn.is_visible(), "Expected bottom floating dock with 0-comment 发给 AI 修改 button"
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "ai-tone-light.png"))
 
@@ -361,11 +365,12 @@ def main() -> int:
                 page.locator(".ds-modal-backdrop").click(position={"x": 5, "y": 5})
                 page.wait_for_selector(".ds-modal-backdrop", state="detached", timeout=3000)
 
-            # P1-2 regression guard: one-click `清空待改` removes actionable marks cleanly
-            clear_btn = page.locator(".ds-mark-legend button", has_text="清空待改")
-            assert clear_btn.is_visible(), "Expected 清空待改 button when actionable marks exist"
+            # Destructive `清空待改` lives safely inside the dock overflow `···` menu (no accidental click next to CTA)
+            page.locator(".ds-mark-dock-more-btn").click()
+            clear_btn = page.locator(".ds-mark-dock-menu button", has_text="清空待改")
+            assert clear_btn.is_visible(), "Expected 清空待改 inside dock overflow menu"
             clear_btn.click()
-            page.wait_for_selector(".ds-mark-legend button:has-text('发给 AI 修改')", state="detached", timeout=5000)
+            page.wait_for_selector(".ds-mark-dock", state="detached", timeout=5000)
             page.wait_for_function(
                 "() => (document.querySelector('.ds-toast')?.textContent || '').includes('已清空 1 条待改标记')",
                 timeout=5000,

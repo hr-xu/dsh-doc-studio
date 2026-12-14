@@ -2252,71 +2252,134 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     }
   };
 
-  const markLegend = (
-    <span className={`ds-mark-legend${activeMarkKinds.length === 0 ? " ds-mark-legend-off" : ""}`} role="group" aria-label="荧光笔标记">
-      {[...ACTIONABLE_MARK_KINDS, ...REFERENCE_MARK_KINDS].map((k) => {
-        const count = markCounts.counts[k];
-        const shown = visibleMarkKinds[k];
-        if (count === 0 && shown) return null;
-        return (
-          <button
-            key={k}
-            type="button"
-            className={`ds-mark-chip ds-mark-${k}${shown ? "" : " ds-mark-chip-off"}`}
-            title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]} (${MARK_SHORTCUTS[k]}) · 点击单独${shown ? "隐藏" : "显示"}（不影响发给 AI）`}
-            onClick={() => setVisibleMarkKinds((prev) => ({ ...prev, [k]: !prev[k] }))}
-            aria-pressed={shown}
-          >
-            <span className="ds-mark-swatch" />
-            {MARK_LABELS[k]} {count}
-          </button>
-        );
-      })}
-      {markCounts.actionableTotal > 0 && (
-        <>
-          <button
-            type="button"
-            className="ds-mark-chip ds-mark-chip-send"
-            title="将文中划出的「AI 味重 / 需重写」待改标记一键发给 AI 批量修改（无需写批注）"
-            onClick={sendActionableMarksToAi}
-          >
-            发给 AI 修改 ({markCounts.actionableTotal})
-          </button>
-          <button
-            type="button"
-            className="ds-mark-chip ds-mark-chip-reset"
-            disabled={markBusy}
-            title="一键清空全部「AI 味重 / 需重写」待改标记"
-            onClick={() => void clearActionableMarks()}
-          >
-            清空待改
-          </button>
-        </>
-      )}
-      {!allMarksVisible && (
-        <button
-          type="button"
-          className="ds-mark-chip ds-mark-chip-reset"
-          title="恢复显示全部荧光笔标记"
-          onClick={() => setVisibleMarkKinds({ keep: true, like: true, note: true, ai_tone: true, rewrite: true })}
-        >
-          全部显示
-        </button>
-      )}
-      {markCounts.orphaned > 0 && (
-        <details className="ds-mark-orphans">
-          <summary>待定位 {markCounts.orphaned}</summary>
-          <div className="ds-mark-orphan-list">
-            {effectiveMarks.filter((mark) => mark.orphaned).map((mark) => (
-              <button key={mark.id} type="button" className="ds-btn" title={mark.anchor.exact} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setMarkPop({ markId: mark.id, top: 8 }); }}>
-                {MARK_LABELS[mark.kind]} · {mark.anchor.exact.slice(0, 36)}
+  const [markDockMenuOpen, setMarkDockMenuOpen] = useState(false);
+  useEffect(() => {
+    if (markCounts.actionableTotal === 0 && markDockMenuOpen) setMarkDockMenuOpen(false);
+  }, [markCounts.actionableTotal, markDockMenuOpen]);
+  useEffect(() => {
+    if (!markDockMenuOpen) return;
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest?.(".ds-mark-dock-more")) setMarkDockMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMarkDockMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [markDockMenuOpen]);
+
+  const markDock =
+    effectiveMarks.length > 0 && !reviewState && !historyCompare ? (
+      <div
+        className={`ds-mark-dock${activeMarkKinds.length === 0 ? " ds-mark-dock-off" : ""}`}
+        role="region"
+        aria-label="荧光笔标记操作条"
+      >
+        <div className="ds-mark-dock-chips" role="group" aria-label="荧光笔标记筛选">
+          {[...ACTIONABLE_MARK_KINDS, ...REFERENCE_MARK_KINDS].map((k) => {
+            const count = markCounts.counts[k];
+            const shown = visibleMarkKinds[k];
+            if (count === 0 && shown) return null;
+            return (
+              <button
+                key={k}
+                type="button"
+                className={`ds-mark-chip ds-mark-${k}${shown ? "" : " ds-mark-chip-off"}`}
+                title={`${MARK_LABELS[k]}：${MARK_MEANINGS[k]} (${MARK_SHORTCUTS[k]}) · 点击单独${shown ? "隐藏" : "显示"}（不影响发给 AI）`}
+                onClick={() => setVisibleMarkKinds((prev) => ({ ...prev, [k]: !prev[k] }))}
+                aria-pressed={shown}
+              >
+                <span className="ds-mark-swatch" />
+                {MARK_LABELS[k]} {count}
               </button>
-            ))}
-          </div>
-        </details>
-      )}
-    </span>
-  );
+            );
+          })}
+          {!allMarksVisible && (
+            <button
+              type="button"
+              className="ds-mark-chip ds-mark-chip-reset"
+              title="恢复显示全部荧光笔标记"
+              onClick={() => setVisibleMarkKinds({ keep: true, like: true, note: true, ai_tone: true, rewrite: true })}
+            >
+              全部显示
+            </button>
+          )}
+        </div>
+        {markCounts.orphaned > 0 && (
+          <details className="ds-mark-orphans ds-mark-orphans-up">
+            <summary>待定位 {markCounts.orphaned}</summary>
+            <div className="ds-mark-orphan-list">
+              {effectiveMarks
+                .filter((mark) => mark.orphaned)
+                .map((mark) => (
+                  <button
+                    key={mark.id}
+                    type="button"
+                    className="ds-btn"
+                    title={mark.anchor.exact}
+                    onClick={(event) => {
+                      event.currentTarget.closest("details")?.removeAttribute("open");
+                      setMarkPop({ markId: mark.id, top: 8 });
+                    }}
+                  >
+                    {MARK_LABELS[mark.kind]} · {mark.anchor.exact.slice(0, 36)}
+                  </button>
+                ))}
+            </div>
+          </details>
+        )}
+        {markCounts.actionableTotal > 0 && (
+          <>
+            <span className="ds-mark-dock-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="ds-mark-chip ds-mark-chip-send"
+              title="将文中划出的「AI 味重 / 需重写」待改标记一键发给 AI 批量修改（无需写批注）"
+              onClick={sendActionableMarksToAi}
+            >
+              发给 AI 修改 ({markCounts.actionableTotal})
+            </button>
+            <span className="ds-mark-dock-more">
+              <button
+                type="button"
+                className={`ds-btn ds-icon-btn ds-mark-dock-more-btn${markDockMenuOpen ? " ds-on" : ""}`}
+                aria-label="更多标记操作"
+                aria-expanded={markDockMenuOpen}
+                title="更多标记操作"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setMarkDockMenuOpen((v) => !v);
+                }}
+              >
+                <MoreIcon />
+              </button>
+              {markDockMenuOpen && (
+                <div className="ds-mark-dock-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ds-btn ds-mark-dock-danger"
+                    disabled={markBusy}
+                    title="一键清空全部「AI 味重 / 需重写」待改标记"
+                    onClick={() => {
+                      setMarkDockMenuOpen(false);
+                      void clearActionableMarks();
+                    }}
+                  >
+                    清空待改 ({markCounts.actionableTotal})
+                  </button>
+                </div>
+              )}
+            </span>
+          </>
+        )}
+      </div>
+    ) : null;
 
   const activeLines = activeThread?.resolvedRange ? { from: activeThread.resolvedRange.startLine, to: activeThread.resolvedRange.endLine } : null;
 
@@ -2573,17 +2636,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       )}
       <span className="ds-spacer" />
       {relinkId && <button type="button" className="ds-btn" onClick={() => setRelinkId(null)}>选中文字后点「标记」 · 取消</button>}
-      {effectiveMarks.length > 0 && markLegend}
-      {dirty ? (
+      {dirty && (
         <span className="ds-status ds-status-dirty">
           ● 未保存
           <button type="button" className="ds-btn ds-btn-primary" onClick={() => void save()} disabled={busy || review !== null}>
             保存 ⌘S
           </button>
-        </span>
-      ) : (
-        <span className="ds-status ds-status-saved" title={baselineHash ? "已保存" : ""}>
-          {baselineHash ? "✓" : ""}
         </span>
       )}
       <button
@@ -2998,6 +3056,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           {cmdk.open && file && mode !== "read" && (!showTexPdf || showTexSource) && cmdkPanel}
           {mode !== "read" && !reviewState && (!showTexPdf || showTexSource) && markCard}
           {mode !== "read" && !reviewState && !showTexPdf && floatingComment}
+          {mode !== "read" && (!showTexPdf || showTexSource) && markDock}
         </div>
         {showTexPdf && file && (
           <div className="ds-editor-pane">
@@ -3048,6 +3107,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             />
             {effectiveTexView === "pdf" && !reviewState && markCard}
             {showTexPdf && !reviewState && floatingComment}
+            {effectiveTexView === "pdf" && markDock}
           </div>
         )}
         {kind === "md" && historyCompare === null && (mode === "read" || (reviewState !== null && !review)) && file && (
@@ -3107,6 +3167,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             {cmdk.open && cmdkPanel}
             {!reviewState && markCard}
             {!reviewState && floatingComment}
+            {markDock}
             {reviewState && (
               <div className="ds-review-bar ds-review-inline" role="region" aria-label="修改审阅">
                 <span className="ds-review-title">
