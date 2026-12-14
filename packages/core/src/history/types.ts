@@ -9,6 +9,9 @@ export const DEFAULT_MAX_AUTO_SNAPSHOTS = 80;
 export const DEFAULT_MANUAL_COALESCE_MS = 5 * 60 * 1000;
 export const DEFAULT_MANUAL_COALESCE_LINES = 30;
 export const DEFAULT_GC_GRACE_MS = 24 * 60 * 60 * 1000;
+/** Thresholds for directly inlining a compact human-edit diff into AI handoff pointers. */
+export const INLINE_HUMAN_DIFF_MAX_LINES = 25;
+export const INLINE_HUMAN_DIFF_MAX_CHARS = 1800;
 
 export const SNAPSHOT_REASONS = [
   "initial",
@@ -98,10 +101,12 @@ export interface HistoryExportResult {
   snapshotId: string;
 }
 
-/** Summary of direct human edits since the last AI/external snapshot (used for 1-line AI handoff reminder). */
+/** Summary of direct human edits since the last AI/external snapshot (used for AI handoff context). */
 export interface HumanEditSummary {
   baseSnapshotId: string;
   addedLines: number;
   removedLines: number;
   changedLineRanges: string[];
+  /** Compact unified diff included automatically for small, substantive manual edits (omitted for noise or large rewrites). */
+  inlineDiff?: string;
 }

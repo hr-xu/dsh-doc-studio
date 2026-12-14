@@ -204,11 +204,32 @@ describe("HistoryService & automatic capture hooks", () => {
     expect(afterMarks.some((m) => m.kind === "ai_tone")).toBe(false);
     expect(afterMarks.some((m) => m.kind === "keep")).toBe(true);
 
-    // Track 2: humanEditsSinceLastAi reports the manual rewrite since the AI external snapshot
+    // Track 1/2: humanEditsSinceLastAi reports the manual rewrite AND inlines compact diff for small substantive edits
     const hist = await service.history!.listSnapshots(root, "article.md");
     expect(hist.humanEditsSinceLastAi).not.toBeNull();
     expect(hist.humanEditsSinceLastAi?.addedLines).toBeGreaterThanOrEqual(1);
     expect(hist.humanEditsSinceLastAi?.changedLineRanges.length).toBeGreaterThanOrEqual(1);
+    expect(hist.humanEditsSinceLastAi?.inlineDiff).toContain("-This revolutionary architecture");
+    expect(hist.humanEditsSinceLastAi?.inlineDiff).toContain("+Our offline distillation pipeline");
+
+    // Trivial punctuation/whitespace-only manual edit must NOT populate inlineDiff
+    const typoDoc = join(root, "typo.md");
+    await writeFile(typoDoc, "# Title\nHello world.\n", "utf8");
+    await service.loadDoc(root, "typo.md");
+    await service.saveDoc(root, "typo.md", "# Title\nHello world!\n");
+    const typoHist = await service.history!.listSnapshots(root, "typo.md");
+    expect(typoHist.humanEditsSinceLastAi).not.toBeNull();
+    expect(typoHist.humanEditsSinceLastAi?.inlineDiff).toBeUndefined();
+
+    // Large manual rewrite (>25 changed lines) must omit inlineDiff and fall back to tool pointer
+    const bigDoc = join(root, "big.md");
+    await writeFile(bigDoc, Array.from({ length: 30 }, (_, i) => `Old line ${i + 1}`).join("\n") + "\n", "utf8");
+    await service.loadDoc(root, "big.md");
+    await service.saveDoc(root, "big.md", Array.from({ length: 30 }, (_, i) => `Rewritten line ${i + 1} with new content`).join("\n") + "\n");
+    const bigHist = await service.history!.listSnapshots(root, "big.md");
+    expect(bigHist.humanEditsSinceLastAi).not.toBeNull();
+    expect(bigHist.humanEditsSinceLastAi?.addedLines).toBe(30);
+    expect(bigHist.humanEditsSinceLastAi?.inlineDiff).toBeUndefined();
 
     // Track 3: doc_history_edit_pairs extracts the high-signal AI -> Human rewrite pair
     const tools = createCommentTools(service);

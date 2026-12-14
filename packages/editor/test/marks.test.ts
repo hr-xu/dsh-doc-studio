@@ -175,4 +175,23 @@ describe("buildPointer with marks", () => {
     expect(multiPrompt).toContain("同时针对下文标出的【待修改内容】直接改写对应段落");
     expect(multiPrompt).toContain("余下 2 处请调 marks_list 查看");
   });
+
+  it("inlines compact substantive human edit diffs directly and upgrades fence when diff contains triple backticks", () => {
+    const inlinePrompt = buildPointerPrompt({
+      workdir: "/w",
+      file: "paper.md",
+      threads,
+      humanEdits: {
+        baseSnapshotId: "snap_small",
+        addedLines: 1,
+        removedLines: 1,
+        changedLineRanges: ["L4"],
+        inlineDiff: "--- paper.md@snap_small\n+++ paper.md (current)\n@@ -4,1 +4,1 @@\n-```ts\n+具体结果快了一倍。",
+      },
+    });
+    expect(inlinePrompt).toContain("````diff");
+    expect(inlinePrompt).toContain("+具体结果快了一倍。");
+    expect(inlinePrompt).toContain("对齐这种口吻与表达习惯");
+    expect(inlinePrompt).not.toContain("doc_history_read");
+  });
 });

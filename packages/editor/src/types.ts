@@ -396,6 +396,7 @@ export interface HumanEditSummary {
   addedLines: number;
   removedLines: number;
   changedLineRanges: string[];
+  inlineDiff?: string;
 }
 
 export interface FileRevealInput {

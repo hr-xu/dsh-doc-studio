@@ -8,12 +8,13 @@ import {
   type Mark,
 } from "./types.js";
 
-/** Lightweight summary of direct human edits since the last AI/external snapshot (Track 2). */
+/** Lightweight summary of direct human edits since the last AI/external snapshot. */
 export interface HumanEditPointerSummary {
   baseSnapshotId: string;
   addedLines: number;
   removedLines: number;
   changedLineRanges: string[];
+  inlineDiff?: string;
 }
 
 export interface PointerOptions {
@@ -153,10 +154,21 @@ export function buildPointerPrompt(options: PointerOptions): string {
 
   if (humanEdits && (humanEdits.addedLines > 0 || humanEdits.removedLines > 0)) {
     const loc = humanEdits.changedLineRanges.length > 0 ? `（${humanEdits.changedLineRanges.slice(0, 6).join("、")}，+${humanEdits.addedLines}/-${humanEdits.removedLines} 行）` : `（+${humanEdits.addedLines}/-${humanEdits.removedLines} 行）`;
-    lines.push(
-      "",
-      `注：自上一版（\`${humanEdits.baseSnapshotId}\`）以来，我直接手改了文档${loc}。请尊重这些手改不要回退；如需了解我的修改意图与口吻，可调用 \`doc_history_read\`（file="${file}", snapshotId="${humanEdits.baseSnapshotId}", diffWithCurrent=true）查看差异。`,
-    );
+    if (humanEdits.inlineDiff) {
+      const fence = humanEdits.inlineDiff.includes("```") ? "````" : "```";
+      lines.push(
+        "",
+        `注：自上一版（\`${humanEdits.baseSnapshotId}\`）以来，我直接手改了以下几处${loc}。请尊重这些手改不要回退，并在本次改写中对齐这种口吻与表达习惯：`,
+        `${fence}diff`,
+        humanEdits.inlineDiff,
+        fence,
+      );
+    } else {
+      lines.push(
+        "",
+        `注：自上一版（\`${humanEdits.baseSnapshotId}\`）以来，我直接手改了文档${loc}。请尊重这些手改不要回退；如需了解我的修改意图与口吻，可调用 \`doc_history_read\`（file="${file}", snapshotId="${humanEdits.baseSnapshotId}", diffWithCurrent=true）查看差异。`,
+      );
+    }
   }
 
   return lines.join("\n");

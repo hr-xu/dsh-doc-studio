@@ -10,9 +10,9 @@ import { resolveDocPath, shortId, toPosix } from "../paths.js";
 import { atomicWrite } from "../sync/engine.js";
 import { discoverTexProject } from "../tex/project.js";
 import { computeChangedLineRanges, computeLineDiffStats, formatUnifiedDiff } from "./diff-stats.js";
-import { collectAiToHumanEditPairs, type EditPairHunk } from "./edit-pairs.js";
+import { collectAiToHumanEditPairs, isLowSignalNoise, type EditPairHunk } from "./edit-pairs.js";
 import { HistoryStore, type HistoryStoreOptions } from "./store.js";
-import { MAX_SNAPSHOT_BYTES } from "./types.js";
+import { INLINE_HUMAN_DIFF_MAX_CHARS, INLINE_HUMAN_DIFF_MAX_LINES, MAX_SNAPSHOT_BYTES } from "./types.js";
 import type {
   HistoryExportResult,
   HistoryListOptions,
@@ -121,11 +121,30 @@ export class HistoryService {
     if (baseText === currentText) return null;
     const stats = computeLineDiffStats(baseText, currentText);
     if (stats.addedLines === 0 && stats.removedLines === 0) return null;
+    let inlineDiff: string | undefined;
+    if (stats.addedLines + stats.removedLines <= INLINE_HUMAN_DIFF_MAX_LINES) {
+      const candidate = formatUnifiedDiff(baseText, currentText, `${rel}@${base.id}`, `${rel} (current)`, 1);
+      if (candidate.length > 0 && candidate.length <= INLINE_HUMAN_DIFF_MAX_CHARS) {
+        const diffLines = candidate.split("\n");
+        const removedBody = diffLines
+          .filter((l) => l.startsWith("-") && !l.startsWith("---"))
+          .map((l) => l.slice(1))
+          .join("\n");
+        const addedBody = diffLines
+          .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
+          .map((l) => l.slice(1))
+          .join("\n");
+        if (!isLowSignalNoise(removedBody, addedBody)) {
+          inlineDiff = candidate;
+        }
+      }
+    }
     return {
       baseSnapshotId: base.id,
       addedLines: stats.addedLines,
       removedLines: stats.removedLines,
       changedLineRanges: computeChangedLineRanges(baseText, currentText, 6),
+      ...(inlineDiff ? { inlineDiff } : {}),
     };
   }
 
