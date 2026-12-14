@@ -9,6 +9,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRe
 import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { buildAnchor, resolveAnchor, resolveMark, resolveThreads } from "../anchor.js";
+import { HttpError } from "../api.js";
 import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
 import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
 import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
@@ -653,6 +654,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       try {
         const payload = await adapter.openDoc(workdir, path);
         if (openSeqRef.current !== seq) return false;
+        window.clearTimeout(dirtySyncTimer.current);
         draftCtl.current?.cancel();
         draftTargetFileRef.current = null;
         pendingSyncAfterHistoryRef.current = false;
@@ -1046,25 +1048,53 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       showToast("历史对比模式不能直接保存，请点「应用已选恢复」或「退出对比」");
       return;
     }
+    if (reviewRef.current || reviewStateRef.current) {
+      showToast("当前处于外部变更审阅中，请先点击「全部接受」或「全部放弃」后再保存");
+      return;
+    }
     const path = fileRef.current;
     const view = editor.current?.view;
     if (!path || !view || busy) return;
+    window.clearTimeout(dirtySyncTimer.current);
     setBusy(true);
     try {
       const res = await adapter.saveDoc(workdir, path, getDoc(), { expectedHash: baselineHashRef.current });
+      window.clearTimeout(dirtySyncTimer.current);
       setBaselineHash(res.baselineHash);
       if (res.updatedDocText) replaceDoc(res.updatedDocText);
       setDirty(false);
       dirtyRef.current = false;
+      setError(null);
       reanchor();
       if (fileKind(path) === "tex") scheduleTexCompileRef.current();
       void loadHistoryRef.current();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
+        const localText = getDoc();
+        const diskContent = typeof e.details?.currentContent === "string" ? e.details.currentContent : undefined;
+        try {
+          const snap = await adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: localText });
+          if (snap.hasConflict || snap.hasExternalDiff) {
+            applySync(snap);
+            setError(null);
+            return;
+          }
+        } catch {
+          // fall through to direct conflict banner below
+        }
+        if (diskContent !== undefined) {
+          setConflict({ count: 1, baselineText: localText, diskText: diskContent });
+          setError(null);
+          return;
+        }
+        setError("文件在磁盘上已被外部修改，请先查看外部变更或重新加载后再保存。");
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setBusy(false);
     }
-  }, [adapter, workdir, busy, reanchor, replaceDoc, showToast]);
+  }, [adapter, workdir, busy, reanchor, replaceDoc, showToast, applySync]);
   saveRef.current = save;
 
   /** A human Accept/Reject happened in the merge view → write the decision to disk (or stage in history compare). */
@@ -1085,6 +1115,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
       const path = fileRef.current;
       if (!path) return;
+      window.clearTimeout(dirtySyncTimer.current);
       try {
         const res = await adapter.resolveSync({
           workdir,
@@ -1093,10 +1124,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           baselineContent: progress.baselineContent,
           remainingChunks: progress.remainingChunks,
         });
+        window.clearTimeout(dirtySyncTimer.current);
         if (res.updatedDocText) replaceDoc(res.updatedDocText);
         setBaselineHash(res.baselineHash);
         setDirty(false);
         dirtyRef.current = false;
+        setError(null);
         reanchor();
         if (progress.remainingChunks === 0 && session.current?.isActive) {
           session.current.finishExternal();
@@ -2562,10 +2595,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   /** Conflict banner: stash the draft, review the disk changes against the baseline. */
   const reviewDiskChanges = () => {
     if (!conflict) return;
+    const path = fileRef.current;
+    window.clearTimeout(dirtySyncTimer.current);
     stashedDraft.current = getDoc();
     setDirty(false);
     dirtyRef.current = false;
     setConflict(null);
+    setError(null);
+    if (path) {
+      void adapter.watchSync({ workdir, file: path, editorDirty: false }).catch(() => {});
+    }
     enterReview(conflict.baselineText, conflict.diskText);
   };
 
@@ -2574,11 +2613,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     const path = fileRef.current;
     if (!path || !conflict) return;
     const text = getDoc();
+    window.clearTimeout(dirtySyncTimer.current);
     try {
-      await adapter.resolveSync({ workdir, file: path, content: text, baselineContent: text, remainingChunks: 0 });
+      const res = await adapter.resolveSync({ workdir, file: path, content: text, baselineContent: text, remainingChunks: 0 });
+      window.clearTimeout(dirtySyncTimer.current);
+      setBaselineHash(res.baselineHash);
+      if (res.updatedDocText) replaceDoc(res.updatedDocText);
       setConflict(null);
       setDirty(false);
       dirtyRef.current = false;
+      setError(null);
       editor.current?.mergeDiff.exit();
       setReview(null);
     } catch (e) {
@@ -3032,8 +3076,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       {postReviewBar}
       {conflictBar}
       {error && (
-        <div className="ds-rail-orphans" role="alert">
-          {error}
+        <div className="ds-rail-orphans ds-alert-bar" role="alert">
+          <span className="ds-alert-text">{error}</span>
           <button type="button" className="ds-btn" onClick={() => setError(null)}>
             关闭
           </button>

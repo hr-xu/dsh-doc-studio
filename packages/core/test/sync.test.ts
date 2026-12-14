@@ -139,6 +139,38 @@ describe("DocSyncEngine · step 6 (dirty editor, node-diff3 three-way merge)", (
     expect(merge3(base, "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n")).toEqual({ mergedText: "A\nb\nc\nd\nE\n", conflictCount: 0 });
     expect(merge3(base, "A\nb\nc\nd\ne\n", "X\nb\nc\nd\ne\n").conflictCount).toBe(1);
   });
+
+  it("clears editorDirty & localDraftText after saveDoc or resolve so subsequent AI edits never trigger false conflicts", async () => {
+    await service.loadDoc(undefined, "a.md");
+    const draft1 = "# Title\n\nHuman edited paragraph one.\n";
+    engine.setDirty(root, "a.md", true, draft1);
+    expect(engine.getState(root, "a.md")?.editorDirty).toBe(true);
+
+    // 1. Human presses Cmd+S -> saveDoc calls recordSelfWrite(..., { updateBaseline: true })
+    await service.saveDoc(undefined, "a.md", draft1);
+    expect(engine.getState(root, "a.md")?.editorDirty).toBe(false);
+    expect(engine.getState(root, "a.md")?.localDraftText).toBeUndefined();
+
+    // 2. Later, AI modifies the exact same paragraph on disk while the human hasn't edited anything
+    const aiEdit1 = "# Title\n\nAI revised paragraph one cleanly.\n";
+    await writeFile(join(root, "a.md"), aiEdit1);
+    const snap1 = await engine.checkNow(root, "a.md");
+    expect(snap1.hasConflict).toBe(false);
+    expect(snap1.hasExternalDiff).toBe(true);
+    expect(snap1.diskText).toBe(aiEdit1);
+
+    // 3. Even if a stale dirty state existed before resolve(), resolve() must also clear editorDirty
+    engine.setDirty(root, "a.md", true, "# Title\n\nStale local draft.\n");
+    await engine.resolve(root, "a.md", { content: aiEdit1, baselineContent: aiEdit1, remainingChunks: 0 });
+    expect(engine.getState(root, "a.md")?.editorDirty).toBe(false);
+    expect(engine.getState(root, "a.md")?.localDraftText).toBeUndefined();
+
+    const aiEdit2 = "# Title\n\nSecond AI revision.\n";
+    await writeFile(join(root, "a.md"), aiEdit2);
+    const snap2 = await engine.checkNow(root, "a.md");
+    expect(snap2.hasConflict).toBe(false);
+    expect(snap2.hasExternalDiff).toBe(true);
+  });
 });
 
 describe("DocSyncEngine · comments events", () => {

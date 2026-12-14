@@ -80,7 +80,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
   }
   async function post<T>(path: string, body: unknown): Promise<T> {
     const res = await fetchImpl(url(path), { method: "POST", credentials: "include", headers, body: JSON.stringify(body) });
-    if (!res.ok) throw new HttpError(res.status, await res.text().catch(() => res.statusText));
+    if (!res.ok) throw await httpError(res);
     return (await res.json()) as T;
   }
   const q = (params: Record<string, string>) =>

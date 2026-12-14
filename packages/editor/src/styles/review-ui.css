@@ -207,6 +207,8 @@
 .ds-rail-head { border-bottom: 0; }
 .ds-rail-empty { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary, #81858c); }
 .ds-rail-orphans { background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04)); border: 0; color: var(--dsw-alias-label-primary, #0f1115); }
+.ds-alert-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; max-height: 96px; overflow-y: auto; }
+.ds-alert-text { flex: 1 1 auto; min-width: 0; word-break: break-word; line-height: 1.45; }
 .ds-draft-input,
 .ds-card-compose textarea { border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1)); border-radius: 8px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: none; }
 .ds-draft-input:focus,

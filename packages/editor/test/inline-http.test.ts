@@ -1,5 +1,37 @@
 import { expect, it, vi } from 'vitest';
-import { createHttpAdapter } from '../src/api.js';
+import { createHttpAdapter, HttpError } from '../src/api.js';
+
+it('parses structured 409 VERSION_CONFLICT errors from POST endpoints without dumping currentContent into message', async () => {
+  const bigBody = '很长的正文内容'.repeat(200);
+  const fetchImpl = vi.fn(
+    async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: {
+            code: 'VERSION_CONFLICT',
+            message: 'a.md changed on disk since it was loaded',
+            details: { file: 'a.md', currentHash: 'abc', currentContent: bigBody },
+          },
+        }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      ),
+  );
+  const adapter = createHttpAdapter({ baseURI: 'http://localhost/', fetchImpl });
+  let caught: unknown;
+  try {
+    await adapter.saveDoc('/w', 'a.md', 'local', { expectedHash: 'old' });
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(HttpError);
+  const httpErr = caught as HttpError;
+  expect(httpErr.status).toBe(409);
+  expect(httpErr.code).toBe('VERSION_CONFLICT');
+  expect(httpErr.message).toBe('doc-studio 409: a.md changed on disk since it was loaded');
+  expect(httpErr.message).not.toContain('很长的正文内容');
+  expect(httpErr.details?.currentContent).toBe(bigBody);
+});
 
 it.each(['ask', 'edit'] as const)('sends the exact selected route and model in a %s request', async mode => {
   const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('event: done\ndata: {"backend":"dsh","model":"shared/model","fullText":"ok"}\n\n'));

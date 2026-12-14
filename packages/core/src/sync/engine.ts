@@ -169,8 +169,23 @@ export class DocSyncEngine {
     } else {
       entry.state.workdir = root;
       entry.state.relFile = rel;
-      if (options.editorDirty !== undefined) entry.state.editorDirty = options.editorDirty;
-      if (options.localDraftText !== undefined) entry.state.localDraftText = options.localDraftText;
+      if (options.editorDirty === false) {
+        entry.state.editorDirty = false;
+        entry.state.localDraftText = undefined;
+        entry.state.pendingConflict = undefined;
+      } else if (options.editorDirty === true) {
+        const draft = options.localDraftText;
+        if (draft !== undefined && draft === entry.state.approvedBaselineText && sha(draft) === entry.state.diskShadowHash) {
+          entry.state.editorDirty = false;
+          entry.state.localDraftText = undefined;
+          entry.state.pendingConflict = undefined;
+        } else {
+          entry.state.editorDirty = true;
+          if (draft !== undefined) entry.state.localDraftText = draft;
+        }
+      } else if (options.localDraftText !== undefined) {
+        entry.state.localDraftText = options.localDraftText;
+      }
     }
     return entry.state;
   }
@@ -197,6 +212,10 @@ export class DocSyncEngine {
     entry.state.recentSelfWriteHashes.set(hash, Date.now() + this.selfWriteTtlMs);
     if (options.updateBaseline) {
       this.setBaseline(entry, text);
+      entry.state.diskShadowText = text;
+      entry.state.diskShadowHash = hash;
+      entry.state.editorDirty = false;
+      entry.state.localDraftText = undefined;
       entry.state.pendingConflict = undefined;
       this.dropStaleSyncEvents(entry.state.filePath);
     }
@@ -205,7 +224,13 @@ export class DocSyncEngine {
   setDirty(workdir: string, file: string, dirty: boolean, localDraftText?: string): void {
     const entry = this.files.get(this.keyOf(workdir, file));
     if (!entry) return;
-    entry.state.editorDirty = dirty;
+    if (!dirty || (localDraftText !== undefined && localDraftText === entry.state.approvedBaselineText && sha(localDraftText) === entry.state.diskShadowHash)) {
+      entry.state.editorDirty = false;
+      entry.state.localDraftText = undefined;
+      entry.state.pendingConflict = undefined;
+      return;
+    }
+    entry.state.editorDirty = true;
     entry.state.localDraftText = localDraftText;
   }
 
@@ -225,6 +250,8 @@ export class DocSyncEngine {
     entry.state.recentSelfWriteHashes.set(sha(options.content), Date.now() + this.selfWriteTtlMs);
     await atomicWrite(entry.state.filePath, finalText);
     this.setBaseline(entry, options.baselineContent);
+    entry.state.editorDirty = false;
+    entry.state.localDraftText = undefined;
     entry.state.pendingConflict = undefined;
     entry.state.diskShadowText = finalText;
     entry.state.diskShadowHash = sha(finalText);
@@ -358,7 +385,9 @@ export class DocSyncEngine {
     if (this.externalChangeHandler && prevShadow !== diskText) {
       await Promise.resolve(this.externalChangeHandler(s.workdir, s.relFile, prevShadow, diskText)).catch(() => {});
     }
-    if (!s.editorDirty || s.localDraftText === undefined) {
+    if (!s.editorDirty || s.localDraftText === undefined || s.localDraftText === s.approvedBaselineText) {
+      s.editorDirty = false;
+      s.localDraftText = undefined;
       s.diskShadowText = diskText;
       s.diskShadowHash = diskHash;
       s.pendingConflict = undefined;
