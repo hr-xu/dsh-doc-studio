@@ -297,6 +297,27 @@ describe("comment draft controller (no empty comment ever reaches the backend)",
     expect(ctl.cancel()).toBe(false);
   });
 
+  it("setTextSilent keeps typing out of root onChange callbacks while submitting latest IME text cleanly", async () => {
+    const sent: string[] = [];
+    let changeCalls = 0;
+    const ctl = new CommentDraftController({
+      addComment: async ({ body }) => {
+        sent.push(body);
+      },
+      onChange: () => {
+        changeCalls += 1;
+      },
+    });
+    ctl.start(anchor, range);
+    expect(changeCalls).toBe(1);
+    ctl.setTextSilent("fan");
+    ctl.setTextSilent("反而应该展开讲清楚");
+    expect(changeCalls).toBe(1); // zero parent re-renders / CM6 dispatches while typing!
+    expect(ctl.snapshot.text).toBe("反而应该展开讲清楚");
+    expect((await ctl.submit())?.anchor).toBe(anchor);
+    expect(sent).toEqual(["反而应该展开讲清楚"]);
+  });
+
   it("Esc discards with zero requests; a failed submit keeps the draft and text", async () => {
     const sent: string[] = [];
     let fail = true;

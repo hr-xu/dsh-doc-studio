@@ -2,7 +2,7 @@
  * Cmd+K floating panel: Edit (stream into red/green Diff) / Ask (markdown+KaTeX bubble).
  * Positioned by the host over the selection; owns no editor state.
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CommentDraftController } from "../comment-draft.js";
 import type { InlineEditMeta, InlineSessionPhase } from "../extensions/cmd-k.js";
 import { MarkdownLite } from "./MarkdownLite.js";
@@ -97,15 +97,30 @@ const ASK_PRESETS = ["解释这段推导", "检查符号一致性", "这段的�
 export function CmdKPanel(props: CmdKPanelProps) {
   const { phase, mode, buffer, isInsertion } = props;
   const inputRef = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
+  const [localInstruction, setLocalInstruction] = useState(props.instruction);
   const streaming = phase === "streaming";
   const done = phase === "done";
+
+  useEffect(() => {
+    setLocalInstruction(props.instruction);
+  }, [props.instruction, mode]);
+
   useEffect(() => {
     inputRef.current?.focus();
   }, [mode]);
 
+  const flushAndSubmit = () => {
+    const latest = inputRef.current?.value ?? localInstruction;
+    if (latest !== localInstruction) setLocalInstruction(latest);
+    props.onInstructionChange(latest);
+    if (!latest.trim()) return;
+    props.onSubmit();
+  };
+
   const onKeyDown = (event: React.KeyboardEvent) => {
     event.stopPropagation();
-    if (CommentDraftController.isComposing(event)) return;
+    if (composingRef.current || CommentDraftController.isComposing(event)) return;
     if (CommentDraftController.isCancelShortcut(event)) {
       event.preventDefault();
       if (streaming || done) props.onAbort();
@@ -116,7 +131,7 @@ export function CmdKPanel(props: CmdKPanelProps) {
     if ((event.target as HTMLElement).closest("select,button,[role=listbox],[role=combobox]")) return;
     if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !streaming && !done) {
       event.preventDefault();
-      props.onSubmit();
+      flushAndSubmit();
       return;
     }
     if (event.key === "Escape") {
@@ -158,16 +173,29 @@ export function CmdKPanel(props: CmdKPanelProps) {
         <div className="ds-cmdk-input">
           <input
             ref={inputRef}
-            value={props.instruction}
+            value={localInstruction}
             placeholder={
               mode === "edit"
                 ? (isInsertion ? "描述要在此处插入的内容，如：补一段过渡 / 举一个具体例子" : "一句话指令，如：改得更学术凝练 / 降重 / 检查推导")
                 : (isInsertion ? "结合当前位置上下文提问…" : "针对选中片段提问…")
             }
-            onChange={(e) => props.onInstructionChange(e.target.value)}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              const next = e.currentTarget.value;
+              setLocalInstruction(next);
+              props.onInstructionChange(next);
+            }}
+            onChange={(e) => {
+              const next = e.target.value;
+              setLocalInstruction(next);
+              if (!composingRef.current) props.onInstructionChange(next);
+            }}
             onKeyDown={onKeyDown}
           />
-          <button type="button" className="ds-btn ds-btn-primary" disabled={!props.instruction.trim()} onClick={props.onSubmit}>
+          <button type="button" className="ds-btn ds-btn-primary" disabled={!localInstruction.trim()} onClick={flushAndSubmit}>
             {mode === "edit" ? "生成" : "提问"}
             <kbd>↵</kbd>
           </button>
@@ -177,7 +205,15 @@ export function CmdKPanel(props: CmdKPanelProps) {
       {!streaming && !done && (
         <div className="ds-cmdk-presets">
           {(mode === "edit" ? (isInsertion ? INSERT_PRESETS : EDIT_PRESETS[props.fileKind]) : ASK_PRESETS).map((p) => (
-            <button key={p} type="button" className="ds-cmdk-chip" onClick={() => props.onInstructionChange(p)}>
+            <button
+              key={p}
+              type="button"
+              className="ds-cmdk-chip"
+              onClick={() => {
+                setLocalInstruction(p);
+                props.onInstructionChange(p);
+              }}
+            >
               {p}
             </button>
           ))}

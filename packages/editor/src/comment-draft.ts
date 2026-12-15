@@ -45,10 +45,19 @@ export class CommentDraftController {
     this.set({ draft: { anchor, range, text: anchor.exact }, text: "", error: null, submitting: false });
   }
 
-  /** Typing. */
+  /** Typing (notifies listeners). */
   updateText(text: string): void {
     if (!this.state.draft) return;
     this.set({ text });
+  }
+
+  /**
+   * Silent text sync used by leaf inputs (`DraftCard`) so keystrokes and Chinese IME
+   * composition never trigger top-level workbench re-renders or editor dispatches.
+   */
+  setTextSilent(text: string): void {
+    if (!this.state.draft) return;
+    this.state = { ...this.state, text };
   }
 
   /** Esc / cancel: discard without any request. Returns true when a draft was discarded. */
@@ -63,7 +72,10 @@ export class CommentDraftController {
   }
 
   /** Enter / ⌘Enter / [发送]: persist when the text is non-empty. Returns the created draft or null. */
-  async submit(): Promise<PendingDraft | null> {
+  async submit(overrideText?: string): Promise<PendingDraft | null> {
+    if (overrideText !== undefined && this.state.draft) {
+      this.state = { ...this.state, text: overrideText };
+    }
     const body = this.state.text.trim();
     const draft = this.state.draft;
     if (!draft || body.length === 0 || this.state.submitting) return null;

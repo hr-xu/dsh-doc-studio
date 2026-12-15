@@ -44,6 +44,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
   const [saving, setSaving] = useState(false);
   const [savedHint, setSavedHint] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
 
@@ -89,12 +90,18 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
     }
   }, [autoFocus, threadId, messageId]);
 
-  // Auto-size height up to 220px so short notes stay compact and long notes scroll inside.
-  useLayoutEffect(() => {
+  const resizeTextarea = () => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
+  };
+
+  // Auto-size height up to 220px so short notes stay compact and long notes scroll inside.
+  // Skip synchronous layout reflow during active IME composition so Chinese pinyin stays smooth.
+  useLayoutEffect(() => {
+    if (composingRef.current) return;
+    resizeTextarea();
   }, [value]);
 
   const flashSaved = () => {
@@ -141,6 +148,14 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
         rows={2}
         placeholder="写下你的批注…"
         onClick={(e) => e.stopPropagation()}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          setValue(e.currentTarget.value);
+          resizeTextarea();
+        }}
         onChange={(e) => {
           setValue(e.target.value);
           if (savedHint) setSavedHint(false);
@@ -150,6 +165,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
           void commit();
         }}
         onKeyDown={(e) => {
+          if (composingRef.current || CommentDraftController.isComposing(e)) return;
           const action = CommentDraftController.keyAction(e, true);
           if (action === "submit") {
             e.preventDefault();

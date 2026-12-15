@@ -296,6 +296,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   railPinnedRef.current = railPinned;
   const cmdkRef = useRef<CmdKState>(CMDK_IDLE);
   cmdkRef.current = cmdk;
+  const cmdkInstructionRef = useRef("");
+  useEffect(() => {
+    if (!cmdk.open) cmdkInstructionRef.current = "";
+    else cmdkInstructionRef.current = cmdk.instruction;
+  }, [cmdk.open, cmdk.instruction]);
   const session = useRef<InlineEditSession | null>(null);
   const editorPane = useRef<HTMLDivElement>(null);
 
@@ -887,6 +892,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       },
     });
     // Local comment draft: nothing is persisted until Enter with non-empty text.
+    let lastDispatchedDraftKey = "";
     draftCtl.current = new CommentDraftController({
       addComment: async ({ anchor, range, body }) => {
         const path = draftTargetFileRef.current ?? fileRef.current;
@@ -907,8 +913,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       },
       onChange: (snap) => {
         setDraftSnap(snap);
-        const view = editor.current?.view;
-        if (view) view.dispatch({ effects: setDraftRangeEffect.of(snap.draft ? { from: snap.draft.range.from, to: snap.draft.range.to } : null) });
+        const nextKey = snap.draft ? `${snap.draft.range.from}:${snap.draft.range.to}` : "";
+        if (nextKey !== lastDispatchedDraftKey) {
+          lastDispatchedDraftKey = nextKey;
+          const view = editor.current?.view;
+          if (view) view.dispatch({ effects: setDraftRangeEffect.of(snap.draft ? { from: snap.draft.range.from, to: snap.draft.range.to } : null) });
+        }
       },
     });
     const scroll = instance.view.scrollDOM;
@@ -1698,13 +1708,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   /** Start a Cmd+K run for the open selection. */
   const submitCmdK = () => {
     const c = cmdkRef.current;
-    if (!c.open || !file || !c.instruction.trim()) return;
+    const text = (cmdkInstructionRef.current || c.instruction).trim();
+    if (!c.open || !file || !text) return;
+    if (c.instruction !== text) setCmdk((prev) => ({ ...prev, instruction: text }));
     candidateStart.current = { dirty: dirtyRef.current, baseHash: baselineHashRef.current };
     // an explicitly chosen model is sent exactly as chosen (ask and edit share it); otherwise the host decides
     const chosen = inlineModelRef.current;
     void session.current?.start({
       mode: c.mode,
-      instruction: c.instruction.trim(),
+      instruction: text,
       from: c.from,
       to: c.to,
       file,
@@ -2447,7 +2459,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return;
       }
       if (activeIdRef.current !== null) setActiveId(null);
-      if (draftSnap.draft && draftSnap.text.trim().length === 0) {
+      if (draftSnap.draft && (draftCtl.current?.snapshot.text ?? "").trim().length === 0) {
         cancelDraft();
       }
     };
@@ -2457,7 +2469,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown, true);
     };
-  }, [hasFloatingComment, draftSnap.draft, draftSnap.text]);
+  }, [hasFloatingComment, draftSnap.draft]);
 
   const floatingComment = hasFloatingComment && file ? (
     <FloatingCommentPopover
@@ -2470,7 +2482,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       draftText={draftSnap.text}
       draftSubmitting={draftSnap.submitting}
       draftError={draftSnap.error}
-      onDraftText={(t) => draftCtl.current?.updateText(t)}
+      onDraftText={(t) => draftCtl.current?.setTextSilent(t)}
       onDraftSubmit={() => void submitDraft()}
       onDraftCancel={cancelDraft}
       onReply={async (threadId, body) => {
@@ -2915,9 +2927,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const cmdkPanel = cmdk.open && file ? (
             <CmdKPanel
               mode={cmdk.mode}
-              onModeChange={(m) => setCmdk((c) => ({ ...c, mode: m, instruction: "", buffer: "", phase: "idle", error: null, meta: null }))}
+              onModeChange={(m) => {
+                cmdkInstructionRef.current = "";
+                setCmdk((c) => ({ ...c, mode: m, instruction: "", buffer: "", phase: "idle", error: null, meta: null }));
+              }}
               instruction={cmdk.instruction}
-              onInstructionChange={(v) => setCmdk((c) => ({ ...c, instruction: v }))}
+              onInstructionChange={(v) => {
+                cmdkInstructionRef.current = v;
+              }}
               phase={cmdk.phase}
               buffer={cmdk.buffer}
               thinking={cmdk.thinking}
@@ -3412,7 +3429,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           draftDraftText={draftSnap.text}
           draftSubmitting={draftSnap.submitting}
           draftError={draftSnap.error}
-          onDraftText={(t) => draftCtl.current?.updateText(t)}
+          onDraftText={(t) => draftCtl.current?.setTextSilent(t)}
           onDraftSubmit={() => void submitDraft()}
           onDraftCancel={cancelDraft}
           className={railOverlay ? "ds-rail-overlay" : ""}

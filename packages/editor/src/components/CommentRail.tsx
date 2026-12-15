@@ -95,9 +95,26 @@ export function DraftCard(props: {
   onCancel(): void;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
+  const [localText, setLocalText] = useState(props.text);
+
+  // Sync only when a brand-new draft opens or the external text is explicitly reset
+  useEffect(() => {
+    setLocalText(props.text);
+  }, [props.draft, props.text]);
+
   useEffect(() => {
     ref.current?.focus();
   }, [props.draft.range.from]);
+
+  const flushAndSubmit = () => {
+    const latest = ref.current?.value ?? localText;
+    if (latest !== localText) setLocalText(latest);
+    props.onText(latest);
+    if (latest.trim().length === 0) return;
+    props.onSubmit();
+  };
+
   const isInsertion = props.draft.text.length === 0;
   const excerpt = props.draft.text.replace(/\s+/g, " ").slice(0, 120) + (props.draft.text.length > 120 ? "…" : "");
   return (
@@ -115,16 +132,30 @@ export function DraftCard(props: {
       <textarea
         ref={ref}
         className="ds-draft-input"
-        value={props.text}
+        value={localText}
         disabled={props.submitting}
         placeholder={isInsertion ? "写下要在此处补充的内容或批注…" : "写下你的批注…"}
         rows={3}
-        onChange={(e) => props.onText(e.target.value)}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          const next = e.currentTarget.value;
+          setLocalText(next);
+          props.onText(next);
+        }}
+        onChange={(e) => {
+          const next = e.target.value;
+          setLocalText(next);
+          if (!composingRef.current) props.onText(next);
+        }}
         onKeyDown={(e) => {
+          if (composingRef.current || CommentDraftController.isComposing(e)) return;
           const action = CommentDraftController.keyAction(e, true);
           if (action === "submit") {
             e.preventDefault();
-            props.onSubmit();
+            flushAndSubmit();
           } else if (action === "cancel") {
             e.preventDefault();
             e.stopPropagation();
@@ -139,7 +170,7 @@ export function DraftCard(props: {
         <button type="button" className="ds-btn" onClick={props.onCancel} disabled={props.submitting}>
           取消
         </button>
-        <button type="button" className="ds-btn ds-btn-primary" disabled={props.submitting || props.text.trim().length === 0} onClick={props.onSubmit}>
+        <button type="button" className="ds-btn ds-btn-primary" disabled={props.submitting || localText.trim().length === 0} onClick={flushAndSubmit}>
           {props.submitting ? "发送中…" : "发送"}
         </button>
       </div>
