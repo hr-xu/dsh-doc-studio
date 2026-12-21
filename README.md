@@ -69,8 +69,8 @@
 | **参考信号（保护/风格）** | **佳作** | `⌘⇧2` | 柔和淡紫荧光底色 | 认可的表达与语感节奏，新写内容照此风格 |
 | **参考信号（保护/风格）** | **留意** | `⌘⇧3` | 蓝色虚线下划线 | 关键细节与数据口径，改写总结不得丢失 |
 
-- **0 批注一键发给 AI 修改**：只要文中有「AI 味重 / 需重写」标记，顶栏立即出现 `发给 AI 修改 (N)` 与 `清空待改`；点击即可在完全不写批注的情况下批量派发给 AI 改写，且对应段落被真正改写落盘后自动清理该待改标记（仅周边文本微调时不会被误删）。
-- 每条标记可附一句简短理由；顶栏图例支持按类独立隐藏/显示（不影响发给 AI）。
+- **0 批注一键发给 AI 修改**：只要文中有荧光笔标记，底部会自动浮出轻量荧光笔浮岛（顶栏保持极简，适配笔记本屏幕）；存在「AI 味重 / 需重写」标记时可直接点 `发给 AI 修改 (N)` 批量派发给 AI 改写（也可在浮岛 `⋯` 一键「清空待改」），对应段落被真正改写落盘后自动清理该待改标记（仅周边文本微调时不会被误删）。
+- 每条标记可附一句简短理由；底栏图例支持按类独立隐藏/显示（不影响发给 AI）。
 - 改稿后唯一匹配自动跟随，近似或重复进入「待定位」供对照确认；另存新稿时可一键「从上一版带入荧光笔标记」。
 - 通过 `Cmd+K`、讨论指针与 `marks_list` 三条通道透传给 AI。*(注：当前「保留」通过结构化提示词与修订对照把关实现，尚非底层写锁。)*
 
@@ -83,8 +83,8 @@
 ### 5. 双格式统一：Markdown 即时渲染 + LaTeX 隔离编译与 PDF/SyncTeX 审阅
 - **Markdown（`.md`）**：支持编辑（Live Preview）/ 预览 / 源码三态切换，内置 KaTeX 公式、Mermaid 图表与**本地相对/绝对路径图片即时渲染**（通过只读接口 `GET /api/doc-studio/asset`，图片后缀白名单 + SVG 沙箱）。
 - **LaTeX（`.tex`）PDF 审阅工作台**：
-  - **三视图切换**：支持 **PDF 审阅** / **源码编辑** / **宽屏分栏**，自动识别多文件论文根文件（`% !TEX root`、`\documentclass`、`\input`/`\include` 依赖树）与中英文引擎（`pdflatex` / `xelatex` / `lualatex`），顶栏可直接切换分章 `.tex` 文件。
-  - **零污染隔离编译与安全防护**：自动探测本地 `latexmk`（默认带 `-no-shell-escape -norc` 与最小环境变量白名单，防止不可信 `.latexmkrc` 执行）或 `tectonic`，所有 `.aux`/`.log`/`.bbl`/`.pdf`/`.synctex.gz` 产物隔离在独立缓存目录，**不向论文仓库写任何临时文件**；编译出错时自动保留上一份可用的 `last-good.pdf` 并提供行号直跳与「让 AI 修报错」。
+  - **默认秒开源码 + 三视图切换**：打开 `.tex` 默认进入轻量 **源码** 视图（零冷编卡顿，看正文与 Diff 更直观），随时一键切换 **PDF 审阅** 或 **宽屏分栏**；自动识别多文件论文根文件（`% !TEX root`、`\documentclass`、`\input`/`\include` 依赖树）与中英文引擎（`pdflatex` / `xelatex` / `lualatex`），顶栏可直接切换分章 `.tex` 文件。
+  - **按需低优先级后台编译与零污染隔离**：默认手动编译（按 `⌘B` 或点「编译」自动保存并在后台低优先级编译，期间不阻塞阅读与编辑，可随时精确取消；也支持在菜单切为「保存时自动编译」）；自动探测本地 `latexmk`（默认带 `-no-shell-escape -norc` 与最小环境变量白名单，防止不可信 `.latexmkrc` 执行）或 `tectonic`，所有 `.aux`/`.log`/`.bbl`/`.pdf`/`.synctex.gz` 产物隔离在持久化缓存目录（**不向论文仓库写任何临时文件**）；编译出错时源码与 PDF 视图均提供可直跳行号的错误抽屉与「发给 AI 修复」，并保留上一份可用的 `last-good.pdf`。
   - **纯 JS SyncTeX 双向定位与 PDF 原生批注**：支持源码光标 `⌘⇧J` 定位 PDF、PDF 双击回跳精确 `.tex` 行，以及直接在 PDF 上划词添加批注/荧光笔/触发 `⌘K`，或框选图表/公式区域添加区域批注；整篇论文各子文件的批注与标记自动聚合到 PDF 视图中，重编译后随最新 SyncTeX 坐标刷新。
 
 <p align="center">
@@ -96,7 +96,7 @@
 - **随项目目录落盘的轻量版本库**：快照以内容寻址 gzip 对象存储在 `<workdir>/.ds-comments/.history/`（自动与评论监听隔离，不触发无谓重刷），在首次打开、手动保存、`⌘K` 改写、外部 AI 覆盖和恢复前自动留痕；手动小改动在窗口期内自动合并去噪，保留策略自动清理久远自动快照并永久保留置顶里程碑。
 - **整篇回滚 + 逐块捞回 + 项目里程碑**：点开右上角时钟图标即可查看时间线与 `+N / -M` 变更统计；点击任意历史快照进入红绿对比模式，既可**整篇恢复**或**另存独立副本**，也能点击单块 `↩ 恢复此块` 只把某一段旧表述捞回当前稿（恢复前强制生成 `恢复前备份`，对比态禁止误按 `⌘S` 写盘）；多文件 `.tex` 论文支持一键创建/恢复跨文件项目里程碑。
 - **人类手改反馈与偏好蒸馏闭环**：
-  - 每次发给 AI 的批注/标记指针末尾自动附带一行「自上次 AI 修改后你手改了哪几行」的轻量提醒（按需供 AI 调用 `doc_history_read` 查看，不占主上下文）；也可在历史对比条或时间线一键点击 **「发差异给 AI」** 直接发送精简 unified diff。
+  - 每次发给 AI 的批注/标记指针末尾自动附带「自上次 AI 修改后你直接手改的变更」——小幅实质性改动直接内联精简 diff 供 AI 对齐口吻，大改动附带按需调用 `doc_history_read` 的轻量提示；也可在历史对比条或时间线一键点击 **「发差异给 AI」** 直接发送精简 unified diff。
   - 历史面板底部提供 **「总结我的改稿偏好」** 入口，引导 AI 结合 `doc_history_edit_pairs`（自动抽取「AI 原稿 → 人类手改」成对段落并过滤拼写噪声）与 `marks_list` 提炼可复用的个人去 AI 味写作规范。
 - **溢出菜单 `⋯` 文件快捷操作**：一键「在 Finder / 文件管理器中显示」、「用默认应用打开」、定位编译后的 PDF，以及复制完整路径、相对路径与 `file://` 文档链接。
 
@@ -110,6 +110,7 @@
 | `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | 添加参考信号型荧光笔（保留 / 佳作 / 留意） |
 | `⌘⇧4` / `⌘⇧5` | 添加待改型荧光笔（AI 味重 / 需重写） |
 | `⌘K` | 打开选区改写 / 空行插入 / 提问浮层（审阅态 `⌘↵` 采纳、`Esc` 回滚） |
+| `⌘B` | LaTeX 视图中保存并触发低优先级后台编译 PDF |
 | `⌘⇧J` | LaTeX 源码视图中将当前光标行 SyncTeX 定位到 PDF |
 | `⌘.` | 在批注 / 荧光笔 / `⌘K` 输入框内取消或关闭（`Esc` 留给中文输入法） |
 | `⌥[` / `⌥]` | 在列表中跳转到上一条 / 下一条未解决批注 |
@@ -126,9 +127,9 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 #### A. 在图形界面粘贴安装（最省事）
 
 1. 打开 DeepSeek Harness（或 DS Bot）的 **「Settings → Plugins → Add plugin（添加插件）」**，类型选择 **DSH / Bot package**。
-2. 在输入框中直接粘贴最新版本（`v0.4.0`）的 Release 直链并点击安装：
+2. 在输入框中直接粘贴最新版本（`v0.4.1`）的 Release 直链并点击安装：
    ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.4.0/dsh-doc-studio-0.4.0.tgz
+   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.4.1/dsh-doc-studio-0.4.1.tgz
    ```
 3. 安装完成后**重启 DSH** 生效。
 
@@ -136,12 +137,12 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
 
 ```bash
 # 按需将 web 替换为你实际使用的 profile 名称（如 desktop / ds-bot）
-dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.4.0/dsh-doc-studio-0.4.0.tgz
+dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.4.1/dsh-doc-studio-0.4.1.tgz
 ```
 
 #### C. 离线本地包安装 / 源码开发软链
 
-- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.4.0.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.4.0.tgz`）填入上述输入框或传给 `dsh plugin add`。
+- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.4.1.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.4.1.tgz`）填入上述输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
 > **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 Release 的 `.tgz`（仅含 9 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
