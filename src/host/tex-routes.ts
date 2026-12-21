@@ -134,6 +134,17 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
       },
     },
     {
+      method: "POST",
+      path: `${API_PREFIX}/tex/cancel`,
+      handler: async ({ body }) => {
+        const workdir = await service.workdir(optStr(body.workdir));
+        const file = reqStr(body.file, "file");
+        const rootFile = optStr(body.rootFile);
+        const cancelled = await compiler.cancelForFile(workdir, file, rootFile);
+        return { ok: true, cancelled };
+      },
+    },
+    {
       method: "GET",
       path: `${API_PREFIX}/tex/pdf`,
       respond: async ({ query }, request) => {

@@ -158,6 +158,11 @@ describe("Host /api/doc-studio/tex/* routes (bundled dist/host/index.js)", () =>
     expect(ann.threads).toHaveLength(1);
     expect(ann.threads[0]!.file).toBe("sections/method.tex");
 
+    // 7. cancel endpoint cleanly handles idle / active compile cancellation
+    const cancelRes = await call("POST", "/tex/cancel", { workdir, file: "main.tex" });
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toMatchObject({ ok: true, cancelled: false });
+
     // 7. P0-10: reject oversized target batch and invalid line numbers
     const tooMany = Array.from({ length: 201 }, () => ({ file: "sections/method.tex", startLine: 1 }));
     const tooManyRes = await call("POST", "/tex/synctex/forward", { workdir, file: "main.tex", targets: tooMany });

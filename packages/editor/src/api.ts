@@ -124,6 +124,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     texProject: (workdir, file, rootFile) =>
       get(`tex/project?${q({ workdir, file, ...(rootFile ? { root: rootFile } : {}) })}`),
     texCompile: (input) => post("tex/compile", input),
+    texCancel: (input) => post("tex/cancel", input),
     texPdfUrl: (workdir, file, rootFile, version) =>
       url(`tex/pdf?${q({ workdir, file, ...(rootFile ? { root: rootFile } : {}), ...(version ? { v: version } : {}) })}`).toString(),
     texWorkerUrl: () => url("tex/pdf-worker.mjs").toString(),

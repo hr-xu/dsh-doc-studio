@@ -73,6 +73,8 @@ export interface PdfReviewViewProps {
   pdfVersion: string | null;
   workerUrl: string | null;
   compiling: boolean;
+  pdfStale?: boolean;
+  compileMode?: "manual" | "auto";
   compileResult: TexCompileResponse | null;
   project: TexProjectInfo | null;
   engine: TexEngineChoice;
@@ -80,6 +82,8 @@ export interface PdfReviewViewProps {
   onEngineChange(engine: TexEngineChoice): void;
   onRootChange(rootFile: string): void;
   onRecompile(): void;
+  onCancelCompile?(): void;
+  onCompileModeChange?(mode: "manual" | "auto"): void;
   threads: readonly CommentThread[];
   marks: readonly Mark[];
   activeId: string | null;
@@ -297,6 +301,8 @@ export function PdfReviewView({
   pdfVersion,
   workerUrl,
   compiling,
+  pdfStale = false,
+  compileMode = "manual",
   compileResult,
   project,
   engine,
@@ -304,6 +310,8 @@ export function PdfReviewView({
   onEngineChange,
   onRootChange,
   onRecompile,
+  onCancelCompile,
+  onCompileModeChange,
   threads,
   marks,
   activeId,
@@ -777,7 +785,14 @@ export function PdfReviewView({
         </select>
 
         {compiling ? (
-          <span className="ds-pdf-status ds-pdf-status-busy">编译中…</span>
+          <>
+            <span className="ds-pdf-status ds-pdf-status-busy">后台编译中…</span>
+            {onCancelCompile && (
+              <button type="button" className="ds-btn" onClick={onCancelCompile} title="取消当前后台编译">
+                取消
+              </button>
+            )}
+          </>
         ) : compileResult && !compileResult.compiled ? (
           <button
             type="button"
@@ -787,14 +802,29 @@ export function PdfReviewView({
           >
             {errorCount > 0 ? `${errorCount} 个错误` : "编译失败"} {errorsExpanded ? "▴" : "▾"}
           </button>
+        ) : pdfStale && pdfUrl ? (
+          <span className="ds-pdf-status ds-pdf-status-stale" title="源码已变更，点击「编译」更新 PDF（⌘B）">
+            源码已更新
+          </span>
         ) : compileResult?.compiled ? (
           <span className="ds-pdf-status ds-pdf-status-ok" title={`引擎: ${compileResult.engine} · 耗时 ${compileResult.durationMs}ms`}>
             ✓ {(compileResult.durationMs / 1000).toFixed(1)}s
           </span>
         ) : null}
 
-        <button type="button" className="ds-btn" disabled={compiling} onClick={onRecompile} title="增量重新编译 PDF">
-          重编
+        {onCompileModeChange && (
+          <button
+            type="button"
+            className={`ds-btn${compileMode === "auto" ? " ds-on" : ""}`}
+            onClick={() => onCompileModeChange(compileMode === "auto" ? "manual" : "auto")}
+            title={compileMode === "auto" ? "当前：保存时自动编译（点击切回手动）" : "当前：手动编译（点击开启保存时自动编译）"}
+          >
+            {compileMode === "auto" ? "自动编译:开" : "手动"}
+          </button>
+        )}
+
+        <button type="button" className={`ds-btn${pdfStale ? " ds-btn-primary" : ""}`} disabled={compiling} onClick={onRecompile} title="增量后台编译 PDF（⌘B）">
+          {pdfUrl ? "重编" : "编译"}
         </button>
       </div>
 
@@ -895,12 +925,15 @@ export function PdfReviewView({
 
         {!pdfUrl && !compiling && (
           <div className="ds-pdf-empty">
-            <strong>{compileResult && !compileResult.compiled ? "尚未生成 PDF" : "准备编译 LaTeX 论文"}</strong>
+            <strong>{compileResult && !compileResult.compiled ? "尚未生成 PDF" : "当前为按需编译模式"}</strong>
             <div>
               {compileResult && !compileResult.compiled
-                ? compileResult.errors[0]?.message ?? "请查看上方错误详情，或切到源码编辑态修改后点击「重编」。"
-                : "点击右上角「重编」即可生成高清 PDF（所有中间文件隔离在独立缓存目录，不污染 Git 仓库）。"}
+                ? compileResult.errors[0]?.message ?? "请查看上方错误详情，或切到源码编辑态修改后点击「编译」。"
+                : "为避免打开项目时卡顿，插件默认不自动编译。需要查看排版效果时点击下方按钮（或按 ⌘B）在后台编译，编译期间可继续在源码视图编辑。"}
             </div>
+            <button type="button" className="ds-btn ds-btn-primary" onClick={onRecompile}>
+              立即后台编译 PDF（⌘B）
+            </button>
           </div>
         )}
 

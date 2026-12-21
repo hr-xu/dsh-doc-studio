@@ -269,8 +269,25 @@ def main() -> int:
             browser = p.chromium.launch(channel="chrome", headless=True)
             page = browser.new_page(viewport={"width": 1520, "height": 940}, device_scale_factor=2)
             console_errors: list[str] = []
+            compile_requests: list[str] = []
             page.on("pageerror", lambda e: console_errors.append(str(e)))
+            page.on("request", lambda req: compile_requests.append(req.url) if "/tex/compile" in req.url else None)
             page.goto(url, wait_until="domcontentloaded")
+
+            # 0. Default view must be Source mode with ZERO automatic compilation on open!
+            page.wait_for_selector(".cm-content", timeout=10000)
+            time.sleep(0.8)
+            source_selected = page.locator("button[role='tab']", has_text="源码").get_attribute("aria-selected") == "true"
+            print(f"[CHECK 0] Default view is Source mode with 0 auto-compiles: source={source_selected}, compiles={len(compile_requests)}")
+            if not source_selected or len(compile_requests) != 0:
+                failures.append(f"Expected default Source mode with 0 auto-compiles, got source={source_selected}, compiles={len(compile_requests)}")
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "latex-source-default-light.png"))
+
+            # Trigger explicit non-blocking background compile from Source mode, then switch to PDF view
+            page.locator("button.ds-tex-compile-btn").click()
+            page.wait_for_selector(".ds-toast", timeout=25000)
+            page.locator("button[role='tab']", has_text="PDF").click()
 
             # Wait for PDF.js page + TextLayer spans to render after real latexmk compile
             page.wait_for_selector(".ds-pdf-page .textLayer span", timeout=25000)

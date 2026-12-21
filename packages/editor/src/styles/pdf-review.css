@@ -83,6 +83,26 @@
   color: var(--ds-accent, #4176e6);
   background: color-mix(in srgb, var(--ds-accent, #4176e6) 10%, transparent);
 }
+.ds-pdf-status-stale {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
+}
+.ds-dark .ds-pdf-status-stale {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.15);
+}
+.ds-tex-compile-btn.ds-tex-stale {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.35);
+}
+.ds-dark .ds-tex-compile-btn.ds-tex-stale {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+.ds-tex-compile-btn.ds-tex-compiling {
+  color: var(--ds-accent, #4176e6);
+  border-color: color-mix(in srgb, var(--ds-accent, #4176e6) 35%, transparent);
+}
 .ds-pdf-status-err {
   color: var(--ds-danger, #dc2626);
   background: color-mix(in srgb, var(--ds-danger, #dc2626) 11%, transparent);

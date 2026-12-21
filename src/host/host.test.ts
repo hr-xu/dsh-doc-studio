@@ -114,7 +114,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers thirty-nine exact routes, eight flat tools and the bundled skill", () => {
+  it("registers forty exact routes, eight flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
@@ -151,6 +151,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "POST /api/doc-studio/marks/set",
       "POST /api/doc-studio/sync/resolve",
       "POST /api/doc-studio/sync/watch",
+      "POST /api/doc-studio/tex/cancel",
       "POST /api/doc-studio/tex/compile",
       "POST /api/doc-studio/tex/project-annotations",
       "POST /api/doc-studio/tex/synctex/forward",

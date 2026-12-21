@@ -6,7 +6,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, copyFile, mkdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, setPriority, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { isInside, resolveDocPath, resolveWorkdir } from "../paths.js";
 import { parseTexLog } from "./log-parser.js";
@@ -87,10 +87,21 @@ export async function detectToolchains(force = false): Promise<TexToolchainInfo>
   return cachedToolchain;
 }
 
+/** Persistent isolated cache base dir (survives OS reboots so incremental `.aux`/`.bbl` & `last-good.pdf` stay warm). */
+export function defaultTexCacheBaseDir(): string {
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Caches", "dsh-doc-studio", "tex");
+  }
+  if (process.platform === "win32") {
+    return join(process.env.LOCALAPPDATA || tmpdir(), "dsh-doc-studio", "tex");
+  }
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "dsh-doc-studio", "tex");
+}
+
 /** Deterministic isolated cache directory for a given absolute root `.tex` path. */
 export function cacheDirForRoot(absRoot: string, cacheBaseDir?: string): string {
   const hash = createHash("sha256").update(absRoot).digest("hex").slice(0, 16);
-  const base = cacheBaseDir ?? join(tmpdir(), "dsh-doc-studio-tex");
+  const base = cacheBaseDir ?? defaultTexCacheBaseDir();
   return join(base, hash);
 }
 
@@ -294,6 +305,16 @@ export class TexCompiler {
     running.cancelled = true;
     killChildWithEscalation(running.child);
     return running.done;
+  }
+
+  /** Cancel any in-flight build for a given workspace file / root `.tex`. */
+  async cancelForFile(rawWorkdir: string, file: string, preferredRoot?: string): Promise<boolean> {
+    const workdir = await resolveWorkdir(rawWorkdir);
+    const project = await discoverTexProject(workdir, file, preferredRoot);
+    const absRoot = (await resolveDocPath(project.workdir, project.rootFile)).abs;
+    const hadActive = this.active.has(absRoot);
+    await this.cancel(absRoot);
+    return hadActive;
   }
 
   /** Cancel all active builds (called on plugin disposal). */
@@ -527,6 +548,14 @@ export class TexCompiler {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      // Lower background TeX compiler priority so foreground UI & typing never stutter
+      if (process.platform !== "win32" && typeof child.pid === "number") {
+        try {
+          setPriority(child.pid, 10);
+        } catch {
+          // ignore if OS/sandbox restricts priority changes
+        }
+      }
       let resolveDone!: () => void;
       const done = new Promise<void>((r) => {
         resolveDone = r;

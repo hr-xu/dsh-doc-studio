@@ -336,10 +336,33 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   // ---- LaTeX PDF review, isolated compilation & SyncTeX state ----
   type TexViewMode = "pdf" | "source" | "split";
+  type TexCompileMode = "manual" | "auto";
   const texSupported = typeof adapter.texCompile === "function" && typeof adapter.texProject === "function";
-  const [texViewMode, setTexViewMode] = useState<TexViewMode>(texSupported ? "pdf" : "source");
+  // Default to lightweight Source view for instant open & Diff review (zero cold-compile stall).
+  const [texViewMode, setTexViewMode] = useState<TexViewMode>("source");
   const texViewModeRef = useRef<TexViewMode>(texViewMode);
   texViewModeRef.current = texViewMode;
+  const [texCompileMode, setTexCompileMode] = useState<TexCompileMode>(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("dsh-doc-studio:tex-compile-mode") === "auto"
+        ? "auto"
+        : "manual";
+    } catch {
+      return "manual";
+    }
+  });
+  const texCompileModeRef = useRef<TexCompileMode>(texCompileMode);
+  texCompileModeRef.current = texCompileMode;
+  const updateTexCompileMode = useCallback((next: TexCompileMode) => {
+    setTexCompileMode(next);
+    texCompileModeRef.current = next;
+    try {
+      localStorage.setItem("dsh-doc-studio:tex-compile-mode", next);
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
+  const [texPdfStale, setTexPdfStale] = useState(false);
   const [texProject, setTexProject] = useState<TexProjectInfo | null>(null);
   const [texRoot, setTexRoot] = useState<string>("");
   const texRootRef = useRef<string>("");
@@ -365,6 +388,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const draftTargetFileRef = useRef<string | null>(null);
   const texRecompileTimerRef = useRef(0);
   const scheduleTexCompileRef = useRef<(opts?: { rootOverride?: string; engineOverride?: TexEngineChoice; immediate?: boolean }) => void>(() => {});
+  const notifyTexSourceChangedRef = useRef<() => void>(() => {});
   const refreshTexAnnotationsRef = useRef<() => Promise<void>>(async () => {});
 
   const canTexSplit = bodyWidth >= 1040;
@@ -379,6 +403,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             ? "pdf"
             : texViewMode;
   const showTexPdf = kind === "tex" && texSupported && historyCompare === null && (effectiveTexView === "pdf" || effectiveTexView === "split");
+  const showTexPdfRef = useRef(showTexPdf);
+  showTexPdfRef.current = showTexPdf;
   const showTexSource = kind === "tex" && (historyCompare !== null || effectiveTexView === "source" || effectiveTexView === "split");
 
   useEffect(() => {
@@ -860,7 +886,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setDirty(false);
         dirtyRef.current = false;
         reanchor();
-        if (fileKind(run.file) === "tex") scheduleTexCompileRef.current();
+        if (fileKind(run.file) === "tex") notifyTexSourceChangedRef.current();
         void loadHistoryRef.current();
       },
       onChange: (snap) => {
@@ -978,7 +1004,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (event.type === "sync") {
           applySync(event.state);
           if (event.state.file && fileKind(event.state.file) === "tex" && fileRef.current && fileKind(fileRef.current) === "tex") {
-            scheduleTexCompileRef.current();
+            setTexPdfStale(true);
           }
         } else if (event.type === "comments") {
           if (event.file === fileRef.current) {
@@ -1076,7 +1102,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       dirtyRef.current = false;
       setError(null);
       reanchor();
-      if (fileKind(path) === "tex") scheduleTexCompileRef.current();
+      if (fileKind(path) === "tex") notifyTexSourceChangedRef.current();
       void loadHistoryRef.current();
     } catch (e) {
       if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
@@ -1146,7 +1172,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           setCmdk(CMDK_IDLE);
         }
         if (progress.remainingChunks === 0 && fileKind(path) === "tex") {
-          scheduleTexCompileRef.current();
+          notifyTexSourceChangedRef.current();
         }
         if (progress.remainingChunks === 0) {
           void loadHistoryRef.current();
@@ -1379,7 +1405,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setModeTracked(hc.prevMode);
         if (fileKind(path) === "tex") {
           setTexViewMode(hc.prevTexView);
-          scheduleTexCompileRef.current({ immediate: true });
+          notifyTexSourceChangedRef.current();
         }
         reanchor();
         void loadHistory();
@@ -1819,6 +1845,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setTexCompileResult(res);
         if (res.rootFile) setTexRoot(res.rootFile);
         if (res.pdfVersion) setTexPdfVersion(res.pdfVersion);
+        if (res.compiled) {
+          setTexPdfStale(false);
+          if (!showTexPdfRef.current) {
+            showToast(`PDF 后台编译完成（${(res.durationMs / 1000).toFixed(1)}s），切到 PDF 视图可查看`);
+          }
+        } else if (!showTexPdfRef.current && res.errors.length > 0) {
+          showToast(`LaTeX 编译有 ${res.errors.length} 个错误，切到 PDF 视图查看详情`);
+        }
       } catch (e) {
         if (texCompileSeqRef.current !== seq || fileRef.current !== current) return;
         setTexCompileResult({
@@ -1838,8 +1872,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (texCompileSeqRef.current === seq) setTexCompiling(false);
       }
     },
-    [adapter, workdir],
+    [adapter, workdir, showToast],
   );
+
+  const cancelTexCompile = useCallback(async () => {
+    window.clearTimeout(texRecompileTimerRef.current);
+    texCompileSeqRef.current += 1;
+    setTexCompiling(false);
+    const current = fileRef.current;
+    if (current && fileKind(current) === "tex" && adapter.texCancel) {
+      try {
+        await adapter.texCancel({ workdir, file: current, rootFile: texRootRef.current || undefined });
+      } catch {
+        // ignore cancel failure
+      }
+    }
+    showToast("已取消后台编译");
+  }, [adapter, workdir, showToast]);
 
   const scheduleTexCompile = useCallback(
     (opts?: { rootOverride?: string; engineOverride?: TexEngineChoice; immediate?: boolean }) => {
@@ -1856,9 +1905,19 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   );
   scheduleTexCompileRef.current = scheduleTexCompile;
 
-  // Discover LaTeX project when opening a `.tex` file and trigger initial build if no cached PDF yet
+  // Source changed: mark PDF stale; only auto-compile when user explicitly enabled `auto` AND is viewing PDF/split.
+  const notifyTexSourceChanged = useCallback(() => {
+    setTexPdfStale(true);
+    if (texCompileModeRef.current === "auto" && showTexPdfRef.current) {
+      scheduleTexCompile();
+    }
+  }, [scheduleTexCompile]);
+  notifyTexSourceChangedRef.current = notifyTexSourceChanged;
+
+  // Discover LaTeX project when opening a `.tex` file (instant metadata-only scan; never blocks or auto-compiles on open)
   useEffect(() => {
     window.clearTimeout(texRecompileTimerRef.current);
+    setTexPdfStale(false);
     if (!file || fileKind(file) !== "tex" || !adapter.texProject) {
       setTexProject(null);
       setTexCompileResult(null);
@@ -1878,9 +1937,6 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setTexRoot(proj.rootFile);
         if (proj.pdfVersion) setTexPdfVersion(proj.pdfVersion);
         void refreshTexAnnotations();
-        if (!proj.hasCachedPdf && proj.recommendedToolchain !== "none") {
-          void runTexCompile({ rootOverride: proj.rootFile });
-        }
       } catch {
         // leave source mode usable even if project inspection fails
       }
@@ -1999,18 +2055,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     }
   }, [adapter, workdir, effectiveTexView, canTexSplit]);
 
-  // Shortcut `⌘⇧J` in LaTeX source mode → SyncTeX jump to PDF
+  // Shortcuts in LaTeX mode: `⌘⇧J` SyncTeX jump to PDF, `⌘B` non-blocking background compile
   useEffect(() => {
     if (kind !== "tex" || !texSupported) return;
     const onKey = (e: KeyboardEvent) => {
+      if (CommentDraftController.isComposing(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         void jumpSourceToPdf();
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        scheduleTexCompile({ immediate: true });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [kind, texSupported, jumpSourceToPdf]);
+  }, [kind, texSupported, jumpSourceToPdf, scheduleTexCompile]);
 
   const handlePdfJumpToSource = useCallback(
     async (page: number, x: number, y: number, pageSize: { width: number; height: number }) => {
@@ -2655,11 +2715,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       )}
       {kind === "tex" && texSupported && (
         <span className="ds-seg" role="tablist" aria-label="LaTeX 视图切换">
-          <button type="button" role="tab" aria-selected={effectiveTexView === "pdf"} className={effectiveTexView === "pdf" ? "ds-on" : ""} onClick={() => setTexViewMode("pdf")}>
-            PDF 审阅
-          </button>
           <button type="button" role="tab" aria-selected={effectiveTexView === "source"} className={effectiveTexView === "source" ? "ds-on" : ""} onClick={() => setTexViewMode("source")}>
-            源码编辑
+            源码
+          </button>
+          <button type="button" role="tab" aria-selected={effectiveTexView === "pdf"} className={effectiveTexView === "pdf" ? "ds-on" : ""} onClick={() => setTexViewMode("pdf")}>
+            PDF
           </button>
           {canTexSplit && (
             <button type="button" role="tab" aria-selected={effectiveTexView === "split"} className={effectiveTexView === "split" ? "ds-on" : ""} onClick={() => setTexViewMode("split")}>
@@ -2667,6 +2727,27 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             </button>
           )}
         </span>
+      )}
+      {kind === "tex" && texSupported && (
+        texCompiling ? (
+          <button
+            type="button"
+            className="ds-btn ds-tex-compile-btn ds-tex-compiling"
+            onClick={() => void cancelTexCompile()}
+            title="正在后台低优先级编译 PDF，不影响继续阅读和编辑；点击可取消"
+          >
+            编译中… ✕
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`ds-btn ds-tex-compile-btn${texPdfStale ? " ds-tex-stale" : ""}`}
+            onClick={() => scheduleTexCompile({ immediate: true })}
+            title={texPdfStale ? "源码有新改动，点击后台重新编译 PDF（⌘B）" : "后台编译 PDF（⌘B）"}
+          >
+            {texPdfStale ? "● 编译" : "编译"}
+          </button>
+        )
       )}
       {kind === "tex" && showTexSource && texProject && texProject.projectFiles.length > 1 && (
         <select
@@ -2828,6 +2909,38 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                   }}
                 >
                   复制文档链接
+                </button>
+                <div className="ds-menu-divider" role="separator" />
+              </>
+            )}
+            {kind === "tex" && texSupported && (
+              <>
+                <span className="ds-popover-label">LaTeX 编译方式</span>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={texCompileMode === "manual"}
+                  className={`ds-btn ${texCompileMode === "manual" ? "ds-on" : ""}`}
+                  onClick={() => {
+                    updateTexCompileMode("manual");
+                    setMoreOpen(false);
+                    showToast("已切换为手动编译（按 ⌘B 或点「编译」触发）");
+                  }}
+                >
+                  {texCompileMode === "manual" ? "✓ " : ""}手动编译（默认，不自动卡顿）
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={texCompileMode === "auto"}
+                  className={`ds-btn ${texCompileMode === "auto" ? "ds-on" : ""}`}
+                  onClick={() => {
+                    updateTexCompileMode("auto");
+                    setMoreOpen(false);
+                    showToast("已开启保存时自动编译（仅 PDF / 分栏视图生效）");
+                  }}
+                >
+                  {texCompileMode === "auto" ? "✓ " : ""}保存时自动编译（仅 PDF/分栏）
                 </button>
                 <div className="ds-menu-divider" role="separator" />
               </>
@@ -3126,19 +3239,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               pdfVersion={texPdfVersion}
               workerUrl={adapter.texWorkerUrl?.() ?? null}
               compiling={texCompiling}
+              pdfStale={texPdfStale}
+              compileMode={texCompileMode}
               compileResult={texCompileResult}
               project={texProject}
               engine={texEngine}
               rootFile={texRoot || file}
               onEngineChange={(next) => {
                 setTexEngine(next);
-                scheduleTexCompile({ engineOverride: next, immediate: true });
+                setTexPdfStale(true);
               }}
               onRootChange={(nextRoot) => {
                 setTexRoot(nextRoot);
-                scheduleTexCompile({ rootOverride: nextRoot, immediate: true });
+                setTexPdfStale(true);
               }}
               onRecompile={() => scheduleTexCompile({ immediate: true })}
+              onCancelCompile={() => void cancelTexCompile()}
+              onCompileModeChange={(next) => updateTexCompileMode(next)}
               threads={visibleEditorThreads(effectiveThreads, { activeId, showAiHandled: aiHandledOpen })}
               marks={activeMarkKinds.length > 0 ? effectiveMarks.filter((m) => visibleMarkKinds[m.kind]) : []}
               activeId={activeId}
