@@ -339,4 +339,20 @@ describe("HistoryService & automatic capture hooks", () => {
 
     sync.dispose();
   });
+
+  it("does not strip real Markdown lines starting with `---` or `+++` when scanning unified diff hunks", async () => {
+    const root = await makeWorkdir();
+    await writeFile(join(root, "hr.md"), "# Section 1\n\nParagraph A.\n\nParagraph B.\n", "utf8");
+    const service = new CommentService({ defaultWorkdir: root });
+    await service.loadDoc(root, "hr.md");
+    await service.saveDoc(root, "hr.md", "# Section 1\n\nParagraph A.\n\n--- old separator heading ---\n\nParagraph B.\n", { historyReason: "ai_edit" });
+    // Human replaces a line starting with `---` with a line starting with `+++`
+    await service.saveDoc(root, "hr.md", "# Section 1\n\nParagraph A.\n\n+++ new custom divider +++\n\nParagraph B.\n", { historyReason: "manual" });
+    const summary = await service.history!.detectHumanEditsSinceLastAi(root, "hr.md");
+    expect(summary).not.toBeNull();
+    expect(summary!.removedLines).toBeGreaterThanOrEqual(1);
+    expect(summary!.addedLines).toBeGreaterThanOrEqual(1);
+    expect(summary!.inlineDiff).toContain("---- old separator heading ---");
+    expect(summary!.inlineDiff).toContain("++++ new custom divider +++");
+  });
 });

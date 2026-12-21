@@ -299,8 +299,8 @@ export interface DocStudioAdapter {
   texProject?(workdir: string, file: string, rootFile?: string): Promise<TexProjectInfo>;
   /** LaTeX: run isolated incremental compile (preserves last-good PDF on error). */
   texCompile?(input: TexCompileInput): Promise<TexCompileResponse>;
-  /** LaTeX: cancel any in-flight background compile for the project. */
-  texCancel?(input: { workdir: string; file: string; rootFile?: string }): Promise<{ ok: true; cancelled?: boolean }>;
+  /** LaTeX: cancel any in-flight background compile for the project (optionally scoped to `buildId`). */
+  texCancel?(input: { workdir: string; file: string; rootFile?: string; buildId?: string }): Promise<{ ok: true; cancelled?: boolean }>;
   /** LaTeX: browser URL for fetching the latest compiled PDF bytes (or blob URL in mock). */
   texPdfUrl?(workdir: string, file: string, rootFile?: string, version?: string | null): string | null;
   /** LaTeX: URL for same-origin `pdf.worker.min.mjs`. */
@@ -448,10 +448,13 @@ export interface TexCompileInput {
   file: string;
   rootFile?: string;
   engine?: TexEngineChoice;
+  buildId?: string;
 }
 
 export interface TexCompileResponse {
   compiled: boolean;
+  cancelled?: boolean;
+  buildId?: string;
   rootFile: string;
   engine: string;
   toolchain: TexToolchainKind;

@@ -24,6 +24,7 @@ export interface FloatingCommentPopoverProps {
   draftSubmitting?: boolean;
   draftError?: string | null;
   onDraftText?(text: string): void;
+  onDraftComposingChange?(composing: boolean): void;
   onDraftSubmit?(): void;
   onDraftCancel?(): void;
   onReply(threadId: string, body: string): Promise<void> | void;
@@ -83,6 +84,7 @@ export function FloatingCommentPopover(props: FloatingCommentPopoverProps) {
           submitting={props.draftSubmitting ?? false}
           error={props.draftError ?? null}
           onText={(t) => props.onDraftText?.(t)}
+          onComposingChange={props.onDraftComposingChange}
           onSubmit={() => props.onDraftSubmit?.()}
           onCancel={() => props.onDraftCancel?.()}
         />

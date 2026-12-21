@@ -50,6 +50,8 @@ export interface TexCompileOptions {
   /** Optional explicit root `.tex` file (workspace-relative). */
   rootFile?: string;
   engine?: TexEngineChoice;
+  /** Optional client-generated build ID so cancellation targets only the intended build. */
+  buildId?: string;
   /** Override cache root directory (primarily for tests). */
   cacheBaseDir?: string;
   /** Override compile timeout in ms (default 90_000). */
@@ -58,6 +60,8 @@ export interface TexCompileOptions {
 
 export interface TexCompileResult {
   ok: boolean;
+  cancelled?: boolean;
+  buildId?: string;
   rootFile: string;
   engine: TexResolvedEngine;
   toolchain: TexToolchainKind;

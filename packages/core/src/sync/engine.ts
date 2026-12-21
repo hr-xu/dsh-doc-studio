@@ -211,14 +211,23 @@ export class DocSyncEngine {
     const hash = sha(text);
     entry.state.recentSelfWriteHashes.set(hash, Date.now() + this.selfWriteTtlMs);
     if (options.updateBaseline) {
-      this.setBaseline(entry, text);
-      entry.state.diskShadowText = text;
-      entry.state.diskShadowHash = hash;
-      entry.state.editorDirty = false;
-      entry.state.localDraftText = undefined;
-      entry.state.pendingConflict = undefined;
-      this.dropStaleSyncEvents(entry.state.filePath);
+      this.commitSelfWrite(workdir, file, text);
     }
+  }
+
+  /** Commit baseline & clear dirty state strictly AFTER disk write succeeds (never advances on write failure). */
+  commitSelfWrite(workdir: string, file: string, text: string): void {
+    const entry = this.files.get(this.keyOf(workdir, file));
+    if (!entry) return;
+    const hash = sha(text);
+    entry.state.recentSelfWriteHashes.set(hash, Date.now() + this.selfWriteTtlMs);
+    this.setBaseline(entry, text);
+    entry.state.diskShadowText = text;
+    entry.state.diskShadowHash = hash;
+    entry.state.editorDirty = false;
+    entry.state.localDraftText = undefined;
+    entry.state.pendingConflict = undefined;
+    this.dropStaleSyncEvents(entry.state.filePath);
   }
 
   setDirty(workdir: string, file: string, dirty: boolean, localDraftText?: string): void {

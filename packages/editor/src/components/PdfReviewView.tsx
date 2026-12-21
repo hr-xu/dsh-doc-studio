@@ -423,10 +423,12 @@ export function PdfReviewView({
     };
   }, [pdfUrl, pdfVersion, workerUrl]);
 
-  // Auto-open error drawer when a compile fails with errors; collapse when compile succeeds
+  // Auto-open error drawer when a real compile fails with errors; collapse when compile succeeds
   useEffect(() => {
     if (!compileResult) return;
-    if (!compileResult.compiled && compileResult.errors.length > 0) {
+    if (compileResult.toolchain === "existing-pdf") {
+      setErrorsExpanded(false);
+    } else if (!compileResult.compiled && compileResult.errors.length > 0) {
       setErrorsExpanded(true);
     } else if (compileResult.compiled) {
       setErrorsExpanded(false);
@@ -785,14 +787,11 @@ export function PdfReviewView({
         </select>
 
         {compiling ? (
-          <>
-            <span className="ds-pdf-status ds-pdf-status-busy">后台编译中…</span>
-            {onCancelCompile && (
-              <button type="button" className="ds-btn" onClick={onCancelCompile} title="取消当前后台编译">
-                取消
-              </button>
-            )}
-          </>
+          <span className="ds-pdf-status ds-pdf-status-busy">后台编译中…</span>
+        ) : compileResult?.toolchain === "existing-pdf" ? (
+          <span className="ds-pdf-status" title="本机未检测到 LaTeX 编译器，当前展示已有 PDF（只读预览）">
+            已有 PDF（无编译器）
+          </span>
         ) : compileResult && !compileResult.compiled ? (
           <button
             type="button"
@@ -803,7 +802,7 @@ export function PdfReviewView({
             {errorCount > 0 ? `${errorCount} 个错误` : "编译失败"} {errorsExpanded ? "▴" : "▾"}
           </button>
         ) : pdfStale && pdfUrl ? (
-          <span className="ds-pdf-status ds-pdf-status-stale" title="源码已变更，点击「编译」更新 PDF（⌘B）">
+          <span className="ds-pdf-status ds-pdf-status-stale" title="源码已变更，点击顶栏「编译」更新 PDF（⌘B）">
             源码已更新
           </span>
         ) : compileResult?.compiled ? (
@@ -819,19 +818,15 @@ export function PdfReviewView({
             onClick={() => onCompileModeChange(compileMode === "auto" ? "manual" : "auto")}
             title={compileMode === "auto" ? "当前：保存时自动编译（点击切回手动）" : "当前：手动编译（点击开启保存时自动编译）"}
           >
-            {compileMode === "auto" ? "自动编译:开" : "手动"}
+            {compileMode === "auto" ? "保存自动" : "手动"}
           </button>
         )}
-
-        <button type="button" className={`ds-btn${pdfStale ? " ds-btn-primary" : ""}`} disabled={compiling} onClick={onRecompile} title="增量后台编译 PDF（⌘B）">
-          {pdfUrl ? "重编" : "编译"}
-        </button>
       </div>
 
-      {errorsExpanded && compileResult && !compileResult.compiled && (
+      {errorsExpanded && compileResult && !compileResult.compiled && compileResult.toolchain !== "existing-pdf" && (
         <div className="ds-pdf-errors" role="alert">
           <div className="ds-pdf-errors-head">
-            <span>编译未通过（已保留上一份可读 PDF）</span>
+            <span>{pdfUrl ? "编译未通过（已保留上一份可读 PDF）" : "编译未通过"}</span>
             <span className="ds-spacer" />
             {onAskAiFixErrors && compileResult.errors.length > 0 && (
               <button type="button" className="ds-btn ds-btn-primary" onClick={() => onAskAiFixErrors(compileResult.errors)}>

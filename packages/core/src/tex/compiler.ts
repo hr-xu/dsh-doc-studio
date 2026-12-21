@@ -5,7 +5,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, copyFile, mkdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { access, copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, setPriority, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { isInside, resolveDocPath, resolveWorkdir } from "../paths.js";
@@ -133,6 +133,20 @@ async function atomicCopyFile(src: string, dest: string): Promise<void> {
   await rm(tmp, { force: true }).catch(() => {});
 }
 
+const ENGINE_SENSITIVE_EXTS = [".aux", ".fls", ".fdb_latexmk", ".out", ".toc", ".bcf", ".bbl", ".blg", ".lof", ".lot", ".nav", ".snm"];
+
+async function cleanEngineAuxArtifacts(dir: string): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await cleanEngineAuxArtifacts(full);
+    } else if (entry.isFile() && !entry.name.startsWith("last-good.") && ENGINE_SENSITIVE_EXTS.some((ext) => entry.name.endsWith(ext))) {
+      await rm(full, { force: true }).catch(() => {});
+    }
+  }
+}
+
 function rootStem(absRoot: string): string {
   const base = basename(absRoot);
   const ext = extname(base);
@@ -201,6 +215,7 @@ function killChildWithEscalation(child: ChildProcess): void {
 }
 
 interface ActiveBuild {
+  buildId?: string;
   child: ChildProcess;
   cancelled: boolean;
   done: Promise<void>;
@@ -216,6 +231,7 @@ interface ActiveBuild {
 export class TexCompiler {
   private readonly active = new Map<string, ActiveBuild>();
   private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly cancelledBuildIds = new Set<string>();
   private readonly defaultCacheBaseDir?: string;
 
   constructor(options?: { cacheBaseDir?: string }) {
@@ -298,23 +314,33 @@ export class TexCompiler {
     };
   }
 
-  /** Cancel any in-flight build for `absRoot` and return a promise that resolves when it exits. */
-  cancel(absRoot: string): Promise<void> {
+  /** Cancel any in-flight build for `absRoot` (or only the specified `buildId`) and wait for exit. */
+  cancel(absRoot: string, buildId?: string): Promise<boolean> {
+    if (buildId) {
+      this.cancelledBuildIds.add(buildId);
+      if (this.cancelledBuildIds.size > 200) {
+        const first = this.cancelledBuildIds.values().next().value;
+        if (first) this.cancelledBuildIds.delete(first);
+      }
+    }
     const running = this.active.get(absRoot);
-    if (!running) return Promise.resolve();
+    if (!running) return Promise.resolve(Boolean(buildId));
+    if (buildId && running.buildId && running.buildId !== buildId) {
+      // Never kill a newer build started after the cancelled one
+      return Promise.resolve(false);
+    }
     running.cancelled = true;
     killChildWithEscalation(running.child);
-    return running.done;
+    return running.done.then(() => true);
   }
 
-  /** Cancel any in-flight build for a given workspace file / root `.tex`. */
-  async cancelForFile(rawWorkdir: string, file: string, preferredRoot?: string): Promise<boolean> {
+  /** Cancel any in-flight or queued build for a given workspace file / root `.tex`. */
+  async cancelForFile(rawWorkdir: string, file: string, preferredRoot?: string, buildId?: string): Promise<boolean> {
+    if (buildId) this.cancelledBuildIds.add(buildId);
     const workdir = await resolveWorkdir(rawWorkdir);
     const project = await discoverTexProject(workdir, file, preferredRoot);
     const absRoot = (await resolveDocPath(project.workdir, project.rootFile)).abs;
-    const hadActive = this.active.has(absRoot);
-    await this.cancel(absRoot);
-    return hadActive;
+    return this.cancel(absRoot, buildId);
   }
 
   /** Cancel all active builds (called on plugin disposal). */
@@ -328,19 +354,59 @@ export class TexCompiler {
     const project = await discoverTexProject(workdir, options.file, options.rootFile);
     const absRoot = (await resolveDocPath(project.workdir, project.rootFile)).abs;
 
+    if (options.buildId && this.cancelledBuildIds.has(options.buildId)) {
+      return this.buildCancelledResult(project.rootFile, options.buildId, absRoot, project.workdir, options.cacheBaseDir);
+    }
+
     // Cancel any superseded build for this root and queue strictly behind its exit so
     // concurrent saves never write simultaneously into the same cache directory.
     void this.cancel(absRoot);
     const prev = this.queues.get(absRoot) ?? Promise.resolve();
     const runPromise = prev
       .catch(() => {})
-      .then(() => this.compileSerialized(options, project, absRoot));
+      .then(() => {
+        if (options.buildId && this.cancelledBuildIds.has(options.buildId)) {
+          return this.buildCancelledResult(project.rootFile, options.buildId, absRoot, project.workdir, options.cacheBaseDir);
+        }
+        return this.compileSerialized(options, project, absRoot);
+      });
     this.queues.set(absRoot, runPromise);
     try {
       return await runPromise;
     } finally {
       if (this.queues.get(absRoot) === runPromise) this.queues.delete(absRoot);
+      if (options.buildId) this.cancelledBuildIds.delete(options.buildId);
     }
+  }
+
+  private async buildCancelledResult(
+    rootFile: string,
+    buildId: string,
+    absRoot: string,
+    workdir: string,
+    cacheBaseDir?: string,
+  ): Promise<TexCompileResult> {
+    const cacheDir = cacheDirForRoot(absRoot, cacheBaseDir ?? this.defaultCacheBaseDir);
+    const preserved = await findCachedArtifacts(cacheDir);
+    const sibling = preserved.pdfPath ? { pdfPath: null, synctexPath: null } : await findSiblingArtifacts(absRoot, workdir);
+    const usablePdf = preserved.pdfPath ?? sibling.pdfPath;
+    const usableSynctex = preserved.pdfPath ? preserved.synctexPath : sibling.synctexPath;
+    return {
+      ok: false,
+      cancelled: true,
+      buildId,
+      rootFile,
+      engine: "none",
+      toolchain: "none",
+      pdfPath: usablePdf,
+      synctexPath: usableSynctex,
+      pdfVersion: usablePdf ? await fileVersion(usablePdf) : null,
+      durationMs: 0,
+      errors: [],
+      warnings: [],
+      logTail: "",
+      synctexReady: usableSynctex !== null,
+    };
   }
 
   private async compileSerialized(
@@ -356,11 +422,19 @@ export class TexCompiler {
     }
     const stem = rootStem(absRoot);
     const cacheDir = cacheDirForRoot(absRoot, options.cacheBaseDir ?? this.defaultCacheBaseDir);
-    await mkdir(cacheDir, { recursive: true });
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 
     const tc = await detectToolchains();
     const choice: TexEngineChoice = options.engine ?? "auto";
     const { toolchain, resolvedEngine } = this.chooseToolchain(choice, project.detectedEngine, tc);
+
+    // If engine changed from the previous build in this cache dir, remove stale aux/fdb files (including \include subdirs)
+    const engineMarker = join(cacheDir, ".last-engine");
+    const prevEngine = await readFile(engineMarker, "utf8").catch(() => "");
+    if (prevEngine && prevEngine.trim() !== resolvedEngine) {
+      await cleanEngineAuxArtifacts(cacheDir);
+    }
+    await writeFile(engineMarker, `${resolvedEngine}\n`, "utf8").catch(() => {});
 
     // Fallback when no compiler binary is installed on this machine
     if (toolchain === "none") {
@@ -448,7 +522,7 @@ export class TexCompiler {
     }
 
     const timeoutMs = options.timeoutMs ?? (toolchain === "tectonic" ? 180_000 : 90_000);
-    const run = await this.execBuild(absRoot, cmd, args, projectDir, env, timeoutMs);
+    const run = await this.execBuild(absRoot, options.buildId, cmd, args, projectDir, env, timeoutMs);
 
     // Read full `.log` if produced in cacheDir (has richer `-file-line-error` details than stdout tail)
     const logPath = join(cacheDir, `${stem}.log`);
@@ -471,8 +545,15 @@ export class TexCompiler {
 
     if (ok && builtPdf) {
       if (builtSynctex) {
-        const destName = builtSynctex.endsWith(".gz") ? "last-good.synctex.gz" : "last-good.synctex";
+        const isGz = builtSynctex.endsWith(".gz");
+        const destName = isGz ? "last-good.synctex.gz" : "last-good.synctex";
+        const otherName = isGz ? "last-good.synctex" : "last-good.synctex.gz";
         await atomicCopyFile(builtSynctex, join(cacheDir, destName));
+        await rm(join(cacheDir, otherName), { force: true }).catch(() => {});
+      } else {
+        // Never keep a stale SyncTeX from an earlier build paired with a newer PDF
+        await rm(join(cacheDir, "last-good.synctex.gz"), { force: true }).catch(() => {});
+        await rm(join(cacheDir, "last-good.synctex"), { force: true }).catch(() => {});
       }
       await atomicCopyFile(builtPdf, join(cacheDir, "last-good.pdf"));
     }
@@ -496,6 +577,8 @@ export class TexCompiler {
 
     return {
       ok,
+      ...(run.cancelled ? { cancelled: true } : {}),
+      ...(options.buildId ? { buildId: options.buildId } : {}),
       rootFile: project.rootFile,
       engine: resolvedEngine,
       toolchain,
@@ -536,6 +619,7 @@ export class TexCompiler {
 
   private execBuild(
     absRoot: string,
+    buildId: string | undefined,
     cmd: string,
     args: string[],
     cwd: string,
@@ -543,6 +627,10 @@ export class TexCompiler {
     timeoutMs: number,
   ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; cancelled: boolean }> {
     return new Promise((resolvePromise) => {
+      if (buildId && this.cancelledBuildIds.has(buildId)) {
+        resolvePromise({ exitCode: null, stdout: "", stderr: "", timedOut: false, cancelled: true });
+        return;
+      }
       const child = spawn(cmd, args, {
         cwd,
         env,
@@ -560,7 +648,7 @@ export class TexCompiler {
       const done = new Promise<void>((r) => {
         resolveDone = r;
       });
-      const entry: ActiveBuild = { child, cancelled: false, done };
+      const entry: ActiveBuild = { ...(buildId ? { buildId } : {}), child, cancelled: false, done };
       this.active.set(absRoot, entry);
 
       let stdout = "";

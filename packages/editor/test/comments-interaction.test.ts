@@ -452,3 +452,21 @@ describe("isDirectEditableSoloThread (solo human sticky-note mode)", () => {
     ).toBe(false);
   });
 });
+
+describe("CommentDraftController.setTextSilent handoff preservation", () => {
+  it("keeps latest silent draft text available in ctl.snapshot.text without firing React listener storms", () => {
+    let listenerCalls = 0;
+    const ctl = new CommentDraftController({
+      onChange: () => {
+        listenerCalls += 1;
+      },
+      addComment: async () => {},
+    });
+    ctl.start({ exact: "excerpt", prefix: "", suffix: "" }, { from: 0, to: 7, startLine: 1, endLine: 1 });
+    expect(listenerCalls).toBe(1);
+    ctl.setTextSilent("正在写中文批注");
+    // No extra React root re-render fired, yet snapshot.text reflects the typed draft for floating<->rail handoff
+    expect(listenerCalls).toBe(1);
+    expect(ctl.snapshot.text).toBe("正在写中文批注");
+  });
+});

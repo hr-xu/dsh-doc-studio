@@ -292,8 +292,10 @@ export class CommentService {
     current = latest;
     const storageMode = await this.detectMode(root, rel, current);
     const raw = await this.adaptersFor(root)[storageMode].load(rel, current);
-    this.sync?.recordSelfWrite(root, rel, content, { updateBaseline: true });
+    // Register echo hash before writing; only advance baseline & clear dirty AFTER atomicWrite succeeds.
+    this.sync?.recordSelfWrite(root, rel, content);
     await atomicWrite(join(root, rel), content);
+    this.sync?.commitSelfWrite(root, rel, content);
     await this.pruneResolvedActionableMarks(root, rel, content, storageMode);
     const persisted = await this.persist(root, rel, content, raw, storageMode);
     return { ok: true, content: persisted.content, baselineHash: sha256(persisted.content), ...(persisted.updatedDocText ? { updatedDocText: persisted.updatedDocText } : {}) };

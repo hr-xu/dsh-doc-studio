@@ -162,6 +162,7 @@ export function isRailOverlay(bodyWidth: number): boolean {
 const DIRTY_SYNC_DEBOUNCE = 400;
 
 interface CmdKState {
+  sessionId: number;
   open: boolean;
   from: number;
   to: number;
@@ -175,7 +176,7 @@ interface CmdKState {
   top: number;
 }
 
-const CMDK_IDLE: CmdKState = { open: false, from: 0, to: 0, mode: "edit", instruction: "", phase: "idle", buffer: "", thinking: false, meta: null, error: null, top: 0 };
+const CMDK_IDLE: CmdKState = { sessionId: 0, open: false, from: 0, to: 0, mode: "edit", instruction: "", phase: "idle", buffer: "", thinking: false, meta: null, error: null, top: 0 };
 
 interface ConflictInfo {
   count: number;
@@ -292,6 +293,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const finishingRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const draftCtl = useRef<CommentDraftController | null>(null);
+  const draftComposingRef = useRef(false);
+  const cmdkSessionIdRef = useRef(0);
   const railPinnedRef = useRef(railPinned);
   railPinnedRef.current = railPinned;
   const cmdkRef = useRef<CmdKState>(CMDK_IDLE);
@@ -311,13 +314,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const threadsRef = useRef<CommentThread[]>([]);
   const marksRef = useRef<Mark[]>([]);
   const dirtyRef = useRef(false);
-  const stashedDraft = useRef<string | null>(null);
+  const editRevisionRef = useRef(0);
+  const [stashedDraft, setStashedDraft] = useState<{ file: string; text: string } | null>(null);
+  const stashedDraftRef = useRef<{ file: string; text: string } | null>(null);
+  stashedDraftRef.current = stashedDraft;
   const measureEditor = useRef<() => void>(() => {});
   const suppressDirty = useRef(false);
   const candidateStart = useRef({ dirty: false, baseHash: "" });
   const eventsAbort = useRef<AbortController | null>(null);
   const anchorTopRef = useRef<(pos: number) => number>(() => 8);
-  const saveRef = useRef<() => Promise<void>>(async () => {});
+  const saveRef = useRef<() => Promise<boolean>>(async () => false);
   const resolveAssetUrl = useCallback(
     (src: string): string | null => {
       const currentFile = fileRef.current;
@@ -356,6 +362,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const updateTexCompileMode = useCallback((next: TexCompileMode) => {
     setTexCompileMode(next);
     texCompileModeRef.current = next;
+    if (next === "manual") {
+      window.clearTimeout(texRecompileTimerRef.current);
+    }
     try {
       localStorage.setItem("dsh-doc-studio:tex-compile-mode", next);
     } catch {
@@ -364,6 +373,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   }, []);
   const [texPdfStale, setTexPdfStale] = useState(false);
   const [texProject, setTexProject] = useState<TexProjectInfo | null>(null);
+  const texProjectRef = useRef<TexProjectInfo | null>(null);
+  texProjectRef.current = texProject;
   const [texRoot, setTexRoot] = useState<string>("");
   const texRootRef = useRef<string>("");
   texRootRef.current = texRoot;
@@ -372,10 +383,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   texEngineRef.current = texEngine;
   const [texCompiling, setTexCompiling] = useState(false);
   const [texCompileResult, setTexCompileResult] = useState<TexCompileResponse | null>(null);
+  const [sourceErrorsOpen, setSourceErrorsOpen] = useState(false);
   const [texPdfVersion, setTexPdfVersion] = useState<string | null>(null);
   const texPdfVersionRef = useRef<string | null>(null);
   texPdfVersionRef.current = texPdfVersion;
   const texCompileSeqRef = useRef(0);
+  const activeTexBuildIdRef = useRef<string | null>(null);
   const [texProjectThreads, setTexProjectThreads] = useState<CommentThread[]>([]);
   const texProjectThreadsRef = useRef<CommentThread[]>([]);
   texProjectThreadsRef.current = texProjectThreads;
@@ -392,6 +405,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const refreshTexAnnotationsRef = useRef<() => Promise<void>>(async () => {});
 
   const canTexSplit = bodyWidth >= 1040;
+  // On narrow viewports (< 1040px), fall back from split -> source so typing never gets yanked away.
   const effectiveTexView: TexViewMode =
     kind !== "tex"
       ? "source"
@@ -400,7 +414,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         : !texSupported
           ? "source"
           : texViewMode === "split" && !canTexSplit
-            ? "pdf"
+            ? "source"
             : texViewMode;
   const showTexPdf = kind === "tex" && texSupported && historyCompare === null && (effectiveTexView === "pdf" || effectiveTexView === "split");
   const showTexPdfRef = useRef(showTexPdf);
@@ -608,21 +622,21 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   /** Apply a sync snapshot from the Host: the single place that reacts to disk changes. */
   const applySync = useCallback(
-    (state: SyncState) => {
-      if (state.file !== fileRef.current) return;
+    (state: SyncState): boolean => {
+      if (state.file !== fileRef.current) return false;
       const merge = editor.current?.mergeDiff;
-      if (!merge) return;
+      if (!merge) return false;
       if (historyCompareRef.current) {
         // Never mutate baselineHash, editor text, or conflict/review UI while inspecting history.
         // Record that a disk/sync event arrived so exitHistoryCompare reconciles immediately.
         pendingSyncAfterHistoryRef.current = true;
         if (historyOpenRef.current) void loadHistoryRef.current();
-        return;
+        return true;
       }
       if (state.hasConflict) {
         // Never overwrite what the human is typing; show the banner.
         setConflict({ count: state.conflictCount ?? 1, diskText: state.diskText, baselineText: state.baselineText, mergedText: state.mergedText });
-        return;
+        return true;
       }
       setConflict(null);
       if (!state.hasExternalDiff) {
@@ -636,7 +650,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         }
         setBaselineHash(state.baselineHash);
         if (historyOpenRef.current) void loadHistoryRef.current();
-        return;
+        return true;
       }
       // Read view: an external change becomes a block-level review IN the preview (editor modes stay in mergeDiff).
       if (fileKind(state.file) === "md" && modeRef.current === "read" && !dirtyRef.current && state.mergedText === undefined) {
@@ -646,7 +660,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setReview(null);
         if (units.length > 0) setReviewState({ original: state.baselineText, candidate: state.diskText, units, accepted: new Set(), rejected: new Set(), source: "external", baseHash: state.diskHash });
         setBaselineHash(state.baselineHash);
-        return;
+        return true;
       }
       if (dirtyRef.current && state.mergedText !== undefined) {
         // clean 3-way merge: load merged text and review against the baseline
@@ -655,14 +669,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (!merge.isActive) merge.enter(state.baselineText);
         else merge.setOriginal(state.baselineText);
         setReview({ remaining: merge.remaining });
-        return;
+        return true;
       }
       // clean editor: show the disk text against the approved baseline
       if (!dirtyRef.current) {
         enterReview(state.baselineText, state.diskText);
         setBaselineHash(state.baselineHash);
         if (historyOpenRef.current) void loadHistoryRef.current();
+        return true;
       }
+      return false;
     },
     [enterReview, replaceDoc, reanchor],
   );
@@ -673,10 +689,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         !opts?.force &&
         fileRef.current &&
         fileRef.current !== path &&
-        (dirtyRef.current || reviewStateRef.current || reviewRef.current || historyCompareRef.current || cmdkRef.current.open)
+        (dirtyRef.current ||
+          reviewStateRef.current ||
+          reviewRef.current ||
+          historyCompareRef.current ||
+          cmdkRef.current.open ||
+          (stashedDraftRef.current !== null && stashedDraftRef.current.file === fileRef.current))
       ) {
         pendingJumpLineRef.current = null;
-        setError("请先保存当前未保存修改，或结束进行中的审阅 / 历史对比 / Cmd+K，再切换文件。");
+        setError("请先保存当前未保存修改、处理暂存草稿，或结束进行中的审阅 / 历史对比 / Cmd+K，再切换文件。");
         return false;
       }
       const seq = ++openSeqRef.current;
@@ -736,7 +757,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               selection: { anchor: from, head: to },
               effects: EditorView.scrollIntoView(from, { y: "center" }),
             });
-            setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: jump.openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
+            setCmdk({ ...CMDK_IDLE, sessionId: ++cmdkSessionIdRef.current, open: true, from, to, mode: jump.openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
           } else {
             view.dispatch({
               selection: { anchor: ln.from },
@@ -789,9 +810,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         onSave: () => void saveRef.current(),
         onDocMutated: () => {
           if (suppressDirty.current || historyCompareRef.current) return;
+          editRevisionRef.current += 1;
           if (!dirtyRef.current) {
             setDirty(true);
             dirtyRef.current = true;
+          }
+          if (fileRef.current && fileKind(fileRef.current) === "tex") {
+            setTexPdfStale(true);
           }
           // Highlights already track edits incrementally via CM6 `changes.mapPos`; defer full
           // `doc.toString()` + host sync until typing pauses instead of re-anchoring every keystroke.
@@ -819,7 +844,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             return;
           }
           session.current?.dismiss();
-          setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: mode ?? "edit", top: anchorTopRef.current(from) });
+          setCmdk({ ...CMDK_IDLE, sessionId: ++cmdkSessionIdRef.current, open: true, from, to, mode: mode ?? "edit", top: anchorTopRef.current(from) });
         },
         onCmdKEscape: () => {
           const c = cmdkRef.current;
@@ -1003,7 +1028,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (event.type === "rotate") return;
         if (event.type === "sync") {
           applySync(event.state);
-          if (event.state.file && fileKind(event.state.file) === "tex" && fileRef.current && fileKind(fileRef.current) === "tex") {
+          if (
+            event.state.file &&
+            fileKind(event.state.file) === "tex" &&
+            fileRef.current &&
+            fileKind(fileRef.current) === "tex" &&
+            (event.state.file === fileRef.current || texProjectRef.current?.projectFiles.includes(event.state.file))
+          ) {
             setTexPdfStale(true);
           }
         } else if (event.type === "comments") {
@@ -1079,41 +1110,57 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     }
   }, [activeId]);
 
-  const save = useCallback(async () => {
+  const save = useCallback(async (): Promise<boolean> => {
     if (historyCompareRef.current) {
       showToast("历史对比模式不能直接保存，请点「应用已选恢复」或「退出对比」");
-      return;
+      return false;
     }
     if (reviewRef.current || reviewStateRef.current) {
       showToast("当前处于外部变更审阅中，请先点击「全部接受」或「全部放弃」后再保存");
-      return;
+      return false;
     }
     const path = fileRef.current;
     const view = editor.current?.view;
-    if (!path || !view || busy) return;
+    if (!path || !view || busy) return false;
+    const reqRev = editRevisionRef.current;
+    const textToSave = getDoc();
     window.clearTimeout(dirtySyncTimer.current);
     setBusy(true);
     try {
-      const res = await adapter.saveDoc(workdir, path, getDoc(), { expectedHash: baselineHashRef.current });
-      window.clearTimeout(dirtySyncTimer.current);
+      const res = await adapter.saveDoc(workdir, path, textToSave, { expectedHash: baselineHashRef.current });
+      if (fileRef.current !== path) return true;
       setBaselineHash(res.baselineHash);
-      if (res.updatedDocText) replaceDoc(res.updatedDocText);
-      setDirty(false);
-      dirtyRef.current = false;
       setError(null);
-      reanchor();
+      if (editRevisionRef.current === reqRev) {
+        window.clearTimeout(dirtySyncTimer.current);
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        setDirty(false);
+        dirtyRef.current = false;
+        reanchor();
+      } else {
+        // User continued typing while saveDoc was in flight: preserve newer edits & re-notify Host!
+        setDirty(true);
+        dirtyRef.current = true;
+        void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() }).catch(() => {});
+      }
       if (fileKind(path) === "tex") notifyTexSourceChangedRef.current();
       void loadHistoryRef.current();
+      return true;
     } catch (e) {
+      if (fileRef.current !== path) return false;
       if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
         const localText = getDoc();
         const diskContent = typeof e.details?.currentContent === "string" ? e.details.currentContent : undefined;
         try {
           const snap = await adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: localText });
-          if (snap.hasConflict || snap.hasExternalDiff) {
-            applySync(snap);
+          if ((snap.hasConflict || snap.hasExternalDiff) && applySync(snap)) {
             setError(null);
-            return;
+            return false;
+          }
+          if (snap.diskText !== localText) {
+            setConflict({ count: snap.conflictCount ?? 1, baselineText: snap.baselineText, diskText: snap.diskText, mergedText: snap.mergedText });
+            setError(null);
+            return false;
           }
         } catch {
           // fall through to direct conflict banner below
@@ -1121,12 +1168,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (diskContent !== undefined) {
           setConflict({ count: 1, baselineText: localText, diskText: diskContent });
           setError(null);
-          return;
+          return false;
         }
         setError("文件在磁盘上已被外部修改，请先查看外部变更或重新加载后再保存。");
       } else {
         setError(e instanceof Error ? e.message : String(e));
       }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -1151,6 +1199,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
       const path = fileRef.current;
       if (!path) return;
+      const reqRev = editRevisionRef.current;
       window.clearTimeout(dirtySyncTimer.current);
       try {
         const res = await adapter.resolveSync({
@@ -1160,13 +1209,20 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           baselineContent: progress.baselineContent,
           remainingChunks: progress.remainingChunks,
         });
-        window.clearTimeout(dirtySyncTimer.current);
-        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        if (fileRef.current !== path) return;
         setBaselineHash(res.baselineHash);
-        setDirty(false);
-        dirtyRef.current = false;
         setError(null);
-        reanchor();
+        if (editRevisionRef.current === reqRev) {
+          window.clearTimeout(dirtySyncTimer.current);
+          if (res.updatedDocText) replaceDoc(res.updatedDocText);
+          setDirty(false);
+          dirtyRef.current = false;
+          reanchor();
+        } else {
+          setDirty(true);
+          dirtyRef.current = true;
+          void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() }).catch(() => {});
+        }
         if (progress.remainingChunks === 0 && session.current?.isActive) {
           session.current.finishExternal();
           setCmdk(CMDK_IDLE);
@@ -1813,48 +1869,77 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   reviewStateRef.current = reviewState;
 
   // ---- LaTeX project discovery, incremental compile, SyncTeX & PDF-native interactions ----
-  const refreshTexAnnotations = useCallback(async () => {
+  const refreshTexAnnotations = useCallback(async (rootOverride?: string) => {
     const current = fileRef.current;
-    const rootSnap = texRootRef.current || "";
+    const rootSnap = rootOverride ?? (texRootRef.current || "");
     if (!current || fileKind(current) !== "tex" || !adapter.texProjectAnnotations) return;
     try {
       const res = await adapter.texProjectAnnotations(workdir, current, rootSnap || undefined);
-      if (fileRef.current !== current || (texRootRef.current || "") !== rootSnap) return;
+      if (fileRef.current !== current || (rootSnap && texRootRef.current && texRootRef.current !== rootSnap)) return;
       setTexProjectThreads(res.threads);
       setTexProjectMarks(res.marks);
     } catch {
       // keep existing current-file threads
     }
   }, [adapter, workdir]);
-  refreshTexAnnotationsRef.current = refreshTexAnnotations;
+  refreshTexAnnotationsRef.current = () => refreshTexAnnotations();
 
   const runTexCompile = useCallback(
     async (opts?: { rootOverride?: string; engineOverride?: TexEngineChoice }) => {
       const current = fileRef.current;
       if (!current || fileKind(current) !== "tex" || !adapter.texCompile) return;
+      // Auto-save unsaved edits before compiling so ⌘B / 「编译」 never compiles stale disk text!
+      if (dirtyRef.current) {
+        const saved = await saveRef.current();
+        if (!saved || fileRef.current !== current) return;
+      }
       const seq = ++texCompileSeqRef.current;
+      const buildId = `tex-${Date.now().toString(36)}-${seq}`;
+      activeTexBuildIdRef.current = buildId;
+      const startEditRev = editRevisionRef.current;
+      const startRoot = opts?.rootOverride ?? (texRootRef.current || current);
+      const startEngine = opts?.engineOverride ?? texEngineRef.current;
       setTexCompiling(true);
       try {
         const res = await adapter.texCompile({
           workdir,
           file: current,
           rootFile: opts?.rootOverride ?? (texRootRef.current || undefined),
-          engine: opts?.engineOverride ?? texEngineRef.current,
+          engine: startEngine,
+          buildId,
         });
-        if (texCompileSeqRef.current !== seq || fileRef.current !== current) return;
+        if (texCompileSeqRef.current !== seq || fileRef.current !== current || res.cancelled) return;
         setTexCompileResult(res);
-        if (res.rootFile) setTexRoot(res.rootFile);
+        if (res.rootFile) {
+          texRootRef.current = res.rootFile;
+          setTexRoot(res.rootFile);
+        }
         if (res.pdfVersion) setTexPdfVersion(res.pdfVersion);
-        if (res.compiled) {
-          setTexPdfStale(false);
+        const matchesLatest =
+          editRevisionRef.current === startEditRev &&
+          (texRootRef.current || current) === (res.rootFile || startRoot) &&
+          texEngineRef.current === startEngine;
+        if (res.toolchain === "existing-pdf") {
+          showToast("本机未安装 LaTeX 编译器，当前仅展示已有 PDF");
+        } else if (res.compiled) {
+          if (matchesLatest) setTexPdfStale(false);
+          setSourceErrorsOpen(false);
           if (!showTexPdfRef.current) {
-            showToast(`PDF 后台编译完成（${(res.durationMs / 1000).toFixed(1)}s），切到 PDF 视图可查看`);
+            showToast(
+              matchesLatest
+                ? `PDF 后台编译完成（${(res.durationMs / 1000).toFixed(1)}s），切到 PDF 视图可查看`
+                : "已生成上一版 PDF（源码期间有新改动）",
+            );
           }
-        } else if (!showTexPdfRef.current && res.errors.length > 0) {
-          showToast(`LaTeX 编译有 ${res.errors.length} 个错误，切到 PDF 视图查看详情`);
+        } else if (res.errors.length > 0) {
+          if (!showTexPdfRef.current) {
+            setSourceErrorsOpen(true);
+            showToast(`LaTeX 编译失败（${res.errors.length} 个错误），可在下方错误栏直接定位`);
+          }
         }
       } catch (e) {
         if (texCompileSeqRef.current !== seq || fileRef.current !== current) return;
+        const msg = e instanceof Error ? e.message : String(e);
         setTexCompileResult({
           compiled: false,
           rootFile: texRootRef.current || current,
@@ -1863,12 +1948,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           pdfVersion: texPdfVersionRef.current,
           hasPdf: !!texPdfVersionRef.current,
           durationMs: 0,
-          errors: [{ severity: "error", message: e instanceof Error ? e.message : String(e) }],
+          errors: [{ severity: "error", message: msg }],
           warnings: [],
           logTail: "",
           synctexReady: false,
         });
+        if (!showTexPdfRef.current) {
+          setSourceErrorsOpen(true);
+          showToast(`编译请求失败：${msg}`);
+        }
       } finally {
+        if (activeTexBuildIdRef.current === buildId) activeTexBuildIdRef.current = null;
         if (texCompileSeqRef.current === seq) setTexCompiling(false);
       }
     },
@@ -1878,13 +1968,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const cancelTexCompile = useCallback(async () => {
     window.clearTimeout(texRecompileTimerRef.current);
     texCompileSeqRef.current += 1;
+    const bid = activeTexBuildIdRef.current;
+    activeTexBuildIdRef.current = null;
     setTexCompiling(false);
     const current = fileRef.current;
     if (current && fileKind(current) === "tex" && adapter.texCancel) {
       try {
-        await adapter.texCancel({ workdir, file: current, rootFile: texRootRef.current || undefined });
+        const res = await adapter.texCancel({
+          workdir,
+          file: current,
+          rootFile: texRootRef.current || undefined,
+          ...(bid ? { buildId: bid } : {}),
+        });
+        showToast(res.cancelled === false ? "当前编译任务已结束" : "已取消后台编译");
+        return;
       } catch {
-        // ignore cancel failure
+        showToast("取消编译请求失败，任务可能仍在后台收尾");
+        return;
       }
     }
     showToast("已取消后台编译");
@@ -1914,29 +2014,66 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   }, [scheduleTexCompile]);
   notifyTexSourceChangedRef.current = notifyTexSourceChanged;
 
-  // Discover LaTeX project when opening a `.tex` file (instant metadata-only scan; never blocks or auto-compiles on open)
+  // Discover LaTeX project when opening a `.tex` file (instant metadata-only scan; strictly isolates state across papers)
   useEffect(() => {
     window.clearTimeout(texRecompileTimerRef.current);
-    setTexPdfStale(false);
     if (!file || fileKind(file) !== "tex" || !adapter.texProject) {
+      texProjectRef.current = null;
+      texRootRef.current = "";
       setTexProject(null);
+      setTexRoot("");
       setTexCompileResult(null);
+      setSourceErrorsOpen(false);
       setTexPdfVersion(null);
+      setTexPdfStale(false);
       setTexProjectThreads([]);
       setTexProjectMarks([]);
       setThreadPdfBoxes(new Map());
       setMarkPdfBoxes(new Map());
       return;
     }
+    // Switching to a different LaTeX paper immediately invalidates previous paper's PDF/marks/threads/errors!
+    const sameProject = Boolean(texProjectRef.current?.projectFiles.includes(file));
+    if (!sameProject) {
+      texCompileSeqRef.current += 1;
+      activeTexBuildIdRef.current = null;
+      setTexCompiling(false);
+      texProjectRef.current = null;
+      texRootRef.current = "";
+      setTexProject(null);
+      setTexRoot("");
+      setTexCompileResult(null);
+      setSourceErrorsOpen(false);
+      setTexPdfVersion(null);
+      setTexPdfStale(false);
+      setTexProjectThreads([]);
+      setTexProjectMarks([]);
+      setThreadPdfBoxes(new Map());
+      setMarkPdfBoxes(new Map());
+    }
     let alive = true;
     void (async () => {
       try {
         const proj = await adapter.texProject!(workdir, file);
         if (!alive || fileRef.current !== file) return;
+        const switchedRoot = Boolean(texRootRef.current && texRootRef.current !== proj.rootFile);
+        texProjectRef.current = proj;
+        texRootRef.current = proj.rootFile;
         setTexProject(proj);
         setTexRoot(proj.rootFile);
-        if (proj.pdfVersion) setTexPdfVersion(proj.pdfVersion);
-        void refreshTexAnnotations();
+        if (!sameProject || switchedRoot) {
+          setTexPdfVersion(proj.pdfVersion ?? null);
+          setTexCompileResult(null);
+          setSourceErrorsOpen(false);
+          setTexPdfStale(false);
+          setTexProjectThreads([]);
+          setTexProjectMarks([]);
+          setThreadPdfBoxes(new Map());
+          setMarkPdfBoxes(new Map());
+        } else if (proj.pdfVersion) {
+          setTexPdfVersion(proj.pdfVersion);
+        }
+        void refreshTexAnnotations(proj.rootFile);
       } catch {
         // leave source mode usable even if project inspection fails
       }
@@ -2022,7 +2159,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         const from = Math.max(0, Math.min(view.state.doc.length, openCmdK.from));
         const to = Math.max(from, Math.min(view.state.doc.length, openCmdK.to));
         view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
-        setCmdk({ ...CMDK_IDLE, open: true, from, to, mode: openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
+        setCmdk({ ...CMDK_IDLE, sessionId: ++cmdkSessionIdRef.current, open: true, from, to, mode: openCmdK.mode, top: Math.max(8, anchorTopRef.current(from)) });
       } else {
         view.dispatch({ selection: { anchor: ln.from }, effects: EditorView.scrollIntoView(ln.from, { y: "center" }) });
         view.focus();
@@ -2060,6 +2197,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     if (kind !== "tex" || !texSupported) return;
     const onKey = (e: KeyboardEvent) => {
       if (CommentDraftController.isComposing(e)) return;
+      const target = e.target as HTMLElement | null;
+      const inAuxiliaryInput =
+        CommentDraftController.isTextInputTarget(target) && !target?.closest?.(".cm-content");
+      if (inAuxiliaryInput) return;
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         void jumpSourceToPdf();
@@ -2335,23 +2476,41 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const clearActionableMarks = async () => {
     const path = fileRef.current;
     if (!path || markBusy) return;
-    const actionable = effectiveMarks.filter((m) => (ACTIONABLE_MARK_KINDS as readonly string[]).includes(m.kind));
+    // Match exact non-orphaned scope shown in `markCounts.actionableTotal` and restrict to current file/project
+    const allowedFiles = new Set<string>([path, ...(texProjectRef.current?.projectFiles ?? [])]);
+    const actionable = effectiveMarks.filter(
+      (m) =>
+        !m.orphaned &&
+        (ACTIONABLE_MARK_KINDS as readonly string[]).includes(m.kind) &&
+        allowedFiles.has(m.file || path),
+    );
     if (actionable.length === 0) return;
     setMarkBusy(true);
     setMarkError(null);
+    let deletedCount = 0;
     try {
       let latestCurrentMarks: Mark[] | null = null;
       for (const m of actionable) {
         const tf = m.file || path;
         const res = await adapter.removeMark({ workdir, file: tf, id: m.id });
+        deletedCount += 1;
         if (tf === fileRef.current) latestCurrentMarks = res.marks;
       }
       if (latestCurrentMarks !== null) applyMarks(latestCurrentMarks, getDoc());
       if (fileRef.current && fileKind(fileRef.current) === "tex") void refreshTexAnnotationsRef.current();
       setMarkPop(null);
-      showToast(`已清空 ${actionable.length} 条待改标记`);
+      showToast(`已清空 ${deletedCount} 条待改标记`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (deletedCount > 0 && fileRef.current && fileKind(fileRef.current) === "tex") {
+        void refreshTexAnnotationsRef.current();
+      }
+      setError(
+        deletedCount > 0
+          ? `已清空 ${deletedCount}/${actionable.length} 条，中途出错：${e instanceof Error ? e.message : String(e)}`
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      );
     } finally {
       setMarkBusy(false);
     }
@@ -2519,7 +2678,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return;
       }
       if (activeIdRef.current !== null) setActiveId(null);
-      if (draftSnap.draft && (draftCtl.current?.snapshot.text ?? "").trim().length === 0) {
+      if (draftSnap.draft && !draftComposingRef.current && (draftCtl.current?.snapshot.text ?? "").trim().length === 0) {
         cancelDraft();
       }
     };
@@ -2539,10 +2698,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       openCount={openCount}
       thread={draftSnap.draft ? null : activeThread ?? null}
       draft={draftSnap.draft}
-      draftText={draftSnap.text}
+      draftText={draftCtl.current?.snapshot.text ?? draftSnap.text}
       draftSubmitting={draftSnap.submitting}
       draftError={draftSnap.error}
       onDraftText={(t) => draftCtl.current?.setTextSilent(t)}
+      onDraftComposingChange={(c) => {
+        draftComposingRef.current = c;
+      }}
       onDraftSubmit={() => void submitDraft()}
       onDraftCancel={cancelDraft}
       onReply={async (threadId, body) => {
@@ -2664,12 +2826,14 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   inlineModelRef.current = inlineModel;
   useEffect(() => observeSharedModel(setInlineModel), []);
 
-  /** Conflict banner: stash the draft, review the disk changes against the baseline. */
+  /** Conflict banner: stash the draft with explicit restore/copy controls, review disk changes against baseline. */
   const reviewDiskChanges = () => {
     if (!conflict) return;
     const path = fileRef.current;
     window.clearTimeout(dirtySyncTimer.current);
-    stashedDraft.current = getDoc();
+    if (path) {
+      setStashedDraft({ file: path, text: getDoc() });
+    }
     setDirty(false);
     dirtyRef.current = false;
     setConflict(null);
@@ -2680,23 +2844,49 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     enterReview(conflict.baselineText, conflict.diskText);
   };
 
+  /** Restore the stashed local draft back into the editor (exiting merge view cleanly, ready to edit/save). */
+  const restoreStashedDraft = () => {
+    const stash = stashedDraftRef.current;
+    const path = fileRef.current;
+    if (!stash || !path || stash.file !== path) return;
+    editor.current?.mergeDiff.exit();
+    setReview(null);
+    replaceDoc(stash.text);
+    editRevisionRef.current += 1;
+    setDirty(true);
+    dirtyRef.current = true;
+    setStashedDraft(null);
+    reanchor();
+    void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: stash.text }).catch(() => {});
+    showToast("已恢复暂存的本地草稿（未保存，按 ⌘S 写入磁盘）");
+  };
+
   /** Conflict banner: the human wins; disk := local text. */
   const keepLocalOverwriteDisk = async () => {
     const path = fileRef.current;
     if (!path || !conflict) return;
+    const reqRev = editRevisionRef.current;
     const text = getDoc();
     window.clearTimeout(dirtySyncTimer.current);
     try {
       const res = await adapter.resolveSync({ workdir, file: path, content: text, baselineContent: text, remainingChunks: 0 });
-      window.clearTimeout(dirtySyncTimer.current);
+      if (fileRef.current !== path) return;
       setBaselineHash(res.baselineHash);
-      if (res.updatedDocText) replaceDoc(res.updatedDocText);
       setConflict(null);
-      setDirty(false);
-      dirtyRef.current = false;
+      setStashedDraft((cur) => (cur?.file === path ? null : cur));
       setError(null);
       editor.current?.mergeDiff.exit();
       setReview(null);
+      if (editRevisionRef.current === reqRev) {
+        window.clearTimeout(dirtySyncTimer.current);
+        if (res.updatedDocText) replaceDoc(res.updatedDocText);
+        setDirty(false);
+        dirtyRef.current = false;
+      } else {
+        setDirty(true);
+        dirtyRef.current = true;
+        void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() }).catch(() => {});
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -2749,6 +2939,24 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           </button>
         )
       )}
+      {kind === "tex" &&
+        texSupported &&
+        !texCompiling &&
+        !showTexPdf &&
+        !sourceErrorsOpen &&
+        texCompileResult &&
+        !texCompileResult.compiled &&
+        texCompileResult.toolchain !== "existing-pdf" &&
+        texCompileResult.errors.length > 0 && (
+          <button
+            type="button"
+            className="ds-pdf-status ds-pdf-status-err"
+            onClick={() => setSourceErrorsOpen(true)}
+            title="展开最近的 LaTeX 编译错误详情"
+          >
+            {texCompileResult.errors.length} 个错误 ▾
+          </button>
+        )}
       {kind === "tex" && showTexSource && texProject && texProject.projectFiles.length > 1 && (
         <select
           className="ds-pdf-select"
@@ -3002,12 +3210,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     else merge.prev();
   };
   const cmdkOwnsMergeDiff = cmdk.open && cmdk.mode === "edit" && (cmdk.phase === "streaming" || cmdk.phase === "done");
+  const hasCurrentStash = stashedDraft !== null && stashedDraft.file === file;
   const reviewBar = review && merge && !cmdkOwnsMergeDiff && (
     <div className="ds-review-bar" role="region" aria-label="外部变更审阅">
       <span className="ds-review-title">
-        外部变更 · 剩余 {total} 处{stashedDraft.current !== null ? " · 本地草稿已暂存" : ""}
+        外部变更 · 剩余 {total} 处{hasCurrentStash ? " · 本地草稿已暂存" : ""}
       </span>
       <span className="ds-spacer" />
+      {hasCurrentStash && (
+        <>
+          <button type="button" className="ds-btn" onClick={restoreStashedDraft} title="放弃审阅并恢复之前暂存的本地草稿">
+            恢复本地草稿
+          </button>
+          <button type="button" className="ds-btn" onClick={() => void copyToClipboard(stashedDraft.text, "暂存的本地草稿")}>
+            复制草稿
+          </button>
+        </>
+      )}
       <button type="button" className="ds-btn ds-icon-btn" onClick={() => goChunk(-1)} title="跳到上一处修改" aria-label="上一处">
         ‹
       </button>
@@ -3019,6 +3238,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       </button>
       <button type="button" className="ds-btn ds-btn-reject" onClick={() => merge.rejectAll()} title="放弃全部剩余修改并恢复原文">
         全部放弃
+      </button>
+    </div>
+  );
+
+  const stashedDraftBar = hasCurrentStash && !review && (
+    <div className="ds-review-bar" role="region" aria-label="暂存的本地草稿">
+      <span className="ds-review-title">你有一份此前冲突时暂存的本地草稿（{stashedDraft.text.length} 字）</span>
+      <span className="ds-spacer" />
+      <button type="button" className="ds-btn ds-btn-primary" onClick={restoreStashedDraft}>
+        恢复本地草稿
+      </button>
+      <button type="button" className="ds-btn" onClick={() => void copyToClipboard(stashedDraft.text, "暂存的本地草稿")}>
+        复制草稿
+      </button>
+      <button type="button" className="ds-btn" onClick={() => setStashedDraft(null)}>
+        丢弃草稿
       </button>
     </div>
   );
@@ -3039,6 +3274,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const cmdkPanel = cmdk.open && file ? (
             <CmdKPanel
+              sessionId={cmdk.sessionId}
               mode={cmdk.mode}
               onModeChange={(m) => {
                 cmdkInstructionRef.current = "";
@@ -3198,11 +3434,58 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     </div>
   );
 
+  const sourceTexErrorBar =
+    kind === "tex" &&
+    !showTexPdf &&
+    sourceErrorsOpen &&
+    texCompileResult &&
+    !texCompileResult.compiled &&
+    texCompileResult.toolchain !== "existing-pdf" &&
+    texCompileResult.errors.length > 0 ? (
+      <div className="ds-pdf-errors" role="alert">
+        <div className="ds-pdf-errors-head">
+          <span>{texPdfVersion ? "LaTeX 编译未通过（已保留上一份可读 PDF）" : "LaTeX 编译未通过"}</span>
+          <span className="ds-spacer" />
+          {onCompose && (
+            <button
+              type="button"
+              className="ds-btn ds-btn-primary"
+              onClick={() => handleAskAiFixErrors(texCompileResult.errors)}
+            >
+              发给 AI 修复
+            </button>
+          )}
+          <button type="button" className="ds-btn" onClick={() => setSourceErrorsOpen(false)}>
+            收起
+          </button>
+        </div>
+        <ul className="ds-pdf-error-list">
+          {texCompileResult.errors.map((err, idx) => (
+            <li key={idx} className="ds-pdf-error-item">
+              {(err.file || err.line) && (
+                <button
+                  type="button"
+                  className="ds-pdf-error-loc"
+                  onClick={() => jumpToSourceLine(err.file ?? texRoot ?? file ?? "", err.line ?? 1)}
+                >
+                  {err.file ?? texRoot ?? file}
+                  {err.line ? `:L${err.line}` : ""}
+                </button>
+              )}
+              <span className="ds-pdf-error-msg">{err.message}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
   return (
     <div className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
       {toolbar}
       {historyBar}
       {!historyCompare && reviewBar}
+      {!historyCompare && stashedDraftBar}
+      {sourceTexErrorBar}
       {postReviewBar}
       {conflictBar}
       {error && (
@@ -3254,7 +3537,6 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 setTexPdfStale(true);
               }}
               onRecompile={() => scheduleTexCompile({ immediate: true })}
-              onCancelCompile={() => void cancelTexCompile()}
               onCompileModeChange={(next) => updateTexCompileMode(next)}
               threads={visibleEditorThreads(effectiveThreads, { activeId, showAiHandled: aiHandledOpen })}
               marks={activeMarkKinds.length > 0 ? effectiveMarks.filter((m) => visibleMarkKinds[m.kind]) : []}
@@ -3339,7 +3621,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                   return;
                 }
                 // both Ask and Edit stay in the preview: the edit becomes a word-level review when it finishes
-                setCmdk({ ...CMDK_IDLE, open: true, from, to, mode, top });
+                setCmdk({ ...CMDK_IDLE, sessionId: ++cmdkSessionIdRef.current, open: true, from, to, mode, top });
               }}
             />
             {cmdk.open && cmdkPanel}
@@ -3543,10 +3825,13 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           }}
           draft={draftSnap.draft}
           draftY={draftY}
-          draftDraftText={draftSnap.text}
+          draftDraftText={draftCtl.current?.snapshot.text ?? draftSnap.text}
           draftSubmitting={draftSnap.submitting}
           draftError={draftSnap.error}
           onDraftText={(t) => draftCtl.current?.setTextSilent(t)}
+          onDraftComposingChange={(c) => {
+            draftComposingRef.current = c;
+          }}
           onDraftSubmit={() => void submitDraft()}
           onDraftCancel={cancelDraft}
           className={railOverlay ? "ds-rail-overlay" : ""}

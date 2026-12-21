@@ -60,6 +60,8 @@ export function ModelPicker(props: ModelPickerProps) {
 }
 
 export interface CmdKPanelProps {
+  /** Monotonic session counter so opening Cmd+K at a new selection always resets local input. */
+  sessionId?: number;
   mode: CmdKMode;
   onModeChange(mode: CmdKMode): void;
   instruction: string;
@@ -104,11 +106,11 @@ export function CmdKPanel(props: CmdKPanelProps) {
 
   useEffect(() => {
     setLocalInstruction(props.instruction);
-  }, [props.instruction, mode]);
+  }, [props.instruction, mode, props.sessionId]);
 
   useEffect(() => {
     inputRef.current?.focus();
-  }, [mode]);
+  }, [mode, props.sessionId]);
 
   const flushAndSubmit = () => {
     const latest = inputRef.current?.value ?? localInstruction;

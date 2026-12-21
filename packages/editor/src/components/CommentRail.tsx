@@ -74,6 +74,7 @@ export interface CommentRailProps {
   draftSubmitting?: boolean;
   draftError?: string | null;
   onDraftText?(text: string): void;
+  onDraftComposingChange?(composing: boolean): void;
   onDraftSubmit?(): void;
   onDraftCancel?(): void;
   className?: string;
@@ -91,12 +92,22 @@ export function DraftCard(props: {
   error: string | null;
   cardRef?(element: HTMLDivElement | null): void;
   onText(text: string): void;
+  onComposingChange?(composing: boolean): void;
   onSubmit(): void;
   onCancel(): void;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
+  const onComposingChangeRef = useRef(props.onComposingChange);
+  onComposingChangeRef.current = props.onComposingChange;
   const [localText, setLocalText] = useState(props.text);
+
+  useEffect(() => {
+    return () => {
+      composingRef.current = false;
+      onComposingChangeRef.current?.(false);
+    };
+  }, []);
 
   // Sync only when a brand-new draft opens or the external text is explicitly reset
   useEffect(() => {
@@ -138,9 +149,11 @@ export function DraftCard(props: {
         rows={3}
         onCompositionStart={() => {
           composingRef.current = true;
+          props.onComposingChange?.(true);
         }}
         onCompositionEnd={(e) => {
           composingRef.current = false;
+          props.onComposingChange?.(false);
           const next = e.currentTarget.value;
           setLocalText(next);
           props.onText(next);
@@ -664,6 +677,7 @@ export function CommentRail(props: CommentRailProps) {
           else cardRefs.current.delete(DRAFT_CARD_ID);
         }}
         onText={(text) => props.onDraftText?.(text)}
+        onComposingChange={props.onDraftComposingChange}
         onSubmit={() => props.onDraftSubmit?.()}
         onCancel={() => props.onDraftCancel?.()}
       />

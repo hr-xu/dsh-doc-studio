@@ -113,13 +113,16 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const file = reqStr(body.file, "file");
         const rootFile = optStr(body.rootFile);
         const rawEngine = optStr(body.engine);
+        const buildId = optStr(body.buildId);
         const engine: TexEngineChoice = rawEngine && VALID_ENGINES.has(rawEngine as TexEngineChoice)
           ? (rawEngine as TexEngineChoice)
           : "auto";
-        const result = await compiler.compile({ workdir, file, rootFile, engine });
+        const result = await compiler.compile({ workdir, file, rootFile, engine, ...(buildId ? { buildId } : {}) });
         // Do not leak absolute host temp paths over HTTP; client fetches PDF via `/tex/pdf`.
         return {
-          compiled: result.ok,
+          compiled: result.ok && result.toolchain !== "existing-pdf",
+          ...(result.cancelled ? { cancelled: true } : {}),
+          ...(result.buildId ? { buildId: result.buildId } : {}),
           rootFile: result.rootFile,
           engine: result.engine,
           toolchain: result.toolchain,
@@ -140,7 +143,8 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const workdir = await service.workdir(optStr(body.workdir));
         const file = reqStr(body.file, "file");
         const rootFile = optStr(body.rootFile);
-        const cancelled = await compiler.cancelForFile(workdir, file, rootFile);
+        const buildId = optStr(body.buildId);
+        const cancelled = await compiler.cancelForFile(workdir, file, rootFile, buildId);
         return { ok: true, cancelled };
       },
     },

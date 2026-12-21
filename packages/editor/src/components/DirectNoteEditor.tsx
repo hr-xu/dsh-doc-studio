@@ -67,7 +67,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
   useEffect(() => {
     return () => {
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-      if (skipFlushRef?.current) return;
+      if (skipFlushRef?.current || composingRef.current) return;
       const pending = pendingRef.current;
       if (pending) {
         pendingRef.current = null;
@@ -111,6 +111,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
   };
 
   const commit = async () => {
+    if (composingRef.current) return;
     const next = value.trim();
     if (!next) {
       // Never wipe a comment to empty; revert to the last saved body.
@@ -120,12 +121,14 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
     }
     if (next === baseBodyRef.current.trim()) return;
     pendingRef.current = null;
-    baseBodyRef.current = next;
     setSaving(true);
     try {
       await onSaveRef.current(threadId, messageId, next);
+      baseBodyRef.current = next;
       setValue(next);
       flashSaved();
+    } catch {
+      pendingRef.current = { threadId, messageId, body: next };
     } finally {
       setSaving(false);
     }
@@ -161,7 +164,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
           if (savedHint) setSavedHint(false);
         }}
         onBlur={() => {
-          if (skipFlushRef?.current) return;
+          if (skipFlushRef?.current || composingRef.current) return;
           void commit();
         }}
         onKeyDown={(e) => {

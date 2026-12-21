@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   TexCompiler,
+  cacheDirForRoot,
+  defaultTexCacheBaseDir,
   detectTexEngine,
   detectToolchains,
   discoverTexProject,
@@ -249,5 +251,42 @@ Broken command here: \\definitelyNotADefinedMacro{oops}
     const res = await compiler.compile({ workdir, file: "paper.tex" });
     expect(res.ok).toBe(true);
     await expect(access(pwnMarker)).rejects.toThrow();
+  }, 30_000);
+
+  it("uses persistent cache dir outside tmpdir, scopes cancel by buildId, and cleans aux on engine switch", async () => {
+    const defaultBase = defaultTexCacheBaseDir();
+    expect(defaultBase).toContain("dsh-doc-studio");
+    if (process.platform === "darwin") {
+      expect(defaultBase).not.toContain(tmpdir());
+    }
+
+    const workdir = await makeTempDir("ds-tex-cancel-");
+    const cacheBase = await makeTempDir("ds-tex-cache-cancel-");
+    await writeFile(join(workdir, "paper.tex"), "\\documentclass{article}\n\\begin{document}Hello\\end{document}\n");
+    const compiler = new TexCompiler({ cacheBaseDir: cacheBase });
+    const project = await discoverTexProject(workdir, "paper.tex");
+    const absRoot = join(project.workdir, project.rootFile);
+
+    // Cancelling with no active build & no buildId returns false
+    expect(await compiler.cancel(absRoot)).toBe(false);
+    // Pre-cancelling buildId "b-old" prevents that build from spawning without affecting "b-new"
+    expect(await compiler.cancel(absRoot, "b-old")).toBe(true);
+    const cancelledRes = await compiler.compile({ workdir, file: "paper.tex", buildId: "b-old" });
+    expect(cancelledRes.ok).toBe(false);
+    expect(cancelledRes.cancelled).toBe(true);
+
+    // Seed a stale .aux and .last-engine from a different engine, then compile with pdflatex
+    const tc = await detectToolchains();
+    if (!tc.latexmk || !tc.pdflatex) return;
+    const cacheDir = cacheDirForRoot(absRoot, cacheBase);
+    await mkdir(cacheDir, { recursive: true });
+    await writeFile(join(cacheDir, ".last-engine"), "xelatex\n");
+    const staleAux = join(cacheDir, "stale-old-engine.aux");
+    await writeFile(staleAux, "% stale xelatex aux\n");
+
+    const okRes = await compiler.compile({ workdir, file: "paper.tex", engine: "pdflatex", buildId: "b-new" });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.cancelled).toBeUndefined();
+    await expect(access(staleAux)).rejects.toThrow();
   }, 30_000);
 });

@@ -126,15 +126,19 @@ export class HistoryService {
       const candidate = formatUnifiedDiff(baseText, currentText, `${rel}@${base.id}`, `${rel} (current)`, 1);
       if (candidate.length > 0 && candidate.length <= INLINE_HUMAN_DIFF_MAX_CHARS) {
         const diffLines = candidate.split("\n");
-        const removedBody = diffLines
-          .filter((l) => l.startsWith("-") && !l.startsWith("---"))
-          .map((l) => l.slice(1))
-          .join("\n");
-        const addedBody = diffLines
-          .filter((l) => l.startsWith("+") && !l.startsWith("+++"))
-          .map((l) => l.slice(1))
-          .join("\n");
-        if (!isLowSignalNoise(removedBody, addedBody)) {
+        const removedLines: string[] = [];
+        const addedLines: string[] = [];
+        let inHunk = false;
+        for (const l of diffLines) {
+          if (l.startsWith("@@")) {
+            inHunk = true;
+            continue;
+          }
+          if (!inHunk) continue;
+          if (l.startsWith("-")) removedLines.push(l.slice(1));
+          else if (l.startsWith("+")) addedLines.push(l.slice(1));
+        }
+        if (!isLowSignalNoise(removedLines.join("\n"), addedLines.join("\n"))) {
           inlineDiff = candidate;
         }
       }

@@ -23,7 +23,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   engine.dispose();
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 5 });
 });
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -170,6 +170,26 @@ describe("DocSyncEngine · step 6 (dirty editor, node-diff3 three-way merge)", (
     const snap2 = await engine.checkNow(root, "a.md");
     expect(snap2.hasConflict).toBe(false);
     expect(snap2.hasExternalDiff).toBe(true);
+  });
+
+  it("recordSelfWrite without commitSelfWrite preserves baseline & dirty state if disk write fails", async () => {
+    await service.loadDoc(undefined, "a.md");
+    const origBaseline = engine.getState(root, "a.md")!.approvedBaselineHash;
+    const draft = "# Title\n\nUnsaved human draft.\n";
+    engine.setDirty(root, "a.md", true, draft);
+
+    // Pre-write echo filter only — simulates atomicWrite failing before commitSelfWrite runs
+    engine.recordSelfWrite(root, "a.md", draft);
+    expect(engine.getState(root, "a.md")?.approvedBaselineHash).toBe(origBaseline);
+    expect(engine.getState(root, "a.md")?.editorDirty).toBe(true);
+    expect(engine.getState(root, "a.md")?.localDraftText).toBe(draft);
+
+    // Once disk write succeeds, commitSelfWrite advances baseline and clears dirty state
+    await writeFile(join(root, "a.md"), draft);
+    engine.commitSelfWrite(root, "a.md", draft);
+    expect(engine.getState(root, "a.md")?.approvedBaselineHash).not.toBe(origBaseline);
+    expect(engine.getState(root, "a.md")?.editorDirty).toBe(false);
+    expect(engine.getState(root, "a.md")?.localDraftText).toBeUndefined();
   });
 });
 
