@@ -77,7 +77,9 @@ for (const target of [stageDir, tarPkgDir]) {
 
 const tgzName = `${rawPkg.name}-${rawPkg.version}.tgz`;
 const tgzPath = join(releaseRoot, tgzName);
+const latestTgzPath = join(releaseRoot, `${rawPkg.name}-latest.tgz`);
 execFileSync("tar", ["-czf", tgzPath, "-C", tarStageRoot, "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+copyFileSync(tgzPath, latestTgzPath);
 rmSync(tarStageRoot, { recursive: true, force: true });
 
 const totalBytes = ["package.json", ...REQUIRED_FILES]
