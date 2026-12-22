@@ -76,11 +76,17 @@ export class MergeDiffController {
       const state = update.state;
       const doc = state.doc.toString();
       const original = getOriginalDoc(state).toString();
+      if (update.transactions.some((tr) => tr.annotation(ExternalSyncAnnotation) === true)) {
+        this.lastDoc = doc;
+        this.lastOriginal = original;
+        return;
+      }
       const remaining = remainingChunks(state);
       let accepted = false;
       let rejected = false;
       let all = false;
       for (const tr of update.transactions) {
+        if (tr.annotation(ExternalSyncAnnotation) === true) continue;
         // `@codemirror/merge` tags its own chunk controls: acceptChunk → "accept", rejectChunk → "revert".
         const userEvent = tr.annotation(Transaction.userEvent);
         if (tr.effects.some((e) => e.is(updateOriginalDoc)) || userEvent?.includes("accept")) accepted = true;
@@ -392,6 +398,9 @@ export class MergeDiffController {
 
 /** Marks our own Accept-All / Reject-All transactions. */
 export const MergeDecisionAnnotation = Annotation.define<string>();
+
+/** Marks programmatic document replacements from external sync so MergeDiff never misclassifies them as a user reject. */
+export const ExternalSyncAnnotation = Annotation.define<boolean>();
 
 /** Helpers usable without a controller (pure functions over a view). */
 export function acceptAllChunks(view: EditorView): void {

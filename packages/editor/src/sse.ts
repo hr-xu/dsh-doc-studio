@@ -13,23 +13,18 @@ export interface SseFrame {
   data: string;
 }
 
-/** Parse complete frames from `buffer`; returns frames + the remaining partial buffer. */
-export function parseSseFrames(buffer: string): { frames: SseFrame[]; rest: string } {
-  const frames: SseFrame[] = [];
-  let rest = buffer;
-  for (;;) {
-    const sep = rest.indexOf("\n\n");
-    const sepCrlf = rest.indexOf("\r\n\r\n");
-    const cut = sep === -1 ? sepCrlf : sepCrlf === -1 ? sep : Math.min(sep, sepCrlf);
-    if (cut === -1) break;
-    const raw = rest.slice(0, cut);
-    const crlf = rest.slice(cut, cut + 4) === "\r\n\r\n";
-    rest = rest.slice(cut + (crlf ? 4 : 2));
-    const frame: SseFrame = { event: "message", data: "" };
-    const data: string[] = [];
-    let hasData = false;
-    for (const line of raw.split(/\r?\n/)) {
-      if (line === "" || line.startsWith(":")) continue;
+function decodeSseFrame(raw: string): SseFrame | null {
+  const frame: SseFrame = { event: "message", data: "" };
+  const data: string[] = [];
+  let hasData = false;
+  let lineStart = 0;
+  const len = raw.length;
+  while (lineStart <= len) {
+    let lineEnd = raw.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = len;
+    const cleanEnd = lineEnd > lineStart && raw.charCodeAt(lineEnd - 1) === 13 /* \r */ ? lineEnd - 1 : lineEnd;
+    if (cleanEnd > lineStart && raw.charCodeAt(lineStart) !== 58 /* : */) {
+      const line = raw.slice(lineStart, cleanEnd);
       const colon = line.indexOf(":");
       const field = colon === -1 ? line : line.slice(0, colon);
       let value = colon === -1 ? "" : line.slice(colon + 1);
@@ -41,12 +36,102 @@ export function parseSseFrames(buffer: string): { frames: SseFrame[]; rest: stri
         hasData = true;
       }
     }
-    if (hasData || frame.event !== "message") {
-      frame.data = data.join("\n");
-      frames.push(frame);
-    }
+    if (lineEnd === len) break;
+    lineStart = lineEnd + 1;
   }
-  return { frames, rest };
+  if (!hasData && frame.event === "message") return null;
+  frame.data = data.join("\n");
+  return frame;
+}
+
+/** Single-pass O(N) search for the next `\n\n` or `\r\n\r\n` frame delimiter. */
+function findFrameSeparator(text: string, fromIndex: number): { index: number; sepLen: number } | null {
+  const len = text.length;
+  let pos = fromIndex;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) return null;
+    if (nl + 1 < len) {
+      const next = text.charCodeAt(nl + 1);
+      if (next === 10 /* \n */) {
+        return { index: nl, sepLen: 2 };
+      }
+      if (next === 13 /* \r */ && nl > fromIndex && text.charCodeAt(nl - 1) === 13 && nl + 2 < len && text.charCodeAt(nl + 2) === 10) {
+        return { index: nl - 1, sepLen: 4 };
+      }
+    }
+    pos = nl + 1;
+  }
+  return null;
+}
+
+/**
+ * Incremental O(N) SSE frame parser: remembers how far it has scanned for frame
+ * boundaries so multi-megabyte frames arriving in 16 KiB chunks never trigger
+ * quadratic re-scans from index 0.
+ */
+export class SseFrameParser {
+  private chunks: string[] = [];
+  private totalLen = 0;
+  /** Last 3 chars of the previous chunk to catch `\r\n\r\n` or `\n\n` split across chunks. */
+  private tail = "";
+
+  push(chunk: string): SseFrame[] {
+    if (!chunk) return [];
+    const probe = this.tail + chunk;
+    const boundary = findFrameSeparator(probe, 0);
+    if (!boundary) {
+      this.chunks.push(chunk);
+      this.totalLen += chunk.length;
+      this.tail = probe.length > 3 ? probe.slice(-3) : probe;
+      return [];
+    }
+    // At least one complete frame boundary exists inside this chunk: materialize once and advance by cursor.
+    this.chunks.push(chunk);
+    const full = this.chunks.length === 1 ? this.chunks[0]! : this.chunks.join("");
+    const firstSearchAt = Math.max(0, this.totalLen - 3);
+    const frames: SseFrame[] = [];
+    let frameStart = 0;
+    let searchAt = firstSearchAt;
+    for (;;) {
+      const sep = findFrameSeparator(full, searchAt);
+      if (!sep) break;
+      const frame = decodeSseFrame(full.slice(frameStart, sep.index));
+      if (frame) frames.push(frame);
+      frameStart = sep.index + sep.sepLen;
+      searchAt = frameStart;
+    }
+    const rest = frameStart < full.length ? full.slice(frameStart) : "";
+    this.chunks = rest ? [rest] : [];
+    this.totalLen = rest.length;
+    this.tail = rest.length > 3 ? rest.slice(-3) : rest;
+    return frames;
+  }
+
+  flush(): SseFrame[] {
+    if (this.totalLen === 0) return [];
+    const full = this.chunks.length === 1 ? this.chunks[0]! : this.chunks.join("");
+    this.chunks = [];
+    this.totalLen = 0;
+    this.tail = "";
+    if (!full.trim()) return [];
+    const frame = decodeSseFrame(full);
+    return frame ? [frame] : [];
+  }
+}
+
+/** Parse complete frames from `buffer`; returns frames + the remaining partial buffer. */
+export function parseSseFrames(buffer: string): { frames: SseFrame[]; rest: string } {
+  const frames: SseFrame[] = [];
+  let start = 0;
+  for (;;) {
+    const sep = findFrameSeparator(buffer, start);
+    if (!sep) break;
+    const frame = decodeSseFrame(buffer.slice(start, sep.index));
+    if (frame) frames.push(frame);
+    start = sep.index + sep.sepLen;
+  }
+  return { frames, rest: start === 0 ? buffer : buffer.slice(start) };
 }
 
 export interface SseSubscribeOptions {
@@ -111,25 +196,26 @@ export async function subscribeSse(url: string, options: SseSubscribeOptions): P
         normalEnd = true;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        const parser = new SseFrameParser();
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const { frames, rest } = parseSseFrames(buffer);
-          buffer = rest;
+          const frames = parser.push(decoder.decode(value, { stream: true }));
           for (const frame of frames) {
             if (frame.id) lastEventId = frame.id;
             options.onFrame(frame);
           }
         }
-        buffer += decoder.decode();
-        if (buffer.trim()) {
-          const { frames } = parseSseFrames(`${buffer}\n\n`);
-          for (const frame of frames) {
+        const tail = decoder.decode();
+        if (tail) {
+          for (const frame of parser.push(tail)) {
             if (frame.id) lastEventId = frame.id;
             options.onFrame(frame);
           }
+        }
+        for (const frame of parser.flush()) {
+          if (frame.id) lastEventId = frame.id;
+          options.onFrame(frame);
         }
       } catch (error) {
         if (options.signal.aborted) return;

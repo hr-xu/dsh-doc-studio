@@ -30,6 +30,8 @@ export interface DocumentSyncState {
   diskShadowHash: string;
   editorDirty: boolean;
   localDraftText?: string;
+  /** Cached 3-way merge keyed by (baselineHash, diskHash, draftHash) so repeat reads stay O(1) and never lose mergedText. */
+  lastMerge?: { baselineHash: string; diskHash: string; draftHash: string; mergedText: string; conflictCount: number };
   /** hash -> expiresAtMs. */
   recentSelfWriteHashes: Map<string, number>;
   /** A merge conflict waiting for the human; surfaced by checkNow until resolved or re-baselined. */
@@ -96,10 +98,19 @@ export interface ResolveOptions {
   remainingChunks: number;
 }
 
+interface SharedDirWatcher {
+  key: string;
+  watcher: FSWatcher;
+  refs: Set<string>;
+  ready: Promise<void>;
+}
+
 interface WatchedFile {
+  key: string;
+  absKey: string;
   state: DocumentSyncState;
   directory: string;
-  watcher: FSWatcher;
+  dirKey: string;
   timer?: NodeJS.Timeout;
   maxWaitTimer?: NodeJS.Timeout;
   running: Promise<void> | null;
@@ -112,7 +123,11 @@ const transient = (error: unknown): boolean => {
 
 export class DocSyncEngine {
   private readonly files = new Map<string, WatchedFile>();
+  private readonly filesByAbs = new Map<string, WatchedFile>();
+  private readonly dirWatchers = new Map<string, SharedDirWatcher>();
   private readonly commentWatchers = new Map<string, FSWatcher>();
+  /** Latest self-written sidecar JSON hash per (workdir, relFile) to suppress chokidar echoes without swallowing external reverts. */
+  private readonly recentSidecarWrites = new Map<string, { hash: string; expiresAt: number }>();
   private readonly listeners = new Set<(event: DocStudioEvent) => void>();
   private readonly buffer: DocStudioEvent[] = [];
   private seq = 0;
@@ -164,21 +179,37 @@ export class DocSyncEngine {
         ...(options.localDraftText !== undefined ? { localDraftText: options.localDraftText } : {}),
         recentSelfWriteHashes: new Map(),
       };
-      entry = { state, directory: dirname(abs), watcher: await this.watchDirectory(dirname(abs), root), running: null };
+      const directory = dirname(abs);
+      const dirKey = `${root}::${toPosix(resolve(directory))}`;
+      const absKey = toPosix(resolve(abs));
+      entry = { key, absKey, state, directory, dirKey, running: null };
       this.files.set(key, entry);
+      this.filesByAbs.set(absKey, entry);
+      try {
+        await this.acquireDirectoryWatcher(dirKey, directory, root, key);
+      } catch (error) {
+        this.files.delete(key);
+        this.filesByAbs.delete(absKey);
+        throw error;
+      }
     } else {
+      // Ensure concurrent callers also await directory watcher readiness before returning.
+      const shared = this.dirWatchers.get(entry.dirKey);
+      if (shared) await shared.ready;
       entry.state.workdir = root;
       entry.state.relFile = rel;
       if (options.editorDirty === false) {
         entry.state.editorDirty = false;
         entry.state.localDraftText = undefined;
         entry.state.pendingConflict = undefined;
+        entry.state.lastMerge = undefined;
       } else if (options.editorDirty === true) {
         const draft = options.localDraftText;
         if (draft !== undefined && draft === entry.state.approvedBaselineText && sha(draft) === entry.state.diskShadowHash) {
           entry.state.editorDirty = false;
           entry.state.localDraftText = undefined;
           entry.state.pendingConflict = undefined;
+          entry.state.lastMerge = undefined;
         } else {
           entry.state.editorDirty = true;
           if (draft !== undefined) entry.state.localDraftText = draft;
@@ -227,27 +258,89 @@ export class DocSyncEngine {
     entry.state.editorDirty = false;
     entry.state.localDraftText = undefined;
     entry.state.pendingConflict = undefined;
+    entry.state.lastMerge = undefined;
     this.dropStaleSyncEvents(entry.state.filePath);
   }
 
   setDirty(workdir: string, file: string, dirty: boolean, localDraftText?: string): void {
     const entry = this.files.get(this.keyOf(workdir, file));
     if (!entry) return;
+    this.applyDirtyState(entry, dirty, localDraftText);
+  }
+
+  private applyDirtyState(entry: WatchedFile, dirty: boolean, localDraftText?: string): void {
     if (!dirty || (localDraftText !== undefined && localDraftText === entry.state.approvedBaselineText && sha(localDraftText) === entry.state.diskShadowHash)) {
       entry.state.editorDirty = false;
       entry.state.localDraftText = undefined;
       entry.state.pendingConflict = undefined;
+      entry.state.lastMerge = undefined;
       return;
+    }
+    if (entry.state.localDraftText !== localDraftText) {
+      entry.state.pendingConflict = undefined;
     }
     entry.state.editorDirty = true;
     entry.state.localDraftText = localDraftText;
   }
 
-  /** Run the pipeline for one file right now and return the resulting snapshot (no event emitted). */
-  async checkNow(workdir: string, file: string): Promise<SyncSnapshot> {
+  /** Stop tracking a document and release its shared directory watcher if unused. */
+  detach(workdir: string, file: string): void {
+    const key = this.keyOf(workdir, file);
+    const entry = this.files.get(key);
+    if (!entry) return;
+    entry.timer && clearTimeout(entry.timer);
+    entry.maxWaitTimer && clearTimeout(entry.maxWaitTimer);
+    this.files.delete(key);
+    this.filesByAbs.delete(entry.absKey);
+    const shared = this.dirWatchers.get(entry.dirKey);
+    if (shared) {
+      shared.refs.delete(key);
+      if (shared.refs.size === 0) {
+        this.dirWatchers.delete(entry.dirKey);
+        void shared.watcher.close();
+      }
+    }
+  }
+
+  /** Record the latest sidecar JSON body written by this Host so only that exact chokidar echo is ignored. */
+  recordSidecarSelfWrite(workdir: string, relFile: string, body: string): void {
+    const key = `${workdir}::${toPosix(relFile)}`;
+    this.recentSidecarWrites.set(key, { hash: sha(body), expiresAt: Date.now() + this.selfWriteTtlMs });
+  }
+
+  /**
+   * Run the pipeline for one file right now (serialized with any pending watcher run) and return
+   * the snapshot. If this call is the first to observe a genuine external disk change, it also
+   * publishes the `sync` event so other subscribers never miss it.
+   *
+   * Optional `callerView` carries the caller's immutable `(editorDirty, localDraftText)` inside the
+   * serialized queue so concurrent dirty/clean tabs never cross-contaminate each other's mergedText.
+   */
+  async checkNow(
+    workdir: string,
+    file: string,
+    callerView?: { editorDirty?: boolean; localDraftText?: string; readOnly?: boolean },
+  ): Promise<SyncSnapshot> {
     const entry = this.files.get(this.keyOf(workdir, file));
     if (!entry) throw new Error(`sync: ${file} is not watched`);
-    return this.run(entry, false);
+    // Freeze an immutable copy of callerView for this queued request.
+    const immutableView = callerView
+      ? {
+          editorDirty: callerView.editorDirty === true,
+          localDraftText: callerView.localDraftText,
+          readOnly: callerView.readOnly === true,
+        }
+      : undefined;
+    let snapshot!: SyncSnapshot;
+    const next = (entry.running ?? Promise.resolve()).then(async () => {
+      if (immutableView && !immutableView.readOnly) {
+        this.applyDirtyState(entry, immutableView.editorDirty, immutableView.localDraftText);
+      }
+      snapshot = await this.run(entry, true, immutableView);
+    });
+    entry.running = next.catch(() => {});
+    await next;
+    return snapshot;
   }
 
   /** Reject path: write the human-approved text back, re-baseline, remember the write. */
@@ -262,6 +355,7 @@ export class DocSyncEngine {
     entry.state.editorDirty = false;
     entry.state.localDraftText = undefined;
     entry.state.pendingConflict = undefined;
+    entry.state.lastMerge = undefined;
     entry.state.diskShadowText = finalText;
     entry.state.diskShadowHash = sha(finalText);
     const snap = this.snapshot(entry, finalText, options.remainingChunks <= 0 ? false : true, 0);
@@ -306,6 +400,26 @@ export class DocSyncEngine {
       if (!path.endsWith(".json")) return;
       const rel = toPosix(path.slice(dir.length + 1)).replace(/\.json$/, "");
       if (!rel || rel.startsWith("..") || rel === ".history" || rel.startsWith(".history/")) return;
+      const sidecarKey = `${workdir}::${rel}`;
+      const latest = this.recentSidecarWrites.get(sidecarKey);
+      if (latest) {
+        if (latest.expiresAt <= Date.now()) {
+          this.recentSidecarWrites.delete(sidecarKey);
+        } else {
+          void readFile(path, "utf8")
+            .then((raw) => {
+              const cur = this.recentSidecarWrites.get(sidecarKey);
+              if (cur && cur.expiresAt > Date.now() && cur.hash === sha(raw)) return;
+              if (this.sidecarHandler) this.sidecarHandler(workdir, rel);
+              else this.publishComments(workdir, rel, "sidecar");
+            })
+            .catch(() => {
+              if (this.sidecarHandler) this.sidecarHandler(workdir, rel);
+              else this.publishComments(workdir, rel, "sidecar");
+            });
+          return;
+        }
+      }
       if (this.sidecarHandler) this.sidecarHandler(workdir, rel);
       else this.publishComments(workdir, rel, "sidecar");
     };
@@ -358,7 +472,14 @@ export class DocSyncEngine {
     entry.state.approvedBaselineHash = sha(text);
   }
 
-  private snapshot(entry: WatchedFile, diskText: string, hasExternalDiff: boolean, conflictCount: number, mergedText?: string): SyncSnapshot {
+  private snapshot(
+    entry: WatchedFile,
+    diskText: string,
+    hasExternalDiff: boolean,
+    conflictCount: number,
+    mergedText?: string,
+    editorDirtyOverride?: boolean,
+  ): SyncSnapshot {
     const s = entry.state;
     return {
       workdir: s.workdir,
@@ -368,28 +489,71 @@ export class DocSyncEngine {
       diskText,
       diskHash: sha(diskText),
       hasExternalDiff,
-      editorDirty: s.editorDirty,
+      editorDirty: editorDirtyOverride ?? s.editorDirty,
       hasConflict: conflictCount > 0,
       conflictCount,
       ...(mergedText !== undefined ? { mergedText } : {}),
     };
   }
 
+  /** Compute (or reuse cached) 3-way merge keyed by `(baselineHash, diskHash, draftHash)`. */
+  private computeMergeFor(s: DocumentSyncState, draftText: string, diskText: string, diskHash: string): { mergedText: string; conflictCount: number } {
+    const draftHash = sha(draftText);
+    if (
+      s.lastMerge &&
+      s.lastMerge.baselineHash === s.approvedBaselineHash &&
+      s.lastMerge.diskHash === diskHash &&
+      s.lastMerge.draftHash === draftHash
+    ) {
+      return { mergedText: s.lastMerge.mergedText, conflictCount: s.lastMerge.conflictCount };
+    }
+    const merged = merge3(s.approvedBaselineText, draftText, diskText);
+    s.lastMerge = { baselineHash: s.approvedBaselineHash, diskHash, draftHash, ...merged };
+    return merged;
+  }
+
+  /**
+   * Build caller-specific snapshot keyed on all 3 hashes `(baselineHash, diskHash, draftHash)`.
+   * When `callerView` is supplied, the result is strictly computed from that caller's immutable draft
+   * so concurrent tabs never receive each other's merged text, and modifying a draft to resolve a
+   * conflict immediately clears the old conflict regardless of `readOnly`.
+   */
+  private snapshotForView(
+    entry: WatchedFile,
+    diskText: string,
+    diskHash: string,
+    callerView?: { editorDirty?: boolean; localDraftText?: string; readOnly?: boolean },
+  ): SyncSnapshot {
+    const s = entry.state;
+    const hasExternalDiff = diskHash !== s.approvedBaselineHash;
+    const effectiveDirty = callerView ? callerView.editorDirty === true : s.editorDirty;
+    const effectiveDraft = callerView ? callerView.localDraftText : s.localDraftText;
+    if (hasExternalDiff && effectiveDirty && effectiveDraft !== undefined && effectiveDraft !== s.approvedBaselineText) {
+      const { mergedText, conflictCount } = this.computeMergeFor(s, effectiveDraft, diskText, diskHash);
+      return this.snapshot(entry, diskText, true, conflictCount, mergedText, true);
+    }
+    return this.snapshot(entry, diskText, hasExternalDiff, 0, undefined, effectiveDirty);
+  }
+
   /** Steps 3–6 for one file: read, hash, echo-filter, merge or emit. */
-  private async run(entry: WatchedFile, emit: boolean): Promise<SyncSnapshot> {
+  private async run(
+    entry: WatchedFile,
+    emit: boolean,
+    callerView?: { editorDirty?: boolean; localDraftText?: string; readOnly?: boolean },
+  ): Promise<SyncSnapshot> {
     const s = entry.state;
     const diskText = await this.readWithRetry(s.filePath);
-    if (diskText === undefined) return this.snapshot(entry, s.diskShadowText, s.diskShadowHash !== s.approvedBaselineHash, 0);
+    if (diskText === undefined) return this.snapshotForView(entry, s.diskShadowText, s.diskShadowHash, callerView);
     const diskHash = sha(diskText);
     this.pruneSelfWrites(s);
-    // Step 5 — self-write echo or already-known shadow: adopt silently.
+    // Step 5 — self-write echo or already-known shadow: adopt silently, always computing
+    // the exact 3-way merge result for `(baselineHash, diskHash, callerDraftHash)`.
     if (s.recentSelfWriteHashes.has(diskHash) || diskHash === s.diskShadowHash) {
       s.diskShadowText = diskText;
       s.diskShadowHash = diskHash;
-      if (s.pendingConflict) return { ...s.pendingConflict, editorDirty: s.editorDirty };
-      return this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, 0);
+      return this.snapshotForView(entry, diskText, diskHash, callerView);
     }
-    // Step 6 — external change.
+    // Step 6 — external change (brand-new disk content not yet published).
     const prevShadow = s.diskShadowText;
     if (this.externalChangeHandler && prevShadow !== diskText) {
       await Promise.resolve(this.externalChangeHandler(s.workdir, s.relFile, prevShadow, diskText)).catch(() => {});
@@ -400,17 +564,18 @@ export class DocSyncEngine {
       s.diskShadowText = diskText;
       s.diskShadowHash = diskHash;
       s.pendingConflict = undefined;
-      const snap = this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, 0);
-      if (emit) this.publish({ type: "sync", ...snap });
-      return snap;
+      s.lastMerge = undefined;
+      const hostSnap = this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, 0);
+      if (emit) this.publish({ type: "sync", ...hostSnap });
+      return callerView ? this.snapshotForView(entry, diskText, diskHash, callerView) : hostSnap;
     }
-    const { mergedText, conflictCount } = merge3(s.approvedBaselineText, s.localDraftText, diskText);
+    const { mergedText, conflictCount } = this.computeMergeFor(s, s.localDraftText, diskText, diskHash);
     s.diskShadowText = diskText;
     s.diskShadowHash = diskHash;
-    const snap = this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, conflictCount, mergedText);
-    s.pendingConflict = conflictCount > 0 ? snap : undefined;
-    if (emit) this.publish({ type: "sync", ...snap });
-    return snap;
+    const hostSnap = this.snapshot(entry, diskText, diskHash !== s.approvedBaselineHash, conflictCount, mergedText);
+    s.pendingConflict = conflictCount > 0 ? hostSnap : undefined;
+    if (emit) this.publish({ type: "sync", ...hostSnap });
+    return callerView ? this.snapshotForView(entry, diskText, diskHash, callerView) : hostSnap;
   }
 
   private pruneSelfWrites(s: DocumentSyncState): void {
@@ -429,23 +594,41 @@ export class DocSyncEngine {
     }
   }
 
-  private async watchDirectory(directory: string, root: string): Promise<FSWatcher> {
-    const watcher = chokidar.watch(directory, { ignoreInitial: true, depth: 0 });
-    const onChange = (path: string) => {
-      if (!isInside(root, path)) return;
-      for (const entry of this.files.values()) {
-        if (entry.directory === directory && entry.state.filePath === path) this.schedule(entry);
-      }
-    };
-    watcher.on("change", onChange).on("add", onChange).on("unlink", onChange).on("error", () => {});
-    // The first edit may be an immediate atomic rename after openDoc resolves.
-    // chokidar suppresses initial discovery events; wait for its subscription.
-    await new Promise<void>((resolve, reject) => {
-      const ready = () => { watcher.off("error", failed); resolve(); };
-      const failed = (error: unknown) => { watcher.off("ready", ready); void watcher.close(); reject(error); };
-      watcher.once("ready", ready).once("error", failed);
-    });
-    return watcher;
+  private async acquireDirectoryWatcher(dirKey: string, directory: string, root: string, fileKey: string): Promise<void> {
+    let shared = this.dirWatchers.get(dirKey);
+    if (!shared) {
+      const watcher = chokidar.watch(directory, { ignoreInitial: true, depth: 0 });
+      const onChange = (path: string) => {
+        if (!isInside(root, path)) return;
+        const entry = this.filesByAbs.get(toPosix(resolve(path)));
+        if (entry && entry.dirKey === dirKey) this.schedule(entry);
+      };
+      watcher.on("change", onChange).on("add", onChange).on("unlink", onChange).on("error", () => {});
+      // The first edit may be an immediate atomic rename after openDoc resolves.
+      // chokidar suppresses initial discovery events; wait for its subscription.
+      const ready = new Promise<void>((res, rej) => {
+        const onReady = () => {
+          watcher.off("error", onErr);
+          res();
+        };
+        const onErr = (error: unknown) => {
+          watcher.off("ready", onReady);
+          void watcher.close();
+          if (this.dirWatchers.get(dirKey)?.watcher === watcher) this.dirWatchers.delete(dirKey);
+          rej(error);
+        };
+        watcher.once("ready", onReady).once("error", onErr);
+      });
+      shared = { key: dirKey, watcher, refs: new Set(), ready };
+      this.dirWatchers.set(dirKey, shared);
+    }
+    shared.refs.add(fileKey);
+    await shared.ready;
+  }
+
+  /** Number of active shared directory watchers (exposed for diagnostics/tests). */
+  get activeDirectoryWatcherCount(): number {
+    return this.dirWatchers.size;
   }
 
   private schedule(entry: WatchedFile): void {
@@ -479,11 +662,14 @@ export class DocSyncEngine {
     for (const entry of this.files.values()) {
       entry.timer && clearTimeout(entry.timer);
       entry.maxWaitTimer && clearTimeout(entry.maxWaitTimer);
-      void entry.watcher.close();
     }
     this.files.clear();
+    this.filesByAbs.clear();
+    for (const shared of this.dirWatchers.values()) void shared.watcher.close();
+    this.dirWatchers.clear();
     for (const watcher of this.commentWatchers.values()) void watcher.close();
     this.commentWatchers.clear();
+    this.recentSidecarWrites.clear();
     this.listeners.clear();
   }
 }

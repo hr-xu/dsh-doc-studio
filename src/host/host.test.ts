@@ -391,7 +391,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     await new Promise((r) => setTimeout(r, 350));
     const again = await call("POST", "/api/doc-studio/sync/watch", { file: "sync-a.md", editorDirty: true, localDraftText: "# Sync\n\nOriginal, edited by human.\n" });
     expect(again.json.hasConflict).toBe(true);
-    expect(again.json.mergedText).toContain("Edited by human");
+    expect(again.json.mergedText).toContain("Original, edited by human.");
   });
 
   it("sync/resolve writes the approved text to disk and clears the Diff", async () => {

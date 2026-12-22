@@ -12,7 +12,7 @@
  *    LaTeX comment lines.
  */
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from "@codemirror/view";
-import { RangeSetBuilder, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
+import { RangeSetBuilder, StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type Text } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import katex from "katex";
 
@@ -115,12 +115,46 @@ export function excludedRanges(doc: string, from: number, to: number, kind: "md"
   }
   if (fence !== null) out.push([fenceStart, to]);
   if (verbEnv !== null) out.push([verbStart, to]);
-  return out;
+  return normalizeRanges(out);
 }
 
-function inside(ranges: Array<[number, number]>, pos: number): boolean {
-  for (const [a, b] of ranges) if (pos >= a && pos < b) return true;
-  return false;
+/** Sort ranges by start offset and merge overlapping/adjacent intervals so cursor & binary search are exact. */
+function normalizeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
+  if (ranges.length <= 1) return ranges;
+  let sorted = true;
+  for (let i = 1; i < ranges.length; i++) {
+    if (ranges[i]![0] < ranges[i - 1]![1]) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) return ranges;
+  const copy = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [copy[0]!];
+  for (let i = 1; i < copy.length; i++) {
+    const [a, b] = copy[i]!;
+    const last = merged[merged.length - 1]!;
+    if (a <= last[1]) {
+      if (b > last[1]) last[1] = b;
+    } else {
+      merged.push([a, b]);
+    }
+  }
+  return merged;
+}
+
+/** Binary search on sorted excluded ranges: returns the range end if `pos` is inside, else -1. */
+function excludedEndAt(ranges: Array<[number, number]>, pos: number): number {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const [a, b] = ranges[mid]!;
+    if (pos < a) hi = mid - 1;
+    else if (pos >= b) lo = mid + 1;
+    else return b;
+  }
+  return -1;
 }
 
 /**
@@ -180,16 +214,19 @@ export function scanMath(
 ): MathSpan[] {
   const start = lineStartAt(doc, from);
   const end = Math.min(lineEndAt(doc, to), doc.length);
-  const excluded = precomputedExcluded ?? excludedRanges(doc, start, end, kind);
+  const excluded = precomputedExcluded ? normalizeRanges(precomputedExcluded) : excludedRanges(doc, start, end, kind);
   const spans: MathSpan[] = [];
   let i = start;
+  let exIdx = 0;
   while (i < end) {
+    // Advance monotonic cursor over sorted excluded ranges (amortized O(1)); skip entire range in one jump.
+    while (exIdx < excluded.length && excluded[exIdx]![1] <= i) exIdx++;
+    if (exIdx < excluded.length && i >= excluded[exIdx]![0]) {
+      i = excluded[exIdx]![1];
+      continue;
+    }
     const ch = doc.charCodeAt(i);
     if (ch === 92 /* \ */) {
-      if (inside(excluded, i)) {
-        i++;
-        continue;
-      }
       const next = doc[i + 1];
       if (next === "(") {
         const lineEnd = Math.min(lineEndAt(doc, i), end);
@@ -227,10 +264,6 @@ export function scanMath(
       continue;
     }
     if (ch === 36 /* $ */) {
-      if (inside(excluded, i)) {
-        i++;
-        continue;
-      }
       if (doc.charCodeAt(i + 1) === 36) {
         const close = findBlockClose(doc, i + 2, "$$", end);
         if (close !== -1) {
@@ -258,7 +291,7 @@ export function scanMath(
       let j = i + 1;
       let close = -1;
       while (j < lineEnd) {
-        if (inside(excluded, j)) break;
+        if (excludedEndAt(excluded, j) !== -1) break;
         if (doc.charCodeAt(j) === 92) {
           j += 2;
           continue;
@@ -402,6 +435,12 @@ export class MathWidget extends WidgetType {
   }
 }
 
+const TEX_DISPLAY_ENV_RE =
+  /\\begin\{(?:equation|align|alignat|gather|flalign|multline|displaymath|math|eqnarray|IEEEeqnarray)\*?\}/;
+const TEX_MACRO_TOUCH_RE = /\\(?:re)?newcommand|\\DeclareMathOperator/;
+const MD_DISPLAY_TRIGGER_RE = /\$\$|```|~~~/;
+const TEX_DISPLAY_TRIGGER_RE = /\$\$|\\\[|\\\]|\\begin\{|\\end\{|%/;
+
 /** Check quickly whether a document could contain any display-math delimiters without materializing `doc.toString()`. */
 function mayContainDisplayMath(doc: Text, kind: "md" | "tex"): boolean {
   const iter = doc.iter();
@@ -409,24 +448,62 @@ function mayContainDisplayMath(doc: Text, kind: "md" | "tex"): boolean {
   while (!iter.done) {
     const chunk = tail + iter.value;
     if (chunk.includes("$$")) return true;
-    if (kind === "tex" && (chunk.includes("\\[") || chunk.includes("\\begin{"))) return true;
-    tail = chunk.slice(-8);
+    if (kind === "tex" && (chunk.includes("\\[") || TEX_DISPLAY_ENV_RE.test(chunk))) return true;
+    tail = chunk.slice(-32);
     iter.next();
   }
   return false;
+}
+
+/** True when any changed line (before or after the transaction) matches `re`. */
+function changedLinesMatch(oldDoc: Text, newDoc: Text, changes: ChangeDesc, re: RegExp): boolean {
+  let matched = false;
+  changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+    if (matched) return;
+    const oldStart = oldDoc.lineAt(Math.min(fromA, oldDoc.length)).from;
+    const oldEnd = oldDoc.lineAt(Math.min(toA, oldDoc.length)).to;
+    if (re.test(oldDoc.sliceString(oldStart, oldEnd))) {
+      matched = true;
+      return;
+    }
+    const newStart = newDoc.lineAt(Math.min(fromB, newDoc.length)).from;
+    const newEnd = newDoc.lineAt(Math.min(toB, newDoc.length)).to;
+    if (re.test(newDoc.sliceString(newStart, newEnd))) {
+      matched = true;
+    }
+  });
+  return matched;
+}
+
+/** True when any changed range overlaps an existing display-math decoration. */
+function changesTouchDecorations(decos: DecorationSet, changes: ChangeDesc): boolean {
+  if (decos.size === 0) return false;
+  let hit = false;
+  changes.iterChangedRanges((fromA, toA) => {
+    if (hit) return;
+    decos.between(Math.max(0, fromA - 1), toA + 1, () => {
+      hit = true;
+      return false;
+    });
+  });
+  return hit;
 }
 
 /**
  * Block (display) math decorations across the document (`StateField` only, since
  * CodeMirror requires block widgets to come from a `StateField`).
  */
-export function buildDisplayMathDecorations(state: EditorState, kind: "md" | "tex"): { decos: DecorationSet; hasUnfolded: boolean } {
+export function buildDisplayMathDecorations(
+  state: EditorState,
+  kind: "md" | "tex",
+  cachedMacros?: Record<string, string>,
+): { decos: DecorationSet; hasUnfolded: boolean; macros?: Record<string, string> } {
   const doc = state.doc;
-  if (!mayContainDisplayMath(doc, kind)) return { decos: Decoration.none, hasUnfolded: false };
+  if (!mayContainDisplayMath(doc, kind)) return { decos: Decoration.none, hasUnfolded: false, macros: cachedMacros };
   const sel = state.selection.main;
   const builder = new RangeSetBuilder<Decoration>();
   const text = doc.toString();
-  const macros = kind === "tex" ? extractTexMacros(text) : undefined;
+  const macros = kind === "tex" ? (cachedMacros ?? extractTexMacros(text)) : undefined;
   let hasUnfolded = false;
   for (const span of scanMath(text, 0, doc.length, kind)) {
     if (!span.display) continue;
@@ -440,7 +517,7 @@ export function buildDisplayMathDecorations(state: EditorState, kind: "md" | "te
     const widget = new MathWidget(span.tex, true, macros);
     builder.add(span.from, span.to, Decoration.replace({ widget, block: true }));
   }
-  return { decos: builder.finish(), hasUnfolded };
+  return { decos: builder.finish(), hasUnfolded, macros };
 }
 
 /**
@@ -517,17 +594,67 @@ function selectionTouchesAny(decos: DecorationSet, from: number, to: number): bo
  *    or a selection move does not enter/leave any display block;
  *  - Inline math uses a ViewPlugin restricted to `view.visibleRanges` for O(viewport) typing.
  */
+const flushMathComposeEffect = StateEffect.define<null>();
+
 export function mathPreview(options: MathPreviewOptions): Extension {
   const kind = options.kind;
-  const displayField = StateField.define<{ decos: DecorationSet; hasUnfolded: boolean }>({
-    create: (state) => buildDisplayMathDecorations(state, kind),
+  const triggerRe = kind === "tex" ? TEX_DISPLAY_TRIGGER_RE : MD_DISPLAY_TRIGGER_RE;
+  const displayField = StateField.define<{ decos: DecorationSet; hasUnfolded: boolean; macros?: Record<string, string>; composeDirty: boolean }>({
+    create: (state) => {
+      const macros = kind === "tex" ? extractTexMacros(state.doc.toString()) : undefined;
+      return { ...buildDisplayMathDecorations(state, kind, macros), composeDirty: false };
+    },
     update(value, tr) {
-      if (tr.docChanged) return buildDisplayMathDecorations(tr.state, kind);
+      const flushCompose = tr.effects.some((e) => e.is(flushMathComposeEffect));
+      if (flushCompose) {
+        const macros = kind === "tex" ? extractTexMacros(tr.state.doc.toString()) : undefined;
+        return { ...buildDisplayMathDecorations(tr.state, kind, macros), composeDirty: false };
+      }
+      if (tr.docChanged) {
+        // `isUserEvent("input.type.compose")` matches both `input.type.compose` and `input.type.compose.start`.
+        const isCompose = tr.isUserEvent("input.type.compose");
+        if (isCompose) {
+          return {
+            decos: value.decos.map(tr.changes),
+            hasUnfolded: value.hasUnfolded,
+            macros: value.macros,
+            composeDirty: true,
+          };
+        }
+        // If previous edits were deferred during IME composition, force a full rebuild now so
+        // macro definitions and display delimiters are guaranteed 100% consistent.
+        if (value.composeDirty) {
+          const macros = kind === "tex" ? extractTexMacros(tr.state.doc.toString()) : undefined;
+          return { ...buildDisplayMathDecorations(tr.state, kind, macros), composeDirty: false };
+        }
+        const macrosChanged =
+          kind === "tex" && changedLinesMatch(tr.startState.doc, tr.state.doc, tr.changes, TEX_MACRO_TOUCH_RE);
+        const nextMacros = macrosChanged ? extractTexMacros(tr.state.doc.toString()) : value.macros;
+        // Fast path: plain prose edits that do not touch display-math delimiters, existing display
+        // widgets, or macro definitions map positions in O(changed).
+        if (
+          !macrosChanged &&
+          !value.hasUnfolded &&
+          !changesTouchDecorations(value.decos, tr.changes) &&
+          !changedLinesMatch(tr.startState.doc, tr.state.doc, tr.changes, triggerRe)
+        ) {
+          const mapped = value.decos.map(tr.changes);
+          const sel = tr.state.selection.main;
+          if (!selectionTouchesAny(mapped, sel.from, sel.to)) {
+            return { decos: mapped, hasUnfolded: value.hasUnfolded, macros: nextMacros, composeDirty: false };
+          }
+        }
+        return { ...buildDisplayMathDecorations(tr.state, kind, nextMacros), composeDirty: false };
+      }
       if (tr.selection) {
+        if (value.composeDirty) {
+          const macros = kind === "tex" ? extractTexMacros(tr.state.doc.toString()) : undefined;
+          return { ...buildDisplayMathDecorations(tr.state, kind, macros), composeDirty: false };
+        }
         if (!value.hasUnfolded && value.decos.size === 0) return value;
         const sel = tr.state.selection.main;
         if (!value.hasUnfolded && !selectionTouchesAny(value.decos, sel.from, sel.to)) return value;
-        return buildDisplayMathDecorations(tr.state, kind);
+        return { ...buildDisplayMathDecorations(tr.state, kind, value.macros), composeDirty: false };
       }
       return value;
     },
@@ -536,23 +663,44 @@ export function mathPreview(options: MathPreviewOptions): Extension {
   const inlinePlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
-      macros: Record<string, string> | undefined;
+      private wasComposing = false;
+      private flushScheduled = false;
       constructor(view: EditorView) {
-        this.macros = kind === "tex" ? extractTexMacros(view.state.doc.toString()) : undefined;
-        this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges, this.macros);
+        const macros = view.state.field(displayField).macros;
+        this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges, macros);
       }
       update(update: ViewUpdate) {
-        if (update.docChanged && kind === "tex") {
-          this.macros = extractTexMacros(update.state.doc.toString());
+        const composing = update.view.composing;
+        if (composing) {
+          this.wasComposing = true;
+          if (update.docChanged) this.decorations = this.decorations.map(update.changes);
+          return;
         }
+        const compositionEnded = this.wasComposing;
+        this.wasComposing = false;
+        const field = update.state.field(displayField);
+        if (compositionEnded && field.composeDirty && !this.flushScheduled) {
+          this.flushScheduled = true;
+          const view = update.view;
+          queueMicrotask(() => {
+            this.flushScheduled = false;
+            if (!view.composing && view.state.field(displayField, false)?.composeDirty) {
+              view.dispatch({ effects: flushMathComposeEffect.of(null) });
+            }
+          });
+        }
+        const prevMacros = update.startState.field(displayField).macros;
+        const nextMacros = field.macros;
         if (
+          compositionEnded ||
+          prevMacros !== nextMacros ||
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
           update.geometryChanged ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges, this.macros);
+          this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges, nextMacros);
         }
       }
     },

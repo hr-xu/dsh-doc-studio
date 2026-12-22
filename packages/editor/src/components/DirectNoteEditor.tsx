@@ -9,7 +9,7 @@
  * right away, ⌘. reverts unsaved edits (or closes when clean), and Escape is
  * reserved 100% for Chinese IME.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { CommentDraftController } from "../comment-draft.js";
 import type { CommentMessage, CommentThread } from "../types.js";
 
@@ -52,6 +52,7 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
   const baseBodyRef = useRef(initialBody);
   const pendingRef = useRef<{ threadId: string; messageId: string; body: string } | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const prevBase = baseBodyRef.current;
@@ -67,6 +68,9 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
   useEffect(() => {
     return () => {
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+      if (resizeRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(resizeRafRef.current);
+      }
       if (skipFlushRef?.current || composingRef.current) return;
       const pending = pendingRef.current;
       if (pending) {
@@ -94,14 +98,27 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
+    const nextHeight = Math.min(220, Math.max(44, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
   };
 
-  // Auto-size height up to 220px so short notes stay compact and long notes scroll inside.
-  // Skip synchronous layout reflow during active IME composition so Chinese pinyin stays smooth.
-  useLayoutEffect(() => {
+  const scheduleResize = () => {
     if (composingRef.current) return;
-    resizeTextarea();
+    if (typeof requestAnimationFrame !== "function") {
+      resizeTextarea();
+      return;
+    }
+    if (resizeRafRef.current !== null) cancelAnimationFrame(resizeRafRef.current);
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      if (!composingRef.current) resizeTextarea();
+    });
+  };
+
+  // Auto-size height up to 220px via a single rAF so Chinese IME commit paints immediately
+  // without forcing synchronous double layout reflows in `compositionend` + `useLayoutEffect`.
+  useEffect(() => {
+    scheduleResize();
   }, [value]);
 
   const flashSaved = () => {
@@ -157,7 +174,8 @@ export function DirectNoteEditor(props: DirectNoteEditorProps) {
         onCompositionEnd={(e) => {
           composingRef.current = false;
           setValue(e.currentTarget.value);
-          resizeTextarea();
+          // Even when the final committed string equals the previous React state, ensure height updates once via rAF.
+          scheduleResize();
         }}
         onChange={(e) => {
           setValue(e.target.value);

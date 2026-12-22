@@ -20,7 +20,7 @@ import { buildPointer } from "../pointer.js";
 import { loadInlineModelPreference, observeSharedModel, updateSharedModel, type InlineModelPreference } from "../inline-model-preference.js";
 import type { InlineModelsResult } from "../types.js";
 import { applyReview, buildReview, reviewMarkdown, type ReviewUnit } from "../review-model.js";
-import type { ResolveProgress } from "../extensions/merge-diff.js";
+import { ExternalSyncAnnotation, type ResolveProgress } from "../extensions/merge-diff.js";
 import type {
   TextQuoteAnchor,
   ResolvedRange,
@@ -181,6 +181,7 @@ const CMDK_IDLE: CmdKState = { sessionId: 0, open: false, from: 0, to: 0, mode: 
 interface ConflictInfo {
   count: number;
   diskText: string;
+  diskHash?: string;
   baselineText: string;
   mergedText?: string;
 }
@@ -291,7 +292,32 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const baselineHashRef = useRef("");
   baselineHashRef.current = baselineHash;
   const finishingRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Foreground / background visibility lifecycle for DSH `keepMounted: true` tabs.
+  // Defaults to `true` so headless / jsdom test environments without layout stay active.
+  const [paneVisible, setPaneVisible] = useState(true);
+  const paneVisibleRef = useRef(true);
+  paneVisibleRef.current = paneVisible;
+  const pendingBgSyncRef = useRef<SyncState | null>(null);
+  const pendingBgSyncFetchRef = useRef(false);
+  const pendingBgCommentsRef = useRef<Extract<StudioEvent, { type: "comments" }> | null>(null);
+  const pendingBgTexStaleRef = useRef(false);
+  const pendingBgTexAnnotationsRef = useRef(false);
+  const lastPushedCommentsRef = useRef<{ list: CommentThread[]; activeId: string | null; aiHandledOpen: boolean } | null>(null);
+  /** Exact diskHash currently being reviewed in MergeDiff (sent as `expectedHash` on resolveSync). */
+  const reviewDiskHashRef = useRef<string>("");
+  /** Single-flight version-guarded sync fetch state (prevents out-of-order overwrites or lost typing). */
+  const syncInFlightRef = useRef(false);
+  const syncQueuedRef = useRef(false);
+  const syncQueuedPersistDirtyRef = useRef(false);
+  const syncReqSeqRef = useRef(0);
+  const syncTargetSeqRef = useRef(0);
+  const syncAppliedSeqRef = useRef(0);
+  const syncRetryCountRef = useRef(0);
+  const syncRetryTimerRef = useRef(0);
+  const commentsAppliedSeqRef = useRef(0);
+  const reconcileSyncRef = useRef<(opts?: { persistDirty?: boolean }) => Promise<SyncState | null>>(async () => null);
   const draftCtl = useRef<CommentDraftController | null>(null);
   const draftComposingRef = useRef(false);
   const cmdkSessionIdRef = useRef(0);
@@ -449,6 +475,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           annotations: Transaction.userEvent.of("input.playground"),
         });
         suppressDirty.current = false;
+        editRevisionRef.current += 1;
         setDirty(true);
         dirtyRef.current = true;
         reanchor();
@@ -474,15 +501,28 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const replaceDoc = useCallback((text: string, options?: { preserveScroll?: boolean }) => {
     const view = editor.current?.view;
     if (!view) return;
-    if (view.state.doc.toString() === text) return;
+    const currentText = view.state.doc.toString();
+    if (currentText === text) return;
     const preserve = options?.preserveScroll !== false;
     const prevScroll = preserve ? view.scrollDOM.scrollTop : 0;
     const prevSel = preserve ? view.state.selection.main : null;
     const nextAnchor = prevSel ? Math.min(prevSel.anchor, text.length) : 0;
     const nextHead = prevSel ? Math.min(prevSel.head, text.length) : 0;
+    // Compute minimal common-prefix/common-suffix slice so incremental updates avoid
+    // invalidating the entire syntax tree and every decoration on small external edits.
+    let prefix = 0;
+    const minLen = Math.min(currentText.length, text.length);
+    while (prefix < minLen && currentText.charCodeAt(prefix) === text.charCodeAt(prefix)) prefix++;
+    let oldEnd = currentText.length;
+    let newEnd = text.length;
+    while (oldEnd > prefix && newEnd > prefix && currentText.charCodeAt(oldEnd - 1) === text.charCodeAt(newEnd - 1)) {
+      oldEnd--;
+      newEnd--;
+    }
     suppressDirty.current = true;
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: text },
+      changes: { from: prefix, to: oldEnd, insert: text.slice(prefix, newEnd) },
+      annotations: ExternalSyncAnnotation.of(true),
       ...(preserve ? { selection: { anchor: nextAnchor, head: nextHead } } : {}),
     });
     suppressDirty.current = false;
@@ -497,6 +537,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const pushEntries = useCallback((list: CommentThread[]) => {
     const view = editor.current?.view;
     if (!view) return;
+    const prev = lastPushedCommentsRef.current;
+    if (prev && prev.list === list && prev.activeId === activeIdRef.current && prev.aiHandledOpen === aiHandledOpenRef.current) {
+      return;
+    }
+    lastPushedCommentsRef.current = { list, activeId: activeIdRef.current, aiHandledOpen: aiHandledOpenRef.current };
     const entries: CommentEntry[] = visibleEditorThreads(list, {
       activeId: activeIdRef.current,
       showAiHandled: aiHandledOpenRef.current,
@@ -615,7 +660,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   /** Enter review mode: doc := diskText, baseline := baselineText. */
   const enterReview = useCallback(
-    (baselineText: string, diskText: string) => {
+    (baselineText: string, diskText: string, diskHash?: string) => {
       const merge = editor.current?.mergeDiff;
       if (!merge) return;
       replaceDoc(diskText);
@@ -624,6 +669,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         prevModeBeforeReview.current = "read";
         setModeTracked("live");
       }
+      reviewDiskHashRef.current = diskHash ?? "";
       merge.enter(baselineText);
       setReview({ remaining: merge.remaining });
     },
@@ -644,13 +690,38 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return true;
       }
       if (state.hasConflict) {
-        // Never overwrite what the human is typing; show the banner.
-        setConflict({ count: state.conflictCount ?? 1, diskText: state.diskText, baselineText: state.baselineText, mergedText: state.mergedText });
+        // Never overwrite what the human is typing; show the banner with exact diskHash for safe resolution.
+        setConflict({
+          count: state.conflictCount ?? 1,
+          diskText: state.diskText,
+          diskHash: state.diskHash,
+          baselineText: state.baselineText,
+          mergedText: state.mergedText,
+        });
         return true;
       }
       setConflict(null);
       if (!state.hasExternalDiff) {
+        // #W7 P0-01: Another tab saved and advanced Host's shared baseline while THIS tab still
+        // has unsaved local edits. NEVER silently inherit the new baselineHash (which would let
+        // a subsequent save pass 409 and clobber the other tab's saved text)!
+        if (dirtyRef.current && baselineHashRef.current && state.baselineHash !== baselineHashRef.current) {
+          if (getDoc() === state.diskText) {
+            setDirty(false);
+            dirtyRef.current = false;
+            setBaselineHash(state.baselineHash);
+          } else {
+            setConflict({
+              count: 1,
+              diskText: state.diskText,
+              diskHash: state.diskHash,
+              baselineText: getDoc(),
+            });
+          }
+          return true;
+        }
         if (merge.isActive && merge.currentMode === "external") merge.exit();
+        reviewDiskHashRef.current = "";
         setReview(null);
         // the disk went back to the baseline (or another decision was made elsewhere): drop an external review
         if (reviewSourceRef.current === "external") setReviewState(null);
@@ -667,6 +738,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         const units = buildReview(state.baselineText, state.diskText);
         replaceDoc(state.diskText);
         reanchor();
+        reviewDiskHashRef.current = state.diskHash;
         setReview(null);
         if (units.length > 0) setReviewState({ original: state.baselineText, candidate: state.diskText, units, accepted: new Set(), rejected: new Set(), source: "external", baseHash: state.diskHash });
         setBaselineHash(state.baselineHash);
@@ -676,14 +748,20 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         // clean 3-way merge: load merged text and review against the baseline
         replaceDoc(state.mergedText);
         reanchor();
+        reviewDiskHashRef.current = state.diskHash;
         if (!merge.isActive) merge.enter(state.baselineText);
         else merge.setOriginal(state.baselineText);
         setReview({ remaining: merge.remaining });
         return true;
       }
+      // #W7 P1-01: User undid edits back to exact baseline while `dirtyRef` stayed true -> normalize clean & enter review.
+      if (dirtyRef.current && state.mergedText === undefined && getDoc() === state.baselineText) {
+        setDirty(false);
+        dirtyRef.current = false;
+      }
       // clean editor: show the disk text against the approved baseline
       if (!dirtyRef.current) {
-        enterReview(state.baselineText, state.diskText);
+        enterReview(state.baselineText, state.diskText, state.diskHash);
         setBaselineHash(state.baselineHash);
         if (historyOpenRef.current) void loadHistoryRef.current();
         return true;
@@ -720,6 +798,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         draftCtl.current?.cancel();
         draftTargetFileRef.current = null;
         pendingSyncAfterHistoryRef.current = false;
+        reviewDiskHashRef.current = "";
+        syncInFlightRef.current = false;
+        syncQueuedRef.current = false;
+        syncQueuedPersistDirtyRef.current = false;
+        syncReqSeqRef.current += 1;
+        syncTargetSeqRef.current = 0;
+        syncAppliedSeqRef.current = 0;
+        syncRetryCountRef.current = 0;
+        window.clearTimeout(syncRetryTimerRef.current);
+        commentsAppliedSeqRef.current = 0;
         setFile(path);
         fileRef.current = path;
         setDocMeta({ absPath: payload.absPath, fileUrl: payload.fileUrl });
@@ -750,7 +838,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         applyThreads(payload.threads, initialDoc, payload.marks ?? []);
         setMarkPop(null);
         setRelinkId(null);
-        const state = await adapter.watchSync({ workdir, file: path, editorDirty: false });
+        const state = await adapter.watchSync({ workdir, file: path, editorDirty: false, readOnly: true });
         if (openSeqRef.current !== seq) return false;
         applySync(state);
         // Honor pending SyncTeX / error line jump queued before switching `.tex` subfiles
@@ -829,11 +917,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
             setTexPdfStale(true);
           }
           // Highlights already track edits incrementally via CM6 `changes.mapPos`; defer full
-          // `doc.toString()` + host sync until typing pauses instead of re-anchoring every keystroke.
+          // `doc.toString()` + host sync until typing pauses, routed through the unified guarded reconciler.
           window.clearTimeout(dirtySyncTimer.current);
           dirtySyncTimer.current = window.setTimeout(() => {
-            const path = fileRef.current;
-            if (path) void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() });
+            if (!fileRef.current || !dirtyRef.current) return;
+            void reconcileSyncRef.current({ persistDirty: true });
           }, DIRTY_SYNC_DEBOUNCE);
         },
         onStartDraft: (anchor: TextQuoteAnchor, range: ResolvedRange) => {
@@ -1002,6 +1090,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     };
     measureEditor.current = schedule;
     scroll.addEventListener("scroll", schedule, { passive: true });
+    const onEditorCompositionEnd = () => {
+      if (pendingBgSyncFetchRef.current && paneVisibleRef.current) {
+        void reconcileSyncRef.current();
+      }
+    };
+    instance.view.contentDOM.addEventListener("compositionend", onEditorCompositionEnd);
     const ro = new ResizeObserver(() => {
       if (scroll.clientHeight) setViewportHeight(scroll.clientHeight);
       schedule();
@@ -1017,42 +1111,337 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     return () => {
       measureEditor.current = () => {};
       scroll.removeEventListener("scroll", schedule);
+      instance.view.contentDOM.removeEventListener("compositionend", onEditorCompositionEnd);
       ro.disconnect();
       bodyObserver.disconnect();
       draftCtl.current?.cancel();
       draftCtl.current = null;
       window.clearTimeout(dirtySyncTimer.current);
+      window.clearTimeout(syncRetryTimerRef.current);
       instance.destroy();
       editor.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adapter, workdir]);
 
-  // Live events (6s-rotating SSE): sync + comments.
+  // Track whether this keepMounted tab pane is currently visible in the foreground.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof window === "undefined") return;
+    let intersecting = true;
+    let sawLayoutSize = false;
+    let zeroSized = false;
+    const recompute = () => {
+      const docHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      const styleHidden = typeof window !== "undefined" && window.getComputedStyle(el).visibility === "hidden";
+      const hiddenByLayout = styleHidden || (!intersecting && (el.offsetParent === null || zeroSized)) || (sawLayoutSize && zeroSized);
+      const next = !docHidden && !hiddenByLayout;
+      if (paneVisibleRef.current !== next) {
+        paneVisibleRef.current = next;
+        setPaneVisible(next);
+      }
+    };
+    const onVisibility = () => recompute();
+    document.addEventListener("visibilitychange", onVisibility);
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          if (!entry) return;
+          const rect = entry.boundingClientRect;
+          if (rect.width > 0 || rect.height > 0) sawLayoutSize = true;
+          zeroSized = rect.width === 0 && rect.height === 0;
+          intersecting = entry.isIntersecting;
+          recompute();
+        },
+        { threshold: 0 },
+      );
+      io.observe(el);
+    }
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const { width, height } = entry.contentRect;
+        if (width > 0 || height > 0) sawLayoutSize = true;
+        zeroSized = width === 0 && height === 0;
+        recompute();
+      });
+      ro.observe(el);
+    }
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      io?.disconnect();
+      ro?.disconnect();
+    };
+  }, []);
+
+  const flushQueuedComments = useCallback(
+    (path: string) => {
+      const queuedComments = pendingBgCommentsRef.current;
+      if (queuedComments && queuedComments.file === path) {
+        pendingBgCommentsRef.current = null;
+        if (queuedComments.seq === 0 || queuedComments.seq > commentsAppliedSeqRef.current) {
+          if (queuedComments.seq > 0) commentsAppliedSeqRef.current = queuedComments.seq;
+          applyThreads(queuedComments.threads, getDoc(), queuedComments.marks);
+          setStorage(queuedComments.storageMode);
+        }
+      }
+    },
+    [applyThreads],
+  );
+
+  // Single-flight, version-guarded sync reconciliation for compact SSE notifications, dirty pauses,
+  // 409 recovery, and foreground recovery.
+  // - Never overwrites newer typing (`editRevisionRef`).
+  // - Invalidates any in-flight older fetch when a newer sync event arrives (`syncReqSeqRef`).
+  // - Checks `applySync(snap)` return value before clearing pending state.
+  // - Uses bounded backoff retry when a foreground fetch fails transiently.
+  const reconcileSync = useCallback(
+    async (opts?: { persistDirty?: boolean }): Promise<SyncState | null> => {
+      const path = fileRef.current;
+      if (!path) return null;
+      const persistDirty = opts?.persistDirty === true;
+      if (!paneVisibleRef.current) {
+        pendingBgSyncFetchRef.current = true;
+        return null;
+      }
+      if (syncInFlightRef.current) {
+        // Supersede the in-flight request so its stale response cannot apply before the newer version.
+        syncReqSeqRef.current += 1;
+        syncQueuedRef.current = true;
+        if (persistDirty) syncQueuedPersistDirtyRef.current = true;
+        return null;
+      }
+      window.clearTimeout(syncRetryTimerRef.current);
+      syncInFlightRef.current = true;
+      const openSeq = openSeqRef.current;
+      const startEditRev = editRevisionRef.current;
+      const targetSeqAtStart = syncTargetSeqRef.current;
+      const reqSeq = ++syncReqSeqRef.current;
+      const wasDirty = dirtyRef.current;
+      const draftText = wasDirty ? getDoc() : undefined;
+      let resultSnap: SyncState | null = null;
+      try {
+        const snap = await adapter.watchSync({
+          workdir,
+          file: path,
+          editorDirty: wasDirty,
+          ...(draftText !== undefined ? { localDraftText: draftText } : {}),
+          ...(persistDirty && wasDirty ? {} : { readOnly: true }),
+        });
+        if (
+          openSeqRef.current !== openSeq ||
+          fileRef.current !== path ||
+          syncReqSeqRef.current !== reqSeq ||
+          targetSeqAtStart < syncTargetSeqRef.current
+        ) {
+          return null;
+        }
+        if (!paneVisibleRef.current) {
+          pendingBgSyncFetchRef.current = true;
+          return null;
+        }
+        if (editRevisionRef.current !== startEditRev) {
+          // User continued typing during fetch: never replace newer typing with a stale merge; queue a fresh run.
+          syncQueuedRef.current = true;
+          if (persistDirty) syncQueuedPersistDirtyRef.current = true;
+          return null;
+        }
+        if (editor.current?.view.composing) {
+          pendingBgSyncFetchRef.current = true;
+          return null;
+        }
+        resultSnap = snap;
+        const applied = applySync(snap);
+        if (applied || (!snap.hasExternalDiff && !snap.hasConflict)) {
+          syncRetryCountRef.current = 0;
+          syncAppliedSeqRef.current = Math.max(syncAppliedSeqRef.current, targetSeqAtStart);
+          if (syncTargetSeqRef.current <= syncAppliedSeqRef.current) {
+            pendingBgSyncFetchRef.current = false;
+            pendingBgSyncRef.current = null;
+          }
+          // Apply any queued comments ONLY after sync actually succeeded (never against stale doc).
+          flushQueuedComments(path);
+        } else {
+          pendingBgSyncFetchRef.current = true;
+        }
+        return resultSnap;
+      } catch {
+        if (openSeqRef.current === openSeq && fileRef.current === path) {
+          pendingBgSyncFetchRef.current = true;
+          if (paneVisibleRef.current && syncRetryCountRef.current < 3) {
+            const delayMs = 1000 * 2 ** syncRetryCountRef.current;
+            syncRetryCountRef.current += 1;
+            window.clearTimeout(syncRetryTimerRef.current);
+            syncRetryTimerRef.current = window.setTimeout(() => {
+              if (openSeqRef.current === openSeq && fileRef.current === path && paneVisibleRef.current && pendingBgSyncFetchRef.current) {
+                void reconcileSyncRef.current({ persistDirty });
+              }
+            }, delayMs);
+          }
+        }
+        return null;
+      } finally {
+        syncInFlightRef.current = false;
+        if (syncQueuedRef.current && paneVisibleRef.current && fileRef.current === path && openSeqRef.current === openSeq) {
+          const nextPersist = syncQueuedPersistDirtyRef.current;
+          syncQueuedRef.current = false;
+          syncQueuedPersistDirtyRef.current = false;
+          void reconcileSyncRef.current({ persistDirty: nextPersist });
+        } else if (
+          paneVisibleRef.current &&
+          fileRef.current === path &&
+          openSeqRef.current === openSeq &&
+          !pendingBgSyncFetchRef.current &&
+          syncTargetSeqRef.current <= syncAppliedSeqRef.current
+        ) {
+          flushQueuedComments(path);
+        }
+      }
+    },
+    [adapter, workdir, applySync, flushQueuedComments],
+  );
+  reconcileSyncRef.current = reconcileSync;
+
+  // Reconcile any deferred background events once when this tab returns to the foreground.
+  useEffect(() => {
+    if (!paneVisible) return;
+    const path = fileRef.current;
+    const pendingSync = pendingBgSyncRef.current;
+    const needsSyncFetch = pendingBgSyncFetchRef.current;
+    const needsTexStale = pendingBgTexStaleRef.current;
+    const needsTexAnn = pendingBgTexAnnotationsRef.current;
+
+    if (needsTexStale) {
+      pendingBgTexStaleRef.current = false;
+      setTexPdfStale(true);
+    }
+    if (needsSyncFetch && path) {
+      // Keep `pendingBgSyncFetchRef` & `pendingBgCommentsRef` until `reconcileSync` applies cleanly!
+      syncRetryCountRef.current = 0;
+      void reconcileSync();
+    } else {
+      if (pendingSync && pendingSync.file === path) {
+        pendingBgSyncRef.current = null;
+        applySync(pendingSync);
+      }
+      if (path) flushQueuedComments(path);
+    }
+    if (needsTexAnn && path && fileKind(path) === "tex") {
+      pendingBgTexAnnotationsRef.current = false;
+      void refreshTexAnnotationsRef.current();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneVisible, reconcileSync, applySync, applyThreads]);
+
+  // Clear pending background work whenever switching to a different file.
+  useEffect(() => {
+    pendingBgSyncRef.current = null;
+    pendingBgSyncFetchRef.current = false;
+    pendingBgCommentsRef.current = null;
+    pendingBgTexStaleRef.current = false;
+    pendingBgTexAnnotationsRef.current = false;
+  }, [file]);
+
+  // Live events (shared 6s-rotating SSE hub): sync + comments.
   useEffect(() => {
     const ac = new AbortController();
     eventsAbort.current = ac;
+    const isRelevantTexFile = (targetFile: string) =>
+      fileRef.current !== null &&
+      fileKind(fileRef.current) === "tex" &&
+      (targetFile === fileRef.current || Boolean(texProjectRef.current?.projectFiles.includes(targetFile)));
+
     const unsubscribe = adapter.subscribeEvents(
       workdir,
       (event: StudioEvent) => {
         if (event.type === "rotate") return;
         if (event.type === "sync") {
-          applySync(event.state);
-          if (
-            event.state.file &&
-            fileKind(event.state.file) === "tex" &&
-            fileRef.current &&
-            fileKind(fileRef.current) === "tex" &&
-            (event.state.file === fileRef.current || texProjectRef.current?.projectFiles.includes(event.state.file))
-          ) {
-            setTexPdfStale(true);
+          const isCurrentFile = event.state.file === fileRef.current;
+          const isTexProjectFile = Boolean(event.state.file && fileKind(event.state.file) === "tex" && isRelevantTexFile(event.state.file));
+          if (!isCurrentFile && !isTexProjectFile) return;
+
+          if (isCurrentFile && event.seq > 0) {
+            if (event.seq <= syncTargetSeqRef.current) return;
+            syncTargetSeqRef.current = event.seq;
+            // Invalidate any older in-flight fetch unconditionally, even if this event takes the
+            // compact fast-path or direct `applySync` path.
+            syncReqSeqRef.current += 1;
           }
+
+          if (!paneVisibleRef.current) {
+            if (isCurrentFile) {
+              if (event.state.compact) {
+                pendingBgSyncFetchRef.current = true;
+                pendingBgSyncRef.current = null;
+              } else {
+                pendingBgSyncRef.current = event.state;
+              }
+            }
+            if (isTexProjectFile) pendingBgTexStaleRef.current = true;
+            return;
+          }
+
+          if (isCurrentFile) {
+            if (event.state.compact) {
+              // Fast-path no-op: no external diff, hashes match, no active review/conflict.
+              if (
+                !event.state.hasExternalDiff &&
+                !event.state.hasConflict &&
+                !dirtyRef.current &&
+                !reviewRef.current &&
+                !reviewStateRef.current &&
+                event.state.diskHash === baselineHashRef.current
+              ) {
+                syncAppliedSeqRef.current = Math.max(syncAppliedSeqRef.current, event.seq);
+                pendingBgSyncFetchRef.current = false;
+                pendingBgSyncRef.current = null;
+                if (fileRef.current) flushQueuedComments(fileRef.current);
+              } else {
+                pendingBgSyncFetchRef.current = true;
+                syncRetryCountRef.current = 0;
+                void reconcileSyncRef.current();
+              }
+            } else {
+              if (applySync(event.state)) {
+                syncAppliedSeqRef.current = Math.max(syncAppliedSeqRef.current, event.seq);
+                pendingBgSyncFetchRef.current = false;
+                pendingBgSyncRef.current = null;
+                if (fileRef.current) flushQueuedComments(fileRef.current);
+              }
+            }
+          }
+          if (isTexProjectFile) setTexPdfStale(true);
         } else if (event.type === "comments") {
-          if (event.file === fileRef.current) {
-            applyThreads(event.threads, getDoc(), event.marks);
-            setStorage(event.storageMode);
+          const isCurrentFile = event.file === fileRef.current;
+          const isTexProjectFile = isRelevantTexFile(event.file);
+          if (!isCurrentFile && !isTexProjectFile) return;
+
+          if (!paneVisibleRef.current) {
+            if (isCurrentFile) {
+              const prev = pendingBgCommentsRef.current;
+              if (!prev || event.seq === 0 || event.seq >= prev.seq) pendingBgCommentsRef.current = event;
+            }
+            if (isTexProjectFile) pendingBgTexAnnotationsRef.current = true;
+            return;
           }
-          if (fileRef.current && fileKind(fileRef.current) === "tex") {
+
+          if (isCurrentFile) {
+            if (event.seq > 0 && event.seq <= commentsAppliedSeqRef.current) return;
+            if (syncInFlightRef.current) {
+              // Defer until the in-flight sync finishes so comments anchor against the new doc once.
+              const prev = pendingBgCommentsRef.current;
+              if (!prev || event.seq === 0 || event.seq >= prev.seq) pendingBgCommentsRef.current = event;
+            } else {
+              if (event.seq > 0) commentsAppliedSeqRef.current = event.seq;
+              applyThreads(event.threads, getDoc(), event.marks);
+              setStorage(event.storageMode);
+            }
+          }
+          if (isTexProjectFile) {
             void refreshTexAnnotationsRef.current();
           }
         }
@@ -1063,7 +1452,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       unsubscribe();
       ac.abort();
     };
-  }, [adapter, workdir, applySync, applyThreads]);
+  }, [adapter, workdir, applySync, applyThreads, flushQueuedComments]);
 
   useEffect(() => {
     if (initialFile) {
@@ -1161,22 +1550,33 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
         const localText = getDoc();
         const diskContent = typeof e.details?.currentContent === "string" ? e.details.currentContent : undefined;
-        try {
-          const snap = await adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: localText });
-          if ((snap.hasConflict || snap.hasExternalDiff) && applySync(snap)) {
+        const diskHash = typeof e.details?.currentHash === "string" ? e.details.currentHash : undefined;
+        const revBefore409 = editRevisionRef.current;
+        const snap = await reconcileSyncRef.current({ persistDirty: true });
+        if (fileRef.current !== path) return false;
+        if (snap) {
+          if (snap.hasConflict || snap.hasExternalDiff) {
             setError(null);
             return false;
           }
-          if (snap.diskText !== localText) {
-            setConflict({ count: snap.conflictCount ?? 1, baselineText: snap.baselineText, diskText: snap.diskText, mergedText: snap.mergedText });
+          if (editRevisionRef.current === revBefore409 && snap.diskText !== localText) {
+            setConflict({
+              count: snap.conflictCount ?? 1,
+              baselineText: snap.baselineText,
+              diskText: snap.diskText,
+              diskHash: snap.diskHash,
+              mergedText: snap.mergedText,
+            });
             setError(null);
             return false;
           }
-        } catch {
-          // fall through to direct conflict banner below
         }
-        if (diskContent !== undefined) {
-          setConflict({ count: 1, baselineText: localText, diskText: diskContent });
+        if (diskContent !== undefined && editRevisionRef.current === revBefore409) {
+          setConflict({ count: 1, baselineText: localText, diskText: diskContent, ...(diskHash ? { diskHash } : {}) });
+          setError(null);
+          return false;
+        }
+        if (editRevisionRef.current !== revBefore409) {
           setError(null);
           return false;
         }
@@ -1209,6 +1609,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       }
       const path = fileRef.current;
       if (!path) return;
+      const expectedHash = session.current?.isActive ? baselineHashRef.current : reviewDiskHashRef.current;
+      if (!session.current?.isActive && !expectedHash) {
+        showToast("正在校验最新磁盘版本，请稍后再试");
+        void reconcileSyncRef.current();
+        return;
+      }
       const reqRev = editRevisionRef.current;
       window.clearTimeout(dirtySyncTimer.current);
       try {
@@ -1218,8 +1624,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           content: progress.content,
           baselineContent: progress.baselineContent,
           remainingChunks: progress.remainingChunks,
+          ...(expectedHash ? { expectedHash } : {}),
         });
         if (fileRef.current !== path) return;
+        reviewDiskHashRef.current = res.hasExternalDiff ? res.diskHash : "";
         setBaselineHash(res.baselineHash);
         setError(null);
         if (editRevisionRef.current === reqRev) {
@@ -1244,7 +1652,12 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           void loadHistoryRef.current();
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
+          showToast("磁盘上已出现更新的外部修改，已为你刷新最新差异");
+          void reconcileSyncRef.current();
+        } else {
+          setError(e instanceof Error ? e.message : String(e));
+        }
       }
     },
     [adapter, workdir, replaceDoc, reanchor],
@@ -1855,6 +2268,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       selection: { anchor: insertAt + (isBlankInsert ? insertText.length : 2) },
     });
     suppressDirty.current = false;
+    editRevisionRef.current += 1;
     setDirty(true);
     dirtyRef.current = true;
     setCmdk(CMDK_IDLE);
@@ -2098,7 +2512,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   // Batch forward-SyncTeX all project threads & marks whenever PDF refreshes or annotations change
   const [texPageSizesVersion, setTexPageSizesVersion] = useState(0);
   useEffect(() => {
-    if (!showTexPdf || !file || !texPdfVersion || !adapter.texForwardSync) return;
+    if (!paneVisible || !showTexPdf || !file || !texPdfVersion || !adapter.texForwardSync) return;
     const threadList = effectiveThreads.filter((t) => t.scope === "selection");
     const markList = effectiveMarks;
     const targets: Array<{ file: string; startLine: number; endLine?: number }> = [];
@@ -2149,7 +2563,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       })
       .catch(() => {});
     return () => { alive = false; };
-  }, [showTexPdf, file, texRoot, texPdfVersion, effectiveThreads, effectiveMarks, adapter, workdir, texPageSizesVersion]);
+  }, [paneVisible, showTexPdf, file, texRoot, texPdfVersion, effectiveThreads, effectiveMarks, adapter, workdir, texPageSizesVersion]);
 
   const jumpToSourceLine = useCallback(
     (targetFile: string, line: number, openCmdK?: { from: number; to: number; mode: CmdKMode }) => {
@@ -2206,6 +2620,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     if (kind !== "tex" || !texSupported) return;
     const onKey = (e: KeyboardEvent) => {
+      if (!paneVisibleRef.current) return;
       if (CommentDraftController.isComposing(e)) return;
       const target = e.target as HTMLElement | null;
       const inAuxiliaryInput =
@@ -2397,6 +2812,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     if (!markPop) return;
     const onKey = (event: KeyboardEvent) => {
+      if (!paneVisibleRef.current) return;
       if (event.defaultPrevented || CommentDraftController.isComposing(event)) return;
       if (CommentDraftController.isCancelShortcut(event)) {
         event.preventDefault();
@@ -2671,6 +3087,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     if (!hasFloatingComment) return;
     const onKey = (event: KeyboardEvent) => {
+      if (!paneVisibleRef.current) return;
       if (event.defaultPrevented || CommentDraftController.isComposing(event)) return;
       if (CommentDraftController.isCancelShortcut(event)) {
         event.preventDefault();
@@ -2683,6 +3100,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setActiveId(null);
     };
     const onDown = (event: MouseEvent) => {
+      if (!paneVisibleRef.current) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest?.(".ds-float-comment, .ds-comment-mark, .ds-insertion-mark, .ds-capsule, .ds-context-menu, .ds-empty-line-hint, .ds-pdf-hl")) {
         return;
@@ -2851,7 +3269,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     if (path) {
       void adapter.watchSync({ workdir, file: path, editorDirty: false }).catch(() => {});
     }
-    enterReview(conflict.baselineText, conflict.diskText);
+    enterReview(conflict.baselineText, conflict.diskText, conflict.diskHash);
   };
 
   /** Restore the stashed local draft back into the editor (exiting merge view cleanly, ready to edit/save). */
@@ -2871,15 +3289,27 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     showToast("已恢复暂存的本地草稿（未保存，按 ⌘S 写入磁盘）");
   };
 
-  /** Conflict banner: the human wins; disk := local text. */
+  /** Conflict banner: the human wins; disk := local text (strictly requires conflict.diskHash so newer disk edits can never be blindly clobbered). */
   const keepLocalOverwriteDisk = async () => {
     const path = fileRef.current;
     if (!path || !conflict) return;
+    if (!conflict.diskHash) {
+      showToast("正在校验最新磁盘版本，请稍后再试");
+      void reconcileSyncRef.current({ persistDirty: true });
+      return;
+    }
     const reqRev = editRevisionRef.current;
     const text = getDoc();
     window.clearTimeout(dirtySyncTimer.current);
     try {
-      const res = await adapter.resolveSync({ workdir, file: path, content: text, baselineContent: text, remainingChunks: 0 });
+      const res = await adapter.resolveSync({
+        workdir,
+        file: path,
+        content: text,
+        baselineContent: text,
+        remainingChunks: 0,
+        expectedHash: conflict.diskHash,
+      });
       if (fileRef.current !== path) return;
       setBaselineHash(res.baselineHash);
       setConflict(null);
@@ -2895,10 +3325,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       } else {
         setDirty(true);
         dirtyRef.current = true;
-        void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() }).catch(() => {});
+        void reconcileSyncRef.current({ persistDirty: true });
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
+        showToast("磁盘上已出现更新的外部修改，已为你刷新最新冲突");
+        void reconcileSyncRef.current({ persistDirty: true });
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
@@ -3498,8 +3933,27 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     [activeMarkKinds.length, effectiveMarks, visibleMarkKinds],
   );
 
+  const readOnlyReviewProp = useMemo(() => {
+    if (!reviewState) return undefined;
+    return {
+      original: reviewState.original,
+      candidate: reviewState.candidate,
+      units: reviewState.units,
+      accepted: reviewState.accepted,
+      rejected: reviewState.rejected,
+      external: reviewState.source === "external",
+      focusId,
+      onDecide: (unitId: string, decisionKind: "accepted" | "rejected") => {
+        const unit = reviewState.units.find((u) => u.id === unitId);
+        if (unit) decide(unit, decisionKind);
+        setReviewIndex((i) => Math.max(0, Math.min(i, pendingUnits.length - 2)));
+      },
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewState, focusId, pendingUnits.length]);
+
   return (
-    <div className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
+    <div ref={rootRef} className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
       {toolbar}
       {historyBar}
       {!historyCompare && reviewBar}
@@ -3606,24 +4060,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 setCmdk(CMDK_IDLE);
                 setMarkPop({ target, markId: relinkRef.current ?? undefined, top: Math.max(8, top) });
               }}
-              review={
-                reviewState
-                  ? {
-                      original: reviewState.original,
-                      candidate: reviewState.candidate,
-                      units: reviewState.units,
-                      accepted: reviewState.accepted,
-                      rejected: reviewState.rejected,
-                      external: reviewState.source === "external",
-                      focusId,
-                      onDecide: (unitId, kind) => {
-                        const unit = reviewState.units.find((u) => u.id === unitId);
-                        if (unit) decide(unit, kind);
-                        setReviewIndex(i => Math.max(0, Math.min(i, pendingUnits.length - 2)));
-                      },
-                    }
-                  : undefined
-              }
+              review={readOnlyReviewProp}
               draftRange={draftSnap.draft?.range ?? null}
               onStartDraft={reviewState ? undefined : startDraft}
               onSelectThread={(id, panelTop) => {

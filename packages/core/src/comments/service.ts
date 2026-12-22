@@ -200,6 +200,50 @@ export class CommentService {
   }
 
   /**
+   * Lightweight read-only annotation snapshot for one document (single file read,
+   * resolves threads + marks together, no sync.align or history snapshot side effects).
+   */
+  async loadDocAnnotations(
+    workdir: string | undefined,
+    file: string,
+  ): Promise<{ file: string; storageMode: StorageMode; threads: CommentThread[]; marks: Mark[] }> {
+    const root = await this.workdir(workdir);
+    const { rel } = await resolveDocPath(root, file);
+    const abs = join(root, rel);
+    let content: string;
+    try {
+      content = await readFile(abs, "utf8");
+    } catch (error) {
+      throw new ServiceError(`cannot read ${rel}: ${(error as Error).message}`, 404, "FILE_NOT_FOUND");
+    }
+    const storageMode = await this.detectMode(root, rel, content);
+    const raw = await this.adaptersFor(root)[storageMode].load(rel, content);
+    const threads = await this.resolveThreads(root, rel, content, raw, storageMode);
+    const marks = await this.marksOf(root, rel, content, storageMode);
+    return { file: rel, storageMode, threads, marks };
+  }
+
+  /**
+   * Lightweight dependency watch registration for LaTeX `\input` subfiles:
+   * attaches them to DocSyncEngine (reusing shared directory watchers) without
+   * triggering `loadDoc` parsing or creating history snapshots.
+   */
+  async watchTexProjectFiles(workdir: string | undefined, projectFiles: readonly string[]): Promise<void> {
+    if (!this.sync || projectFiles.length === 0) return;
+    const root = await this.workdir(workdir);
+    for (const file of projectFiles) {
+      try {
+        const { rel } = await resolveDocPath(root, file);
+        if (!this.sync.getState(root, rel)) {
+          await this.sync.attach(root, rel);
+        }
+      } catch {
+        // Ignore missing or external files
+      }
+    }
+  }
+
+  /**
    * Save edited content. Pass `expectedHash` (the loaded baselineHash) to refuse overwriting a
    * document someone else changed meanwhile: the call then fails with 409 VERSION_CONFLICT and
    * the current disk content in `details`.
@@ -502,7 +546,11 @@ export class CommentService {
   }
 
   /** Start/refresh tracking for the Diff review and return the current snapshot. */
-  async watchSync(workdir: string | undefined, file: string, options: { editorDirty?: boolean; localDraftText?: string } = {}): Promise<SyncSnapshot> {
+  async watchSync(
+    workdir: string | undefined,
+    file: string,
+    options: { editorDirty?: boolean; localDraftText?: string; readOnly?: boolean } = {},
+  ): Promise<SyncSnapshot> {
     if (!this.sync) throw new ServiceError("sync engine is not attached", 503, "SYNC_UNAVAILABLE");
     const root = await this.workdir(workdir);
     const { rel } = await resolveDocPath(root, file);
@@ -510,8 +558,13 @@ export class CommentService {
     if (current === undefined) throw new ServiceError(`cannot read ${rel}`, 404, "FILE_NOT_FOUND");
     await this.sync.attach(root, rel, { baselineText: current });
     await this.sync.watchComments(root).catch(() => {});
-    this.sync.setDirty(root, rel, options.editorDirty === true, options.localDraftText);
-    return this.sync.checkNow(root, rel);
+    // Pass callerView into checkNow so dirty-state updates and snapshot computation run atomically
+    // inside the per-file serial queue and never cross-contaminate concurrent tabs.
+    return this.sync.checkNow(root, rel, {
+      editorDirty: options.editorDirty === true,
+      ...(options.localDraftText !== undefined ? { localDraftText: options.localDraftText } : {}),
+      ...(options.readOnly === true ? { readOnly: true } : {}),
+    });
   }
 
   /**
@@ -521,8 +574,14 @@ export class CommentService {
   async events(request: Request, query: URLSearchParams, rotationMs: number): Promise<Response> {
     if (!this.sync) throw new ServiceError("sync engine is not attached", 503, "SYNC_UNAVAILABLE");
     const root = await this.workdir(query.get("workdir") || undefined);
-    const lastEventId = Number(query.get("lastEventId") || 0);
-    const since = Number.isFinite(lastEventId) && lastEventId > 0 ? lastEventId : 0;
+    const rawLastId = query.get("lastEventId");
+    const since = rawLastId === "now"
+      ? this.sync.currentSeq()
+      : (() => {
+          const parsed = Number(rawLastId || 0);
+          return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+        })();
+    const compact = query.get("compact") === "1" || query.get("compact") === "true";
     const encoder = new TextEncoder();
     let cleanup = () => {};
     const stream = new ReadableStream<Uint8Array>({
@@ -530,6 +589,23 @@ export class CommentService {
         let closed = false;
         const send = (event: DocStudioEvent | { type: "rotate"; seq: number }) => {
           if (closed) return;
+          if (compact && event.type === "sync") {
+            const meta = {
+              type: "sync" as const,
+              seq: event.seq,
+              workdir: event.workdir,
+              file: event.file,
+              baselineHash: event.baselineHash,
+              diskHash: event.diskHash,
+              hasExternalDiff: event.hasExternalDiff,
+              editorDirty: event.editorDirty,
+              hasConflict: event.hasConflict,
+              conflictCount: event.conflictCount,
+              compact: true,
+            };
+            controller.enqueue(encoder.encode(`id: ${meta.seq}\nevent: sync\ndata: ${JSON.stringify(meta)}\n\n`));
+            return;
+          }
           controller.enqueue(encoder.encode(formatSse(event)));
         };
         const close = () => {
@@ -542,6 +618,11 @@ export class CommentService {
             // already cancelled
           }
         };
+        if (rawLastId === "now") {
+          // Immediately anchor the client's reconnect cursor to the exact numeric seq so an
+          // early disconnect before the first live event never falls back to `lastEventId=now`.
+          controller.enqueue(encoder.encode(`id: ${since}\nevent: ready\ndata: ${JSON.stringify({ seq: since })}\n\n`));
+        }
         for (const event of this.sync!.replay(root, since)) send(event);
         const unsubscribe = this.sync!.subscribe((event) => {
           if (event.workdir === root) send(event);
@@ -630,12 +711,12 @@ export class CommentService {
       this.sync?.recordSelfWrite(root, doc.file, content);
       await writeFile(join(root, doc.file), content, "utf8");
       await adapters.sidecar.writeModeMarker(doc.file);
-      if (doc.marks.length) await adapters.sidecar.save(doc.file, content, []);
+      if (doc.marks.length) await adapters.sidecar.save(doc.file, content, [], undefined, (body) => this.sync?.recordSidecarSelfWrite(root, doc.file, body));
       else await adapters.sidecar.remove(doc.file);
     } else {
       content = adapters.inline.strip(content);
       updatedDocText = content === doc.content ? undefined : content;
-      await adapters.sidecar.save(doc.file, content, threads);
+      await adapters.sidecar.save(doc.file, content, threads, undefined, (body) => this.sync?.recordSidecarSelfWrite(root, doc.file, body));
       await adapters.sidecar.removeModeMarker(doc.file);
       this.sync?.recordSelfWrite(root, doc.file, content);
       if (updatedDocText !== undefined) await writeFile(join(root, doc.file), content, "utf8");
@@ -853,7 +934,7 @@ export class CommentService {
       return !resolution.orphaned;
     });
     if (kept.length === raw.length) return;
-    await adapters.sidecar.saveMarks(rel, this.runtimeless(kept));
+    await adapters.sidecar.saveMarks(rel, this.runtimeless(kept), (body) => this.sync?.recordSidecarSelfWrite(root, rel, body));
   }
 
   /** Write marks to the sidecar and broadcast the re-anchored set; the document is never touched. */
@@ -861,7 +942,7 @@ export class CommentService {
     const root = await this.workdir(workdir);
     const rel = (await resolveDocPath(root, file)).rel;
     const adapters = this.adaptersFor(root);
-    await adapters.sidecar.saveMarks(rel, this.runtimeless(marks));
+    await adapters.sidecar.saveMarks(rel, this.runtimeless(marks), (body) => this.sync?.recordSidecarSelfWrite(root, rel, body));
     const resolved = await this.marksOf(root, rel, content, mode);
     this.sync?.publishComments(root, rel, "mutation", {
       threads: await this.resolveThreads(root, rel, content, await adapters[mode].load(rel, content), mode),
@@ -906,7 +987,7 @@ export class CommentService {
         updatedDocText = rendered;
       }
     } else {
-      await adapters.sidecar.save(rel, content, threads);
+      await adapters.sidecar.save(rel, content, threads, undefined, (body) => this.sync?.recordSidecarSelfWrite(root, rel, body));
     }
     const resolved = await this.resolveThreads(root, rel, finalContent, threads, mode);
     const marks = await this.marksOf(root, rel, finalContent, mode);

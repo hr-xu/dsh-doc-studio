@@ -11,7 +11,7 @@
  *  - AI-replied open threads collapse quietly into a calm「AI 已处理」bar until the next
  *    round or diff completion archives them automatically.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { AnchorY } from "../extensions/comments.js";
 import { readSuggestion, type ThreadSuggestion } from "../thread-suggestion.js";
 import { buildPointer, type HumanEditPointerSummary } from "../pointer.js";
@@ -213,6 +213,325 @@ function speakerOf(m: CommentMessage, author: string): string {
   return m.author || "AI";
 }
 
+interface DraftRecord {
+  text: string;
+  rev: number;
+  submitting: boolean;
+}
+
+/** Local-state composer for whole-document notes: isolates keystrokes while subscribing to parent `submitting` state across remounts. */
+function FileNoteComposer(props: {
+  draftKey: string;
+  draftStore: MutableRefObject<Map<string, DraftRecord>>;
+  submitting: boolean;
+  onSubmittingChange(key: string, active: boolean): void;
+  busy: boolean;
+  onSubmit(body: string): Promise<boolean | void> | void;
+  onCancel(): void;
+}) {
+  const [text, setText] = useState(() => props.draftStore.current.get(props.draftKey)?.text ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const composingRef = useRef(false);
+  const isBusy = props.submitting || props.busy;
+
+  // Reload isolated draft if user switched files while panel stayed open.
+  useEffect(() => {
+    const rec = props.draftStore.current.get(props.draftKey);
+    setText(rec?.text ?? "");
+    setError(null);
+  }, [props.draftKey, props.draftStore]);
+
+  const updateText = (next: string) => {
+    setText(next);
+    const prev = props.draftStore.current.get(props.draftKey);
+    const nextRev = (prev?.rev ?? 0) + 1;
+    if (next) props.draftStore.current.set(props.draftKey, { text: next, rev: nextRev, submitting: prev?.submitting ?? false });
+    else props.draftStore.current.delete(props.draftKey);
+  };
+
+  const submit = async () => {
+    if (isBusy || props.draftStore.current.get(props.draftKey)?.submitting) return;
+    const body = text.trim();
+    if (!body) return;
+    const prev = props.draftStore.current.get(props.draftKey);
+    const submitRev = prev?.rev ?? 1;
+    props.draftStore.current.set(props.draftKey, { text, rev: submitRev, submitting: true });
+    props.onSubmittingChange(props.draftKey, true);
+    setError(null);
+    try {
+      const result = await props.onSubmit(body);
+      if (result === false) throw new Error("未能保存，请重试");
+      const latest = props.draftStore.current.get(props.draftKey);
+      if (!latest || latest.rev === submitRev) {
+        props.draftStore.current.delete(props.draftKey);
+        setText("");
+        props.onCancel();
+      } else {
+        props.draftStore.current.set(props.draftKey, { ...latest, submitting: false });
+      }
+    } catch (e) {
+      const latest = props.draftStore.current.get(props.draftKey);
+      if (latest) props.draftStore.current.set(props.draftKey, { ...latest, submitting: false });
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      props.onSubmittingChange(props.draftKey, false);
+    }
+  };
+
+  const cancel = () => {
+    if (isBusy) return;
+    props.draftStore.current.delete(props.draftKey);
+    props.onCancel();
+  };
+
+  return (
+    <div className="ds-card-compose ds-file-note" role="form" aria-label="整篇批注">
+      <textarea
+        autoFocus
+        aria-label="整篇批注内容"
+        value={text}
+        disabled={isBusy}
+        placeholder="对整篇文档的意见…"
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          updateText(e.currentTarget.value);
+          setError(null);
+        }}
+        onChange={(e) => {
+          updateText(e.target.value);
+          if (error) setError(null);
+        }}
+        onKeyDown={(e) => {
+          if (isBusy || composingRef.current || CommentDraftController.isComposing(e)) return;
+          const action = CommentDraftController.keyAction(e, true);
+          if (action === "submit" && text.trim()) {
+            e.preventDefault();
+            void submit();
+          } else if (action === "cancel") {
+            e.preventDefault();
+            e.stopPropagation();
+            cancel();
+          }
+        }}
+      />
+      {error && <div className="ds-draft-error" role="alert">{error}</div>}
+      <div className="ds-draft-actions">
+        <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · ⌘. 取消</span>
+        <span className="ds-spacer" />
+        <button type="button" className="ds-btn" disabled={isBusy} onClick={cancel}>
+          取消
+        </button>
+        <button type="button" className="ds-btn ds-btn-primary" disabled={!text.trim() || isBusy} onClick={() => void submit()}>
+          {isBusy ? "发送中…" : "发送"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Local-state editor for editing an existing message in a multi-turn thread: reactive parent `submitting` state recovers cleanly after unmount+failure. */
+function InlineMessageEditor(props: {
+  draftKey: string;
+  draftStore: MutableRefObject<Map<string, DraftRecord>>;
+  submitting: boolean;
+  onSubmittingChange(key: string, active: boolean): void;
+  initialBody: string;
+  onSave(body: string, submitRev: number): Promise<boolean>;
+  onCancel(): void;
+}) {
+  const [body, setBody] = useState(() => props.draftStore.current.get(props.draftKey)?.text ?? props.initialBody);
+  const composingRef = useRef(false);
+  const saving = props.submitting;
+
+  const updateBody = (next: string) => {
+    setBody(next);
+    const prev = props.draftStore.current.get(props.draftKey);
+    props.draftStore.current.set(props.draftKey, { text: next, rev: (prev?.rev ?? 0) + 1, submitting: prev?.submitting ?? false });
+  };
+
+  const save = async () => {
+    if (saving || props.draftStore.current.get(props.draftKey)?.submitting) return;
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    const prev = props.draftStore.current.get(props.draftKey);
+    const submitRev = prev?.rev ?? 1;
+    props.draftStore.current.set(props.draftKey, { text: body, rev: submitRev, submitting: true });
+    props.onSubmittingChange(props.draftKey, true);
+    try {
+      const ok = await props.onSave(trimmed, submitRev);
+      const latest = props.draftStore.current.get(props.draftKey);
+      if (ok && (!latest || latest.rev === submitRev)) {
+        props.draftStore.current.delete(props.draftKey);
+      } else if (latest) {
+        props.draftStore.current.set(props.draftKey, { ...latest, submitting: false });
+      }
+    } finally {
+      props.onSubmittingChange(props.draftKey, false);
+    }
+  };
+
+  const cancel = () => {
+    if (saving || props.draftStore.current.get(props.draftKey)?.submitting) return;
+    props.draftStore.current.delete(props.draftKey);
+    props.onCancel();
+  };
+
+  return (
+    <div className="ds-card-compose">
+      <textarea
+        autoFocus
+        value={body}
+        disabled={saving}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          updateBody(e.currentTarget.value);
+        }}
+        onChange={(e) => updateBody(e.target.value)}
+        onKeyDown={(e) => {
+          if (saving || composingRef.current || CommentDraftController.isComposing(e)) return;
+          const action = CommentDraftController.keyAction(e, true);
+          if (action === "submit") {
+            e.preventDefault();
+            void save();
+          } else if (action === "cancel") {
+            e.preventDefault();
+            e.stopPropagation();
+            cancel();
+          }
+        }}
+      />
+      <button type="button" className="ds-btn ds-btn-primary" disabled={saving || !body.trim()} onClick={() => void save()}>
+        {saving ? "保存中…" : "保存"}
+      </button>
+      <button type="button" className="ds-btn" disabled={saving} onClick={cancel}>
+        取消
+      </button>
+    </div>
+  );
+}
+
+/**
+ * Local-state reply composer:
+ * - Persists `{ text, rev }` in parent `draftStore` and tracks `submitting` via reactive parent
+ *   `submittingKeys` so switching cards while a reply is in flight stays locked AND re-enables
+ *   immediately on a new mount if the in-flight submission fails.
+ * - 「收起」 collapses the box while preserving the draft; 「清空」 / `⌘.` clears the draft.
+ */
+function ReplyComposer(props: {
+  draftKey: string;
+  draftStore: MutableRefObject<Map<string, DraftRecord>>;
+  submitting: boolean;
+  onSubmittingChange(key: string, active: boolean): void;
+  onNonEmptyChange(nonEmpty: boolean): void;
+  onSubmit(body: string, submitRev: number): Promise<boolean>;
+  onCollapse(clearDraft: boolean): void;
+}) {
+  const [text, setText] = useState(() => props.draftStore.current.get(props.draftKey)?.text ?? "");
+  const composingRef = useRef(false);
+  const submitting = props.submitting;
+  const prevNonEmptyRef = useRef(text.trim().length > 0);
+  const onNonEmptyChangeRef = useRef(props.onNonEmptyChange);
+  onNonEmptyChangeRef.current = props.onNonEmptyChange;
+
+  const updateText = (next: string) => {
+    setText(next);
+    const prev = props.draftStore.current.get(props.draftKey);
+    const nextRev = (prev?.rev ?? 0) + 1;
+    if (next) props.draftStore.current.set(props.draftKey, { text: next, rev: nextRev, submitting: prev?.submitting ?? false });
+    else props.draftStore.current.delete(props.draftKey);
+    const nonEmpty = next.trim().length > 0;
+    if (nonEmpty !== prevNonEmptyRef.current) {
+      prevNonEmptyRef.current = nonEmpty;
+      onNonEmptyChangeRef.current(nonEmpty);
+    }
+  };
+
+  const submit = async () => {
+    if (submitting || props.draftStore.current.get(props.draftKey)?.submitting) return;
+    const body = text.trim();
+    if (!body) return;
+    const prev = props.draftStore.current.get(props.draftKey);
+    const submitRev = prev?.rev ?? 1;
+    props.draftStore.current.set(props.draftKey, { text, rev: submitRev, submitting: true });
+    props.onSubmittingChange(props.draftKey, true);
+    try {
+      const ok = await props.onSubmit(body, submitRev);
+      const latest = props.draftStore.current.get(props.draftKey);
+      if (ok && (!latest || latest.rev === submitRev)) {
+        props.draftStore.current.delete(props.draftKey);
+        if (prevNonEmptyRef.current) {
+          prevNonEmptyRef.current = false;
+          onNonEmptyChangeRef.current(false);
+        }
+      } else if (latest) {
+        props.draftStore.current.set(props.draftKey, { ...latest, submitting: false });
+      }
+    } finally {
+      props.onSubmittingChange(props.draftKey, false);
+    }
+  };
+
+  const collapse = (clearDraft: boolean) => {
+    if (submitting || props.draftStore.current.get(props.draftKey)?.submitting) return;
+    if (clearDraft) {
+      props.draftStore.current.delete(props.draftKey);
+      if (prevNonEmptyRef.current) {
+        prevNonEmptyRef.current = false;
+        onNonEmptyChangeRef.current(false);
+      }
+    }
+    props.onCollapse(clearDraft);
+  };
+
+  return (
+    <div className="ds-card-compose">
+      <textarea
+        autoFocus
+        value={text}
+        disabled={submitting}
+        placeholder="回复…"
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          updateText(e.currentTarget.value);
+        }}
+        onChange={(e) => updateText(e.target.value)}
+        onKeyDown={(e) => {
+          if (submitting || composingRef.current || CommentDraftController.isComposing(e)) return;
+          const action = CommentDraftController.keyAction(e, true);
+          if (action === "submit") {
+            e.preventDefault();
+            void submit();
+          } else if (action === "cancel") {
+            e.preventDefault();
+            e.stopPropagation();
+            collapse(true);
+          }
+        }}
+      />
+      <button type="button" className="ds-btn ds-btn-primary" disabled={submitting || !text.trim()} onClick={() => void submit()}>
+        {submitting ? "发送中…" : "发送"}
+      </button>
+      <button type="button" className="ds-btn" disabled={submitting} onClick={() => collapse(false)} title="收起输入框并保留草稿">
+        收起
+      </button>
+      {text.trim().length > 0 && (
+        <button type="button" className="ds-btn" disabled={submitting} onClick={() => collapse(true)} title="清空草稿并关闭">
+          清空
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function CommentRail(props: CommentRailProps) {
   const { threads, activeId } = props;
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -220,14 +539,25 @@ export function CommentRail(props: CommentRailProps) {
   const [localArchiveOpen, setLocalArchiveOpen] = useState(false);
   const [localAiHandledOpen, setLocalAiHandledOpen] = useState(false);
   const [expandedMsgs, setExpandedMsgs] = useState<Set<string>>(() => new Set());
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyOpen, setReplyOpen] = useState<Record<string, boolean>>({});
+  const [replyNonEmpty, setReplyNonEmpty] = useState<Set<string>>(() => new Set());
   const [editing, setEditing] = useState<{ threadId: string; messageId: string; body: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  /** Whole-document note: `fileDraftOpen` is separate from the text so no placeholder text is ever needed. */
+  /** Whole-document note: open flag lives here while draft text persists in `draftStoreRef` without triggering re-renders. */
   const [fileDraftOpen, setFileDraftOpen] = useState(false);
-  const [fileDraft, setFileDraft] = useState("");
-  const [fileDraftError, setFileDraftError] = useState<string | null>(null);
+  const draftStoreRef = useRef<Map<string, DraftRecord>>(new Map());
+  /** Reactive submitting flags keyed by draftKey (updates only on submit start/finish — zero keystroke re-renders). */
+  const [submittingKeys, setSubmittingKeys] = useState<Set<string>>(() => new Set());
+  const setDraftSubmitting = (key: string, active: boolean) => {
+    setSubmittingKeys((prev) => {
+      if (prev.has(key) === active) return prev;
+      const next = new Set(prev);
+      if (active) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
   const [undo, setUndo] = useState<UndoAction | null>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardScrollRef = useRef<HTMLDivElement>(null);
@@ -288,12 +618,14 @@ export function CommentRail(props: CommentRailProps) {
     if (next) props.onSelect(next.id);
   };
 
-  const run = async (key: string, fn: () => Promise<void> | void) => {
+  const run = async (key: string, fn: () => Promise<void> | void): Promise<boolean> => {
     setBusy(key);
     try {
       await fn();
+      return true;
     } catch {
       // The document owner displays the adapter error. Keep this draft open for retry.
+      return false;
     } finally {
       setBusy(null);
     }
@@ -340,18 +672,10 @@ export function CommentRail(props: CommentRailProps) {
   };
 
   /** Whole-document note: sent only with non-empty text; a failure keeps the text in place for retry. */
-  const submitFileNote = async () => {
-    const body = fileDraft.trim();
-    if (!body) return;
+  const submitFileNote = async (body: string) => {
     setBusy("file-note");
     try {
-      const result = await props.onAddFileNote(body);
-      if (result === false) throw new Error("未能保存，请重试");
-      setFileDraft("");
-      setFileDraftError(null);
-      setFileDraftOpen(false);
-    } catch (e) {
-      setFileDraftError(e instanceof Error ? e.message : String(e));
+      return await props.onAddFileNote(body);
     } finally {
       setBusy(null);
     }
@@ -415,7 +739,6 @@ export function CommentRail(props: CommentRailProps) {
                   onClick={() => {
                     props.onStartNewRound?.();
                     setFileDraftOpen(true);
-                    setFileDraftError(null);
                   }}
                   aria-expanded={fileDraftOpen}
                   title="对整篇文档写一条意见"
@@ -546,40 +869,20 @@ export function CommentRail(props: CommentRailProps) {
             </div>
           )}
 
-          {!archiveOpen && fileDraftOpen && (
-            <div className="ds-card-compose ds-file-note" role="form" aria-label="整篇批注">
-              <textarea
-                autoFocus
-                aria-label="整篇批注内容"
-                value={fileDraft}
-                placeholder="对整篇文档的意见…"
-                onChange={(e) => { setFileDraft(e.target.value); setFileDraftError(null); }}
-                onKeyDown={(e) => {
-                  if (CommentDraftController.isComposing(e)) return;
-                  const action = CommentDraftController.keyAction(e, true);
-                  if (action === "submit" && fileDraft.trim()) {
-                    e.preventDefault();
-                    void submitFileNote();
-                  } else if (action === "cancel") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setFileDraftOpen(false);
-                  }
-                }}
+          {!archiveOpen && fileDraftOpen && (() => {
+            const fileNoteKey = `fileNote::${props.workdir}::${props.file}`;
+            return (
+              <FileNoteComposer
+                draftKey={fileNoteKey}
+                draftStore={draftStoreRef}
+                submitting={submittingKeys.has(fileNoteKey)}
+                onSubmittingChange={setDraftSubmitting}
+                busy={busy === "file-note"}
+                onSubmit={submitFileNote}
+                onCancel={() => setFileDraftOpen(false)}
               />
-              {fileDraftError && <div className="ds-draft-error" role="alert">{fileDraftError}</div>}
-              <div className="ds-draft-actions">
-                <span className="ds-draft-hint">Enter 提交 · Shift+Enter 换行 · ⌘. 取消</span>
-                <span className="ds-spacer" />
-                <button type="button" className="ds-btn" onClick={() => setFileDraftOpen(false)}>
-                  取消
-                </button>
-                <button type="button" className="ds-btn ds-btn-primary" disabled={!fileDraft.trim() || busy === "file-note"} onClick={() => void submitFileNote()}>
-                  {busy === "file-note" ? "发送中…" : "发送"}
-                </button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {!archiveOpen && pending.length === 0 && !props.draft && !fileDraftOpen && (
             <div className="ds-rail-empty">
@@ -698,7 +1001,8 @@ export function CommentRail(props: CommentRailProps) {
             ? "已归档"
             : "原文已变化";
     const isFile = thread.scope === "file";
-    const hasDraft = (replyDrafts[thread.id]?.trim().length ?? 0) > 0;
+    const replyDraftKey = `reply::${props.workdir}::${props.file}::${thread.id}`;
+    const hasDraft = replyNonEmpty.has(thread.id) || (draftStoreRef.current.get(replyDraftKey)?.text.trim().length ?? 0) > 0;
     const msgCount = thread.messages.length;
     return (
       <div
@@ -781,7 +1085,7 @@ export function CommentRail(props: CommentRailProps) {
               </div>
             )}
             {(() => {
-              const soloMsg = props.onEditMessage && replyDrafts[thread.id] === undefined
+              const soloMsg = props.onEditMessage && !replyOpen[thread.id]
                 ? getDirectEditableSoloMessage(thread, props.author)
                 : null;
               if (soloMsg) {
@@ -806,13 +1110,6 @@ export function CommentRail(props: CommentRailProps) {
               const key = `${thread.id}:${m.id}`;
               const suggestion = m.role === "agent" && props.onReviewSuggestion ? readSuggestion(m.body) : null;
               const isEditing = editing?.threadId === thread.id && editing.messageId === m.id;
-              const saveInlineEdit = () => {
-                if (!editing || !editing.body.trim()) return;
-                void run(`edit-${m.id}`, async () => {
-                  await props.onEditMessage?.(thread.id, m.id, editing.body.trim());
-                  setEditing(null);
-                });
-              };
               return (
                 <div key={m.id} className={`ds-card-msg ${mine ? "ds-card-mine" : ""}`}>
                   <div className="ds-card-msg-head">
@@ -849,37 +1146,30 @@ export function CommentRail(props: CommentRailProps) {
                       </span>
                     )}
                   </div>
-                  {isEditing ? (
-                    <div className="ds-card-compose">
-                      <textarea
-                        autoFocus
-                        value={editing.body}
-                        onChange={(e) => setEditing({ ...editing!, body: e.target.value })}
-                        onKeyDown={(e) => {
-                          const action = CommentDraftController.keyAction(e, true);
-                          if (action === "submit") {
-                            e.preventDefault();
-                            saveInlineEdit();
-                          } else if (action === "cancel") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setEditing(null);
+                  {isEditing ? (() => {
+                    const editKey = `edit::${props.workdir}::${props.file}::${thread.id}::${m.id}`;
+                    return (
+                      <InlineMessageEditor
+                        key={`${thread.id}:${m.id}`}
+                        draftKey={editKey}
+                        draftStore={draftStoreRef}
+                        submitting={submittingKeys.has(editKey)}
+                        onSubmittingChange={setDraftSubmitting}
+                        initialBody={editing.body}
+                        onSave={async (nextBody, submitRev) => {
+                          const ok = await run(`edit-${m.id}`, async () => {
+                            await props.onEditMessage?.(thread.id, m.id, nextBody);
+                          });
+                          const latest = draftStoreRef.current.get(editKey);
+                          if (ok && (!latest || latest.rev === submitRev)) {
+                            setEditing((cur) => (cur?.threadId === thread.id && cur.messageId === m.id ? null : cur));
                           }
+                          return ok;
                         }}
+                        onCancel={() => setEditing(null)}
                       />
-                      <button
-                        type="button"
-                        className="ds-btn ds-btn-primary"
-                        disabled={!editing.body.trim()}
-                        onClick={saveInlineEdit}
-                      >
-                        保存
-                      </button>
-                      <button type="button" className="ds-btn" onClick={() => setEditing(null)}>
-                        取消
-                      </button>
-                    </div>
-                  ) : (() => {
+                    );
+                  })() : (() => {
                     const displayText = suggestion ? suggestion.text : m.body;
                     const longMsg = isLongMessage(displayText);
                     const msgExpanded = expandedMsgs.has(key);
@@ -928,7 +1218,7 @@ export function CommentRail(props: CommentRailProps) {
                 type="button"
                 className="ds-btn"
                 onClick={() => {
-                  setReplyDrafts((d) => ({ ...d, [thread.id]: d[thread.id] ?? "" }));
+                  setReplyOpen((d) => ({ ...d, [thread.id]: true }));
                 }}
               >
                 回复
@@ -972,71 +1262,44 @@ export function CommentRail(props: CommentRailProps) {
                 )
               )}
             </div>
-            {replyDrafts[thread.id] !== undefined && (
-              <div className="ds-card-compose">
-                <textarea
-                  autoFocus
-                  value={replyDrafts[thread.id]}
-                  placeholder="回复…"
-                  onChange={(e) => setReplyDrafts((d) => ({ ...d, [thread.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    const action = CommentDraftController.keyAction(e, true);
-                    if (action === "submit") {
-                      e.preventDefault();
-                      const body = replyDrafts[thread.id]?.trim();
-                      if (!body) return;
-                      void run(`${thread.id}:reply`, async () => {
-                        await props.onReply(thread.id, body);
-                        setReplyDrafts((d) => {
-                          const next = { ...d };
-                          delete next[thread.id];
-                          return next;
-                        });
-                      });
-                    } else if (action === "cancel") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setReplyDrafts((d) => {
-                        const next = { ...d };
-                        delete next[thread.id];
-                        return next;
-                      });
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="ds-btn ds-btn-primary"
-                  disabled={!replyDrafts[thread.id]?.trim()}
-                  onClick={() => {
-                    const body = replyDrafts[thread.id]?.trim();
-                    if (!body) return;
-                    void run(`${thread.id}:reply`, async () => {
-                      await props.onReply(thread.id, body);
-                      setReplyDrafts((d) => {
-                        const next = { ...d };
-                        delete next[thread.id];
-                        return next;
-                      });
-                    });
-                  }}
-                >
-                  发送
-                </button>
-                <button
-                  type="button"
-                  className="ds-btn"
-                  onClick={() =>
-                    setReplyDrafts((d) => {
+            {replyOpen[thread.id] && (
+              <ReplyComposer
+                key={replyDraftKey}
+                draftKey={replyDraftKey}
+                draftStore={draftStoreRef}
+                submitting={submittingKeys.has(replyDraftKey)}
+                onSubmittingChange={setDraftSubmitting}
+                onNonEmptyChange={(nonEmpty) =>
+                  setReplyNonEmpty((prev) => {
+                    if (prev.has(thread.id) === nonEmpty) return prev;
+                    const next = new Set(prev);
+                    if (nonEmpty) next.add(thread.id);
+                    else next.delete(thread.id);
+                    return next;
+                  })
+                }
+                onSubmit={async (body, submitRev) => {
+                  const ok = await run(`${thread.id}:reply`, async () => {
+                    await props.onReply(thread.id, body);
+                  });
+                  const latest = draftStoreRef.current.get(replyDraftKey);
+                  if (ok && (!latest || latest.rev === submitRev)) {
+                    setReplyOpen((d) => {
                       const next = { ...d };
                       delete next[thread.id];
                       return next;
-                    })
+                    });
                   }
-                >
-                  收起
-                </button>
-              </div>
+                  return ok;
+                }}
+                onCollapse={() =>
+                  setReplyOpen((d) => {
+                    const next = { ...d };
+                    delete next[thread.id];
+                    return next;
+                  })
+                }
+              />
             )}
           </div>
         )}

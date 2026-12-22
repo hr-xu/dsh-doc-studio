@@ -102,7 +102,9 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const workdir = await service.workdir(query.get("workdir") || undefined);
         const file = reqStr(query.get("file"), "file");
         const rootFile = optStr(query.get("root"));
-        return compiler.inspectProject(workdir, file, rootFile);
+        const info = await compiler.inspectProject(workdir, file, rootFile);
+        await service.watchTexProjectFiles(workdir, info.projectFiles).catch(() => {});
+        return info;
       },
     },
     {
@@ -371,15 +373,27 @@ export function buildTexRoutes(service: CommentService, runtime: TexRouteRuntime
         const file = reqStr(body.file, "file");
         const rootFile = optStr(body.rootFile);
         const project = await discoverTexProject(workdir, file, rootFile);
+        await service.watchTexProjectFiles(workdir, project.projectFiles).catch(() => {});
 
         const allThreads = [];
         const allMarks = [];
         for (const rel of project.projectFiles) {
           try {
-            const threads = await service.listThreads(workdir, rel, { status: "all" });
-            allThreads.push(...threads);
-            const marks = await service.listMarks(workdir, rel);
-            allMarks.push(...marks);
+            const { threads, marks } = await service.loadDocAnnotations(workdir, rel);
+            for (const thread of threads) {
+              const range = thread.resolvedRange;
+              allThreads.push({
+                ...thread,
+                ...(range ? { currentStartLine: range.startLine, currentEndLine: range.endLine } : {}),
+              });
+            }
+            for (const mark of marks) {
+              const range = mark.resolvedRange;
+              allMarks.push({
+                ...mark,
+                ...(range ? { currentStartLine: range.startLine, currentEndLine: range.endLine } : {}),
+              });
+            }
           } catch {
             // Skip unreadable or missing included file
           }

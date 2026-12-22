@@ -255,16 +255,22 @@ export const commentsField = StateField.define<CommentsState>({
       }
     }
     if (tr.docChanged) {
+      if (entries.length === 0 && !draft && !rebuild) return value;
       const length = tr.newDoc.length;
-      entries = entries.flatMap((entry) => {
+      let dropped = false;
+      const nextEntries: CommentEntry[] = [];
+      for (const entry of entries) {
         if (entry.from === entry.to) {
           const pos = Math.min(tr.changes.mapPos(entry.from, 1), length);
-          return [{ ...entry, from: pos, to: pos }];
+          nextEntries.push({ ...entry, from: pos, to: pos });
+          continue;
         }
         const from = Math.min(tr.changes.mapPos(entry.from, 1), length);
         const to = Math.min(tr.changes.mapPos(entry.to, -1), length);
-        return to > from ? [{ ...entry, from, to }] : [];
-      });
+        if (to > from) nextEntries.push({ ...entry, from, to });
+        else dropped = true;
+      }
+      entries = nextEntries;
       if (draft) {
         if (draft.from === draft.to) {
           const pos = Math.min(tr.changes.mapPos(draft.from, 1), length);
@@ -272,8 +278,15 @@ export const commentsField = StateField.define<CommentsState>({
         } else {
           const from = Math.min(tr.changes.mapPos(draft.from, 1), length);
           const to = Math.min(tr.changes.mapPos(draft.to, -1), length);
-          draft = to > from ? { from, to } : null;
+          if (to > from) draft = { from, to };
+          else {
+            draft = null;
+            dropped = true;
+          }
         }
+      }
+      if (!rebuild && !dropped) {
+        return { entries, active, draft, decorations: value.decorations.map(tr.changes) };
       }
       rebuild = true;
     }

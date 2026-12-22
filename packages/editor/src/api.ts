@@ -6,7 +6,7 @@ import { createMockStore, SAMPLE_FILES, type MockStore } from "./samples.js";
 import { merge3 } from "./merge3.js";
 import { buildAnchor, resolveMark } from "./anchor.js";
 import { buildMockPdfFromTex } from "./mock-pdf.js";
-import { subscribeSse } from "./sse.js";
+import { SseFrameParser, subscribeSse } from "./sse.js";
 import type {
   AddCommentInput,
   DocStudioAdapter,
@@ -29,9 +29,29 @@ import type {
   RemoveMarkInput,
   SetMarkInput,
 } from "./types.js";
-import { parseSseFrames } from "./sse.js";
 
 const API_BASE = "api/doc-studio/";
+
+interface SharedSseChannel {
+  listeners: Set<(event: StudioEvent) => void>;
+  controller: AbortController;
+}
+
+/**
+ * Shared workspace SSE hub: keeps at most ONE `/api/doc-studio/events` stream per
+ * `(fetchImpl, baseURI, workdir)` across all `keepMounted` tabs so Chromium's
+ * 6-connections-per-origin HTTP/1.1 pool is never exhausted by open tabs.
+ */
+const sharedSseChannels = new WeakMap<typeof fetch, Map<string, SharedSseChannel>>();
+
+function channelsForFetch(fetchImpl: typeof fetch): Map<string, SharedSseChannel> {
+  let map = sharedSseChannels.get(fetchImpl);
+  if (!map) {
+    map = new Map();
+    sharedSseChannels.set(fetchImpl, map);
+  }
+  return map;
+}
 
 export interface HttpAdapterOptions {
   /** Defaults to `document.baseURI` — the canonical DSH app base (may be `dsh-app://app/` in Desktop). */
@@ -172,7 +192,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
       if (!res.body) throw new Error("模型回复为空，请重试。");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
+      const parser = new SseFrameParser();
       let completed = false;
       const handle = (frame: { event: string; data: string }) => {
         if (frame.event === "rotate") return;
@@ -201,55 +221,96 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const { frames, rest } = parseSseFrames(buffer);
-          buffer = rest;
-          for (const frame of frames) handle(frame);
+          for (const frame of parser.push(decoder.decode(value, { stream: true }))) handle(frame);
         }
-        buffer += decoder.decode();
-        if (buffer.trim()) for (const frame of parseSseFrames(`${buffer}\n\n`).frames) handle(frame);
+        const tail = decoder.decode();
+        if (tail) for (const frame of parser.push(tail)) handle(frame);
+        for (const frame of parser.flush()) handle(frame);
         if (!completed && !signal.aborted) throw new Error("模型回复中断，请重试。");
       } finally {
         reader.cancel().catch(() => {});
       }
     },
     subscribeEvents: (workdir, onEvent, outerSignal) => {
-      const ac = new AbortController();
-      // the loop only stops through its own controller; honour an outer signal too
-      outerSignal?.addEventListener("abort", () => ac.abort(), { once: true });
-      const target = url(`events?${q({ workdir })}`);
-      void subscribeSse(target.href, {
-        signal: ac.signal,
-        baseURI: base,
-        onFrame: (frame) => {
-          if (frame.event === "rotate") {
-            onEvent({ type: "rotate" });
-            return;
-          }
-          if (frame.event !== "sync" && frame.event !== "comments") return;
-          try {
-            const data = JSON.parse(frame.data) as { seq?: number };
-            const seq = Number(frame.id ?? data.seq ?? 0);
-            if (frame.event === "sync") {
-              const { seq: _s, workdir: _w, ...state } = data as SyncState & { seq?: number; workdir?: string };
-              onEvent({ type: "sync", seq, workdir: (_w as string) ?? workdir, state: state as SyncState });
-            } else {
-              const payload = data as { seq?: number; file?: string; storageMode?: StorageMode; threads?: DocPayload["threads"]; marks?: Mark[] };
-              if (payload.file && Array.isArray(payload.threads) && payload.storageMode) {
-                onEvent({ type: "comments", seq, workdir, file: payload.file, storageMode: payload.storageMode, threads: payload.threads, ...(payload.marks ? { marks: payload.marks } : {}) });
-              } else if (payload.file) {
-                const targetFile = payload.file;
-                void get<DocPayload>(`doc?${q({ workdir, file: targetFile })}`)
-                  .then((doc) => onEvent({ type: "comments", seq, workdir, file: targetFile, storageMode: doc.storageMode, threads: doc.threads, marks: doc.marks }))
-                  .catch(() => {});
-              }
+      if (outerSignal?.aborted) return () => {};
+      const channels = channelsForFetch(fetchImpl);
+      const key = `${base}::${workdir}`;
+      let channel = channels.get(key);
+      if (!channel) {
+        const controller = new AbortController();
+        const listeners = new Set<(event: StudioEvent) => void>();
+        channel = { listeners, controller };
+        channels.set(key, channel);
+        const target = url(`events?${q({ workdir, lastEventId: "now", compact: "1" })}`);
+        const dispatch = (event: StudioEvent) => {
+          for (const listener of listeners) {
+            try {
+              listener(event);
+            } catch {
+              // Isolate listener exceptions so other mounted tabs still receive events.
             }
-          } catch {
-            // malformed frame: ignore
           }
-        },
-      });
-      return () => ac.abort();
+        };
+        void subscribeSse(target.href, {
+          signal: controller.signal,
+          baseURI: base,
+          fetchImpl,
+          onFrame: (frame) => {
+            if (frame.event === "rotate") {
+              dispatch({ type: "rotate" });
+              return;
+            }
+            if (frame.event !== "sync" && frame.event !== "comments") return;
+            try {
+              const data = JSON.parse(frame.data) as { seq?: number };
+              const seq = Number(frame.id ?? data.seq ?? 0);
+              if (frame.event === "sync") {
+                const { seq: _s, workdir: _w, ...rawState } = data as Partial<SyncState> & { seq?: number; workdir?: string };
+                const state: SyncState = {
+                  file: String(rawState.file ?? ""),
+                  baselineText: typeof rawState.baselineText === "string" ? rawState.baselineText : "",
+                  baselineHash: String(rawState.baselineHash ?? ""),
+                  diskText: typeof rawState.diskText === "string" ? rawState.diskText : "",
+                  diskHash: String(rawState.diskHash ?? ""),
+                  hasExternalDiff: rawState.hasExternalDiff === true,
+                  editorDirty: rawState.editorDirty === true,
+                  ...(typeof rawState.mergedText === "string" ? { mergedText: rawState.mergedText } : {}),
+                  ...(typeof rawState.hasConflict === "boolean" ? { hasConflict: rawState.hasConflict } : {}),
+                  ...(typeof rawState.conflictCount === "number" ? { conflictCount: rawState.conflictCount } : {}),
+                  ...(rawState.compact === true ? { compact: true } : {}),
+                };
+                dispatch({ type: "sync", seq, workdir: (_w as string) ?? workdir, state });
+              } else {
+                const payload = data as { seq?: number; file?: string; storageMode?: StorageMode; threads?: DocPayload["threads"]; marks?: Mark[] };
+                if (payload.file && Array.isArray(payload.threads) && payload.storageMode) {
+                  dispatch({ type: "comments", seq, workdir, file: payload.file, storageMode: payload.storageMode, threads: payload.threads, ...(payload.marks ? { marks: payload.marks } : {}) });
+                } else if (payload.file) {
+                  const targetFile = payload.file;
+                  void get<DocPayload>(`doc?${q({ workdir, file: targetFile })}`)
+                    .then((doc) => dispatch({ type: "comments", seq, workdir, file: targetFile, storageMode: doc.storageMode, threads: doc.threads, marks: doc.marks }))
+                    .catch(() => {});
+                }
+              }
+            } catch {
+              // malformed frame: ignore
+            }
+          },
+        });
+      }
+      channel.listeners.add(onEvent);
+      let active = true;
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        outerSignal?.removeEventListener("abort", cleanup);
+        channel!.listeners.delete(onEvent);
+        if (channel!.listeners.size === 0 && channels.get(key) === channel) {
+          channels.delete(key);
+          channel!.controller.abort();
+        }
+      };
+      outerSignal?.addEventListener("abort", cleanup, { once: true });
+      return cleanup;
     },
   };
 }
@@ -363,10 +424,12 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
   };
   const snapshot = (file: string, input?: SyncWatchInput): SyncState => {
     const entry = syncEntry(file);
-    if (input) {
+    if (input && !input.readOnly) {
       entry.editorDirty = input.editorDirty ?? entry.editorDirty;
       entry.draft = input.localDraftText ?? entry.draft;
     }
+    const effectiveDirty = input?.readOnly ? input.editorDirty === true : entry.editorDirty;
+    const effectiveDraft = input?.readOnly ? input.localDraftText : entry.draft;
     const base: SyncState = {
       file,
       baselineText: entry.baseline,
@@ -374,10 +437,10 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       diskText: entry.disk,
       diskHash: hashOf(entry.disk),
       hasExternalDiff: hashOf(entry.disk) !== hashOf(entry.baseline),
-      editorDirty: entry.editorDirty,
+      editorDirty: effectiveDirty,
     };
-    if (entry.editorDirty && entry.draft !== undefined && base.hasExternalDiff) {
-      const m = merge3(entry.baseline, entry.draft, entry.disk);
+    if (effectiveDirty && effectiveDraft !== undefined && base.hasExternalDiff) {
+      const m = merge3(entry.baseline, effectiveDraft, entry.disk);
       return { ...base, mergedText: m.merged, hasConflict: m.hasConflict, conflictCount: m.conflictCount };
     }
     return base;

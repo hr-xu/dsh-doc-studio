@@ -585,6 +585,8 @@ export interface SyncWatchInput {
   file: string;
   editorDirty?: boolean;
   localDraftText?: string;
+  /** When true, computes the caller's sync view without mutating Host shared dirty/draft state. */
+  readOnly?: boolean;
 }
 
 /** Snapshot of one file's sync state (Host `DocumentSyncState` projection). */
@@ -599,6 +601,8 @@ export interface SyncState {
   mergedText?: string;
   hasConflict?: boolean;
   conflictCount?: number;
+  /** True when delivered via compact SSE metadata (texts omitted; fetch via `watchSync` on demand). */
+  compact?: boolean;
 }
 
 export interface SyncResolveInput {

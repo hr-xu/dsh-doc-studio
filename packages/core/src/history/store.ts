@@ -10,7 +10,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
+
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
 import { SIDECAR_DIR } from "../comments/schema.js";
 import { serialize, withFileLock } from "../comments/lock.js";
 import { isInside, shortId, toPosix } from "../paths.js";
@@ -117,7 +121,7 @@ export class HistoryStore {
     } catch {
       // not yet present
     }
-    const gz = gzipSync(Buffer.from(content, "utf8"), { level: 6 });
+    const gz = await gzipAsync(Buffer.from(content, "utf8"), { level: 6 });
     await atomicWriteBytes(abs, gz);
     return hash;
   }
@@ -128,7 +132,7 @@ export class HistoryStore {
     if (!(await isWithinRealDir(workdir, abs))) return undefined;
     try {
       const gz = await readFile(abs);
-      const text = gunzipSync(gz, { maxOutputLength: MAX_SNAPSHOT_BYTES }).toString("utf8");
+      const text = (await gunzipAsync(gz, { maxOutputLength: MAX_SNAPSHOT_BYTES })).toString("utf8");
       if (sha256(text) !== contentHash) return undefined;
       return text;
     } catch {

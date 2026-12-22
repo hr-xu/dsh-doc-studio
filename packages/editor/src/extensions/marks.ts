@@ -83,13 +83,29 @@ export const marksField = StateField.define<{ entries: MarkEntry[]; active: stri
       }
     }
     if (tr.docChanged) {
+      if (entries.length === 0 && !rebuild) return value;
       const length = tr.newDoc.length;
-      entries = entries.flatMap((entry) => {
+      let dropped = false;
+      const nextEntries: MarkEntry[] = [];
+      for (const entry of entries) {
         const from = Math.min(tr.changes.mapPos(entry.from, 1), length);
         const to = Math.min(tr.changes.mapPos(entry.to, -1), length);
-        if (from >= to || tr.startState.sliceDoc(entry.from, entry.to) !== tr.newDoc.sliceString(from, to)) return [];
-        return [{ ...entry, from, to }];
-      });
+        if (from >= to) {
+          dropped = true;
+          continue;
+        }
+        // Only compare text slices when the edit actually touched this mark's range.
+        if (tr.changes.touchesRange(entry.from, entry.to) && tr.startState.sliceDoc(entry.from, entry.to) !== tr.newDoc.sliceString(from, to)) {
+          dropped = true;
+          continue;
+        }
+        nextEntries.push({ ...entry, from, to });
+      }
+      entries = nextEntries;
+      if (!rebuild && !dropped) {
+        const visible = visibleKinds.size > 0;
+        return { entries, active, visible, visibleKinds, decorations: visible ? value.decorations.map(tr.changes) : Decoration.none };
+      }
       rebuild = true;
     }
     if (!rebuild) return value;

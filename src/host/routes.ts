@@ -143,6 +143,7 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
       service.watchSync(typeof body.workdir === "string" ? body.workdir : undefined, str(typeof body.file === "string" ? body.file : null, "file"), {
         editorDirty: body.editorDirty === true,
         ...(typeof body.localDraftText === "string" ? { localDraftText: body.localDraftText } : {}),
+        ...(body.readOnly === true ? { readOnly: true } : {}),
       }) },
     { method: "POST", path: `${API_PREFIX}/sync/resolve`, handler: async ({ body }) => {
       if (typeof body.content !== "string" || typeof body.baselineContent !== "string" || typeof body.remainingChunks !== "number") {
