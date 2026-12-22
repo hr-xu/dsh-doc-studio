@@ -421,6 +421,16 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   showTexPdfRef.current = showTexPdf;
   const showTexSource = kind === "tex" && (historyCompare !== null || effectiveTexView === "source" || effectiveTexView === "split");
 
+  // When `.ds-editor-pane` unhides (e.g. switching PDF -> Source or Split), trigger a CM6 re-measure
+  // so soft line-wrapping and visibleRanges math decorations sync immediately to the pane width.
+  useEffect(() => {
+    if (!showTexSource) return;
+    const raf = requestAnimationFrame(() => {
+      editor.current?.view.requestMeasure();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [showTexSource, effectiveTexView]);
+
   useEffect(() => {
     onFileChange?.(file);
   }, [file, onFileChange]);
@@ -3479,6 +3489,15 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       </div>
     ) : null;
 
+  const pdfVisibleThreads = useMemo(
+    () => visibleEditorThreads(effectiveThreads, { activeId, showAiHandled: aiHandledOpen }),
+    [effectiveThreads, activeId, aiHandledOpen],
+  );
+  const pdfVisibleMarks = useMemo(
+    () => (activeMarkKinds.length > 0 ? effectiveMarks.filter((m) => visibleMarkKinds[m.kind]) : []),
+    [activeMarkKinds.length, effectiveMarks, visibleMarkKinds],
+  );
+
   return (
     <div className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
       {toolbar}
@@ -3538,8 +3557,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               }}
               onRecompile={() => scheduleTexCompile({ immediate: true })}
               onCompileModeChange={(next) => updateTexCompileMode(next)}
-              threads={visibleEditorThreads(effectiveThreads, { activeId, showAiHandled: aiHandledOpen })}
-              marks={activeMarkKinds.length > 0 ? effectiveMarks.filter((m) => visibleMarkKinds[m.kind]) : []}
+              threads={pdfVisibleThreads}
+              marks={pdfVisibleMarks}
               activeId={activeId}
               threadPdfBoxes={threadPdfBoxes}
               markPdfBoxes={markPdfBoxes}

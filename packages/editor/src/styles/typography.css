@@ -24,6 +24,9 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   /* never follow the OS dark mode: the scheme is bound to the host theme attribute below */
   color-scheme: light;
   background: var(--dsw-alias-bg-base, Canvas);
@@ -56,6 +59,10 @@
   text-align: start;
   orphans: 2;
   widows: 2;
+}
+.ds-studio .cm-line {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Headings */
@@ -285,7 +292,10 @@
 .ds-math-display {
   margin: 0.9em auto;
   padding: 0.4em 0.8em;
+  max-width: 100%;
+  box-sizing: border-box;
   overflow-x: auto;
+  overflow-y: hidden;
   border-radius: var(--dsw-radius-sm, 8px);
   background: color-mix(in srgb, var(--dsw-alias-bg-layer-2, #fff) 70%, transparent);
   transition: background 0.15s;
@@ -517,19 +527,29 @@ select.ds-toolbar-file:hover { background: var(--dsw-alias-interactive-bg-hover,
 .ds-status-saved { color: var(--ds-success); }
 
 /* ---------- Body layout: editor + rail ---------- */
-.ds-body { display: flex; flex: 1; min-height: 0; position: relative; }
-.ds-editor-pane { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative; }
+.ds-body { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; position: relative; }
+.ds-editor-pane { flex: 1 1 auto; min-width: 0; max-width: 100%; display: flex; flex-direction: column; position: relative; overflow: hidden; }
 .ds-editor-mount {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 /* the editor may be a grand-child of the pane: never rely on `>` here */
-.ds-studio .cm-editor { flex: 1 1 auto; height: 100%; min-height: 0; }
-.ds-studio .cm-scroller { overflow: auto !important; min-height: 0; }
+.ds-studio .cm-editor { flex: 1 1 auto; height: 100%; min-height: 0; min-width: 0; width: 100%; max-width: 100%; }
+.ds-studio .cm-scroller { overflow-y: auto !important; overflow-x: auto !important; min-height: 0; min-width: 0; width: 100%; max-width: 100%; }
+/* Lock `.cm-content` to the scroller width so wide display equations or unbroken LaTeX tokens
+   never stretch `.cm-content` past the viewport and break soft line wrapping for normal prose. */
+.ds-studio .cm-content {
+  min-width: 0 !important;
+  flex: 1 1 0% !important;
+  max-width: 100%;
+  box-sizing: border-box;
+}
 .ds-studio .cm-gutters {
   background: transparent;
   border-right: 0;

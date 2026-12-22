@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { buildAnchor, resolveAnchor } from "../src/anchor.js";
-import { scanMath } from "../src/extensions/math-preview.js";
+import { envTex, extractTexMacros, renderKatex, scanMath } from "../src/extensions/math-preview.js";
 import { layoutRail } from "../src/components/rail-layout.js";
 import { SAMPLE_MD, SAMPLE_TEX } from "../src/samples.js";
 import { buildPointer } from "../src/pointer.js";
@@ -61,6 +61,29 @@ describe("scanMath anti-swallow rules", () => {
     const spans = scanMath(SAMPLE_MD, 0, SAMPLE_MD.length, "md");
     expect(spans.filter((s) => s.display).length).toBe(2);
     expect(spans.filter((s) => !s.display).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("handles spaced .tex inline math, inline % comments with \\begin{comment}, single-line verbatim, and custom macros", () => {
+    const tex = [
+      "\\newcommand{\\R}{\\mathbb{R}}",
+      "\\DeclareMathOperator*{\\myarg}{arg\\,min}",
+      "Text % \\begin{comment} should not swallow rest of doc",
+      "Single line \\begin{comment}ignored $a$\\end{comment} then $ x + y = z $ and $\\R^d$.",
+      "\\begin{multline}",
+      "  \\myarg_x f(x) \\notag",
+      "\\end{multline}",
+    ].join("\n");
+    const spans = scanMath(tex, 0, tex.length, "tex");
+    expect(spans.slice(0, 2).map((s) => s.tex.trim())).toEqual(["x + y = z", "\\R^d"]);
+    expect(spans[2]!.display).toBe(true);
+    expect(spans[2]!.tex).toContain("\\myarg_x f(x)");
+    expect(spans[2]!.tex).not.toContain("\\notag");
+    const macros = extractTexMacros(tex);
+    expect(macros["\\R"]).toBe("\\mathbb{R}");
+    expect(macros["\\myarg"]).toBe("\\operatorname*{arg\\,min}");
+    const html = renderKatex("\\myarg_x \\R^d + \\bm{v}", false, macros);
+    expect(html).not.toContain("katex-error");
+    expect(envTex("alignat", "{2}\n  a &= b")).not.toContain("{2}");
   });
 });
 

@@ -27,9 +27,21 @@ export interface MathSpan {
 const MAX_BLOCK_LINES = 200;
 export const MATH_ENVS = [
   "equation", "equation*", "align", "align*", "alignat", "alignat*", "gather", "gather*", "flalign", "flalign*",
-  "displaymath", "math", "eqnarray", "eqnarray*", "IEEEeqnarray",
+  "multline", "multline*", "displaymath", "math", "eqnarray", "eqnarray*", "IEEEeqnarray", "IEEEeqnarray*",
 ];
 const VERBATIM_ENVS = ["verbatim", "verbatim*", "lstlisting", "minted", "Verbatim", "comment", "filecontents"];
+
+/** Find index of the first unescaped `%` comment marker in a LaTeX line, or -1. */
+function findTexCommentStart(line: string): number {
+  for (let i = 0; i < line.length; i++) {
+    if (line.charCodeAt(i) === 92 /* \ */) {
+      i++;
+      continue;
+    }
+    if (line.charCodeAt(i) === 37 /* % */) return i;
+  }
+  return -1;
+}
 
 export function lineStartAt(text: string, pos: number): number {
   const i = text.lastIndexOf("\n", pos - 1);
@@ -78,15 +90,25 @@ export function excludedRanges(doc: string, from: number, to: number, kind: "md"
         offset = end + 1;
         continue;
       }
-      if (/^\s*%/.test(line)) {
-        out.push([offset, end]);
+      const commentIdx = findTexCommentStart(line);
+      const codePart = commentIdx === -1 ? line : line.slice(0, commentIdx);
+      if (commentIdx !== -1) {
+        out.push([offset + commentIdx, end]);
+      }
+      if (codePart.trim().length === 0) {
         offset = end + 1;
         continue;
       }
-      const b = /\\begin\{([^}]*)\}/.exec(line);
+      const b = /\\begin\{([^}]*)\}/.exec(codePart);
       if (b && VERBATIM_ENVS.includes(b[1]!)) {
-        verbEnv = b[1]!;
-        verbStart = offset;
+        const closeTok = `\\end{${b[1]!}}`;
+        const closeIdx = codePart.indexOf(closeTok, b.index + b[0].length);
+        if (closeIdx !== -1) {
+          out.push([offset + b.index, offset + closeIdx + closeTok.length]);
+        } else {
+          verbEnv = b[1]!;
+          verbStart = offset;
+        }
       }
     }
     offset = end + 1;
@@ -222,8 +244,13 @@ export function scanMath(
         continue;
       }
       const after = doc[i + 1];
-      // opener must be followed by non-whitespace
-      if (after === undefined || /\s/.test(after)) {
+      if (after === undefined || after === "\n") {
+        i++;
+        continue;
+      }
+      // In Markdown, require non-whitespace after `$` so prose currency ("$ 5") is never treated as math.
+      // In LaTeX (`.tex`), unescaped `$` is always math (`\$` is literal dollar), so `$ x + y $` is valid!
+      if (kind === "md" && /\s/.test(after)) {
         i++;
         continue;
       }
@@ -231,11 +258,16 @@ export function scanMath(
       let j = i + 1;
       let close = -1;
       while (j < lineEnd) {
+        if (inside(excluded, j)) break;
         if (doc.charCodeAt(j) === 92) {
           j += 2;
           continue;
         }
         if (doc.charCodeAt(j) === 36) {
+          if (kind === "tex") {
+            close = j;
+            break;
+          }
           const prev = doc[j - 1]!;
           const nxt = doc[j + 1];
           // closer: not preceded by whitespace, not followed by a digit ("$5 and $6")
@@ -259,18 +291,84 @@ export function scanMath(
   return spans.filter((span) => span.from < end && span.to > start && span.tex.trim().length > 0);
 }
 
-/** TeX for an environment body: drop labels; align-like bodies render inside `aligned`. */
+/** TeX for an environment body: drop labels/tags; align-like bodies render inside `aligned`. */
 export function envTex(env: string, body: string): string {
-  const cleaned = body.replace(/\\label\{[^}]*\}/g, "").replace(/\\nonumber\b/g, "");
-  if (/^(align|alignat|flalign|eqnarray|gather|aligned|IEEEeqnarray)/.test(env)) {
+  let cleaned = body
+    .replace(/\\label\{[^}]*\}/g, "")
+    .replace(/\\(?:nonumber|notag)\b/g, "")
+    .replace(/\\intertext\{([^}]*)\}/g, "\\text{$1} \\\\");
+  if (/^(?:alignat|IEEEeqnarray)/.test(env)) {
+    cleaned = cleaned.replace(/^\s*\{[^}]*\}/, "");
+  }
+  if (/^(align|alignat|flalign|eqnarray|gather|aligned|multline|IEEEeqnarray)/.test(env)) {
     return `\\begin{aligned}\n${cleaned}\n\\end{aligned}`;
   }
   return cleaned;
 }
 
-export function renderKatex(tex: string, display: boolean): string {
+const DEFAULT_KATEX_MACROS: Record<string, string> = {
+  "\\bm": "\\boldsymbol{#1}",
+  "\\mathbbm": "\\mathbb{#1}",
+  "\\argmin": "\\operatorname*{arg\\,min}",
+  "\\argmax": "\\operatorname*{arg\\,max}",
+};
+
+/** Read the body inside balanced `{...}` starting at `openIdx`, up to `maxLen` chars, or null. */
+function readBalancedBrace(text: string, openIdx: number, maxLen = 160): { body: string; end: number } | null {
+  if (text.charCodeAt(openIdx) !== 123 /* { */) return null;
+  let depth = 0;
+  const limit = Math.min(text.length, openIdx + maxLen + 2);
+  for (let i = openIdx; i < limit; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 92 /* \ */) {
+      i++;
+      continue;
+    }
+    if (ch === 10 /* \n */) return null;
+    if (ch === 123 /* { */) depth++;
+    else if (ch === 125 /* } */) {
+      depth--;
+      if (depth === 0) return { body: text.slice(openIdx + 1, i), end: i + 1 };
+    }
+  }
+  return null;
+}
+
+/** Extract simple 0-arg / 1-arg LaTeX macros from the current `.tex` document for KaTeX preview. */
+export function extractTexMacros(doc: string): Record<string, string> {
+  const macros: Record<string, string> = { ...DEFAULT_KATEX_MACROS };
+  const cmdRe = /\\(?:re)?newcommand\*?\{(\\[a-zA-Z]+)\}(?:\[(\d)\])?\s*\{/g;
+  let m: RegExpExecArray | null;
+  let count = 0;
+  while ((m = cmdRe.exec(doc)) !== null && count < 80) {
+    const name = m[1]!;
+    const argc = m[2] ? Number(m[2]) : 0;
+    const parsed = readBalancedBrace(doc, m.index + m[0].length - 1, 160);
+    if (parsed && argc <= 1 && parsed.body.length > 0 && !parsed.body.includes(name)) {
+      macros[name] = parsed.body;
+      count++;
+    }
+  }
+  const opRe = /\\DeclareMathOperator(\*?)\{(\\[a-zA-Z]+)\}\s*\{/g;
+  while ((m = opRe.exec(doc)) !== null && count < 100) {
+    const parsed = readBalancedBrace(doc, m.index + m[0].length - 1, 100);
+    if (parsed && parsed.body.length > 0) {
+      macros[m[2]!] = `\\operatorname${m[1] ?? ""}{${parsed.body}}`;
+      count++;
+    }
+  }
+  return macros;
+}
+
+export function renderKatex(tex: string, display: boolean, macros?: Record<string, string>): string {
   try {
-    return katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore", output: "html" });
+    return katex.renderToString(tex, {
+      displayMode: display,
+      throwOnError: false,
+      strict: "ignore",
+      output: "html",
+      macros: macros ? { ...DEFAULT_KATEX_MACROS, ...macros } : { ...DEFAULT_KATEX_MACROS },
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return `<span class="ds-math-error" title="${message.replace(/"/g, "&quot;")}">${escapeHtml(tex)}</span>`;
@@ -285,17 +383,18 @@ export class MathWidget extends WidgetType {
   constructor(
     readonly tex: string,
     readonly display: boolean,
+    readonly macros?: Record<string, string>,
   ) {
     super();
   }
   override eq(other: MathWidget): boolean {
-    return other.tex === this.tex && other.display === this.display;
+    return other.tex === this.tex && other.display === this.display && other.macros === this.macros;
   }
   override toDOM(): HTMLElement {
     const node = document.createElement(this.display ? "div" : "span");
     node.className = this.display ? "ds-math ds-math-display" : "ds-math ds-math-inline";
     node.dataset.tex = this.tex;
-    node.innerHTML = renderKatex(this.tex, this.display);
+    node.innerHTML = renderKatex(this.tex, this.display, this.macros);
     return node;
   }
   override ignoreEvent(event: Event): boolean {
@@ -327,6 +426,7 @@ export function buildDisplayMathDecorations(state: EditorState, kind: "md" | "te
   const sel = state.selection.main;
   const builder = new RangeSetBuilder<Decoration>();
   const text = doc.toString();
+  const macros = kind === "tex" ? extractTexMacros(text) : undefined;
   let hasUnfolded = false;
   for (const span of scanMath(text, 0, doc.length, kind)) {
     if (!span.display) continue;
@@ -337,7 +437,7 @@ export function buildDisplayMathDecorations(state: EditorState, kind: "md" | "te
       hasUnfolded = true;
       continue;
     }
-    const widget = new MathWidget(span.tex, true);
+    const widget = new MathWidget(span.tex, true, macros);
     builder.add(span.from, span.to, Decoration.replace({ widget, block: true }));
   }
   return { decos: builder.finish(), hasUnfolded };
@@ -351,6 +451,7 @@ export function buildInlineMathDecorations(
   state: EditorState,
   kind: "md" | "tex",
   ranges: ReadonlyArray<{ from: number; to: number }>,
+  macros?: Record<string, string>,
 ): DecorationSet {
   const doc = state.doc;
   const sel = state.selection.main;
@@ -369,7 +470,7 @@ export function buildInlineMathDecorations(
       const absFrom = from + span.from;
       const absTo = from + span.to;
       if (sel.from <= absTo && sel.to >= absFrom) continue;
-      const widget = new MathWidget(span.tex, false);
+      const widget = new MathWidget(span.tex, false, macros);
       builder.add(absFrom, absTo, Decoration.replace({ widget, inclusive: true }));
     }
   }
@@ -435,17 +536,23 @@ export function mathPreview(options: MathPreviewOptions): Extension {
   const inlinePlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
+      macros: Record<string, string> | undefined;
       constructor(view: EditorView) {
-        this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges);
+        this.macros = kind === "tex" ? extractTexMacros(view.state.doc.toString()) : undefined;
+        this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges, this.macros);
       }
       update(update: ViewUpdate) {
+        if (update.docChanged && kind === "tex") {
+          this.macros = extractTexMacros(update.state.doc.toString());
+        }
         if (
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
+          update.geometryChanged ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges);
+          this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges, this.macros);
         }
       }
     },
