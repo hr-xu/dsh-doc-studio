@@ -17,7 +17,7 @@ export const API_PREFIX = "/api/doc-studio";
 export const SIDECAR_DIR = ".ds-comments";
 
 /** Supported document extensions. */
-export const SUPPORTED_EXTENSIONS = [".md", ".tex"] as const;
+export const SUPPORTED_EXTENSIONS = [".md", ".markdown", ".tex"] as const;
 
 export * from "./comments/schema.js";
 export * from "./comments/anchor.js";
@@ -30,4 +30,5 @@ export * from "./sync/index.js";
 export * from "./inline-edit/index.js";
 export * from "./tex/index.js";
 export * from "./history/index.js";
+export * from "./watchlist/index.js";
 export { PathError, resolveDocPath, resolveWorkdir, toPosix, isInside, shortId } from "./paths.js";

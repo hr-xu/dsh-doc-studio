@@ -77,6 +77,11 @@ export interface CommentRailProps {
   onDraftComposingChange?(composing: boolean): void;
   onDraftSubmit?(): void;
   onDraftCancel?(): void;
+  /** Wide-screen dock pin toggle (defaults to floating drawer on laptop screens). */
+  pinned?: boolean;
+  canPin?: boolean;
+  onTogglePin?(): void;
+  onClose?(): void;
   className?: string;
 }
 
@@ -763,6 +768,32 @@ export function CommentRail(props: CommentRailProps) {
                     title={`展开右上角归档区，查看或恢复 ${archived.length} 条历史批注`}
                   >
                     归档 {archived.length} ▾
+                  </button>
+                )}
+                {props.canPin && props.onTogglePin && (
+                  <button
+                    type="button"
+                    className={`ds-btn ds-icon-btn${props.pinned ? " ds-on" : ""}`}
+                    onClick={props.onTogglePin}
+                    title={props.pinned ? "取消固定（恢复浮层不挤压正文）" : "固定到右侧（宽屏常驻）"}
+                    aria-label={props.pinned ? "取消固定批注栏" : "固定批注栏"}
+                    aria-pressed={props.pinned}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill={props.pinned ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M5.5 2.5h5l-.8 3.6 2 2v1H4.3v-1l2-2-.8-3.6z" />
+                      <line x1="8" y1="9.1" x2="8" y2="13.8" />
+                    </svg>
+                  </button>
+                )}
+                {props.onClose && (
+                  <button
+                    type="button"
+                    className="ds-btn ds-icon-btn"
+                    onClick={props.onClose}
+                    title="收起批注栏"
+                    aria-label="收起批注栏"
+                  >
+                    ✕
                   </button>
                 )}
               </>

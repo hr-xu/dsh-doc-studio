@@ -12,6 +12,8 @@
  */
 import { ReviewMenuIcon } from "./ReviewMenuIcon.js";
 import { DocStudioBody } from "./DocStudioBody.js";
+import { DocStudioTabTitle } from "./DocStudioTabTitle.js";
+import { isDefaultOpenEnabled, subscribeDefaultOpen } from "./default-open.js";
 import { parseFileAddress, sessionFileAddress } from "./dsh-compat.js";
 import type { ClientContext, SidebarRightTabDefinition } from "./dsh-types.js";
 import { en, NS, zh } from "./locale.js";
@@ -28,10 +30,16 @@ export const name = DOC_STUDIO_ID;
 /** Browser services this plugin waits for (fiber `inject`). */
 export const inject = ["slots", "locale", "sidebarRightTabs", "sidebarRight", "sessions", "conversation", "contextMenus"];
 
-export const tabDefinition = (t: (key: "tab.title" | "viewer.title" | "guide.title" | "guide.description") => string): SidebarRightTabDefinition => ({
+const DEFAULT_PATTERNS = ["*.md", "*.markdown", "*.tex"] as const;
+
+export const tabDefinition = (
+  t: (key: "tab.title" | "viewer.title" | "guide.title" | "guide.description") => string,
+  claimDefault = false,
+): SidebarRightTabDefinition => ({
   id: DOC_STUDIO_ID,
   kind: DOC_STUDIO_KIND,
   keepMounted: true,
+  ...(claimDefault ? { patterns: DEFAULT_PATTERNS, priority: "extension" as const } : {}),
   canOpen: (address) => {
     const parsed = parseFileAddress(address);
     return parsed !== undefined && isSupportedFile(parsed.path);
@@ -53,7 +61,17 @@ export function apply(ctx: ClientContext): void {
   mountStyles(ctx);
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "dsh-doc-studio: dictionaries");
 
-  ctx.effect(() => ctx.sidebarRightTabs.register(tabDefinition(t)), "dsh-doc-studio: tab type");
+  ctx.effect(() => {
+    let dispose = ctx.sidebarRightTabs.register(tabDefinition(t, isDefaultOpenEnabled()));
+    const unsub = subscribeDefaultOpen((enabled) => {
+      dispose();
+      dispose = ctx.sidebarRightTabs.register(tabDefinition(t, enabled));
+    });
+    return () => {
+      unsub();
+      dispose();
+    };
+  }, "dsh-doc-studio: tab type");
 
   ctx.effect(
     () =>
@@ -61,6 +79,14 @@ export function apply(ctx: ClientContext): void {
         ctx.slots.register({ name: "sidebar.right.pane.tab", key: DOC_STUDIO_ID, locale: NS }, DocStudioBody),
       ),
     "dsh-doc-studio: body",
+  );
+
+  ctx.effect(
+    () =>
+      ctx.slots.inject("sidebar.right.pane.tab.title", () =>
+        ctx.slots.register({ name: "sidebar.right.pane.tab.title", key: DOC_STUDIO_ID, locale: NS }, DocStudioTabTitle),
+      ),
+    "dsh-doc-studio: title",
   );
 
   const iconKey = "dsh-doc-studio.review";

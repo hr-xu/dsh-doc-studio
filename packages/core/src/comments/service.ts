@@ -15,6 +15,7 @@ import { serialize, withFileLock } from "./lock.js";
 import { SidecarJsonAdapter } from "./adapters/sidecar.js";
 import { HistoryService } from "../history/service.js";
 import type { SnapshotReason } from "../history/types.js";
+import { WatchlistService } from "../watchlist/service.js";
 import {
   type CommentMessage,
   CommentMessageSchema,
@@ -88,17 +89,24 @@ export class CommentService {
 
   private sync?: DocSyncEngine;
   readonly history?: HistoryService;
+  readonly watchlist: WatchlistService;
 
   constructor(private readonly options: ServiceOptions = {}) {
+    this.watchlist = new WatchlistService({ defaultWorkdir: options.defaultWorkdir });
     if (options.history !== false) {
       this.history = options.history ?? new HistoryService();
       this.history.attachComments(this);
+      const history = this.history;
+      this.watchlist.setRebaselineHandler(async (root, rel, diskText) => {
+        await history.captureQuietly(root, rel, diskText, { reason: "sync_resolved" });
+      });
     }
   }
 
   /** Connect the DocSyncEngine: every write then registers a self-write and mutations broadcast `comments`. */
   attachSync(engine: DocSyncEngine | undefined): void {
     this.sync = engine;
+    this.watchlist.attachSync(engine);
     // External sidecar writes (stdio MCP) arrive as bare notifications; enrich them with the
     // re-anchored threads so clients apply one self-contained, ordered event.
     engine?.setSidecarHandler((workdir, rel) => {
@@ -264,6 +272,7 @@ export class CommentService {
       await this.history.captureQuietly(root, rel, current, { reason: "initial" });
       await this.history.captureQuietly(root, rel, res.content, { reason: options.historyReason ?? "manual" });
     }
+    this.watchlist.markSeen(root, rel);
     return res;
   }
 
@@ -682,6 +691,7 @@ export class CommentService {
     if (options.remainingChunks <= 0) {
       if (this.history) await this.history.captureQuietly(root, rel, finalText, { reason: "sync_resolved" });
       await this.pruneResolvedActionableMarks(root, rel, finalText, mode);
+      this.watchlist.markSeen(root, rel);
     }
     sync.publishComments(root, rel, "mutation", {
       threads: await this.resolveThreads(root, rel, finalText, await adapters[mode].load(rel, finalText), mode),

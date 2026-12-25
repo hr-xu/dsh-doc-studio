@@ -325,6 +325,57 @@ export interface DocStudioAdapter {
   historyExport?(input: { workdir: string; file: string; snapshotId: string }): Promise<HistoryExportResult>;
   /** OS file action: reveal file (or compiled PDF) in Finder/Explorer or open with system default app. */
   revealFile?(input: FileRevealInput): Promise<FileRevealResult>;
+  /** Explicit Watchlist: read workspace manifest and lightweight per-file status summary. */
+  watchlistStatus?(workdir: string): Promise<WatchlistState>;
+  /** Explicit Watchlist: add a single file or directory rule. */
+  watchlistAdd?(input: { workdir: string; file?: string; dir?: string }): Promise<WatchlistState>;
+  /** Explicit Watchlist: remove a single file or directory rule. */
+  watchlistRemove?(input: { workdir: string; file?: string; dir?: string }): Promise<WatchlistState>;
+  /** Explicit Watchlist: re-baseline selected or all watched files to current disk content. */
+  watchlistResetBaseline?(input: { workdir: string; files?: string[] }): Promise<WatchlistState & { resetCount: number; skippedDirtyCount: number }>;
+  /** Explicit Watchlist: remove clean single-file entries (keeps directory rules intact). */
+  watchlistClearClean?(workdir: string): Promise<WatchlistState & { removedCount: number }>;
+  /** Explicit Watchlist: backup a corrupted `.watchlist.json` and reset to an empty manifest. */
+  watchlistRecover?(workdir: string): Promise<WatchlistState & { backupFile: string | null }>;
+}
+
+export interface WatchlistManifest {
+  version: 1;
+  files: string[];
+  dirs: string[];
+  ignoredFiles?: string[];
+  updatedAt: string;
+}
+
+export interface WatchedItemStatus {
+  file: string;
+  source: "file" | "dir";
+  sourceDir?: string;
+  exists: boolean;
+  hasExternalDiff: boolean;
+  hasConflict: boolean;
+  isNew: boolean;
+  openCommentCount: number;
+  aiHandledCount: number;
+  actionableMarkCount: number;
+  baselineHash?: string;
+  diskHash?: string;
+}
+
+export interface WatchlistDirSummary {
+  dir: string;
+  fileCount: number;
+  exists: boolean;
+}
+
+export interface WatchlistState {
+  workdir: string;
+  manifest: WatchlistManifest;
+  items: WatchedItemStatus[];
+  dirs: WatchlistDirSummary[];
+  truncated: boolean;
+  limit: number;
+  seq: number;
 }
 
 export type SnapshotReason =
@@ -628,6 +679,7 @@ export interface SyncResolveResult {
 export type StudioEvent =
   | { type: "sync"; seq: number; workdir: string; state: SyncState }
   | { type: "comments"; seq: number; workdir: string; file: string; storageMode: StorageMode; threads: CommentThread[]; marks?: Mark[] }
+  | { type: "watchlist"; seq: number; workdir: string; reason: "updated" | "dir_change"; file?: string; dir?: string }
   | { type: "rotate"; seq?: number };
 
 /** Compact pointer instruction handed to the Composer (text is what the model receives). */

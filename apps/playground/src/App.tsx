@@ -104,7 +104,7 @@ export function App() {
   const [pointer, setPointer] = useState<ComposerPointer | null>(null);
   const [status, setStatus] = useState("Mock Adapter（内存）· 事件流 2s 轮转");
   const [currentFile, setCurrentFile] = useState<string | null>(null);
-  const [eventCount, setEventCount] = useState({ sync: 0, comments: 0, rotate: 0 });
+  const [eventCount, setEventCount] = useState({ sync: 0, comments: 0, watchlist: 0, rotate: 0 });
   const [log, setLog] = useState<string[]>([]);
   const view = useRef<DocStudioViewHandle>(null);
 
@@ -120,6 +120,7 @@ export function App() {
         setEventCount((c) => ({ ...c, [event.type]: c[event.type] + 1 }));
         if (event.type === "sync") note(`sync 事件：${event.state.file} ${event.state.hasConflict ? `冲突 ×${event.state.conflictCount}` : event.state.hasExternalDiff ? "外部改动" : "无差异"}`);
         if (event.type === "comments") note(`comments 事件：${event.file}（${event.threads.length} 条）`);
+        if (event.type === "watchlist") note(`watchlist 事件：${event.reason}${event.file ? ` · ${event.file}` : ""}`);
         if (event.type === "rotate") note("rotate → 150ms 后续连");
       },
       new AbortController().signal,

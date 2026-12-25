@@ -72,7 +72,16 @@ export interface CommentsEvent {
   marks?: unknown[];
 }
 
-export type DocStudioEvent = SyncEvent | CommentsEvent;
+export interface WatchlistEvent {
+  type: "watchlist";
+  seq: number;
+  workdir: string;
+  reason: "updated" | "dir_change";
+  file?: string;
+  dir?: string;
+}
+
+export type DocStudioEvent = SyncEvent | CommentsEvent | WatchlistEvent;
 
 export interface SyncEngineOptions {
   debounceMs?: number;
@@ -373,6 +382,27 @@ export class DocSyncEngine {
     this.publish({ type: "comments", workdir, file, reason, ...(payload ? { threads: payload.threads, storageMode: payload.storageMode, ...(payload.marks ? { marks: payload.marks } : {}) } : {}) });
   }
 
+  /** Broadcast a lightweight workspace watchlist update (explicit add/remove/reset or dir add/unlink). */
+  publishWatchlist(workdir: string, reason: WatchlistEvent["reason"], extra?: { file?: string; dir?: string }): void {
+    this.publish({
+      type: "watchlist",
+      workdir,
+      reason,
+      ...(extra?.file ? { file: extra.file } : {}),
+      ...(extra?.dir !== undefined ? { dir: extra.dir } : {}),
+    });
+  }
+
+  /** Advance a clean file's baseline to `text` and emit a clean `sync` event so open tabs drop stale diffs. */
+  rebaseline(workdir: string, file: string, text: string): boolean {
+    const entry = this.files.get(this.keyOf(workdir, file));
+    if (!entry || entry.state.editorDirty) return false;
+    this.commitSelfWrite(workdir, file, text);
+    const snap = this.snapshot(entry, text, false, 0);
+    this.publish({ type: "sync", ...snap });
+    return true;
+  }
+
   /** Route sidecar-change notifications through `fn` (e.g. to attach the refreshed threads). */
   setSidecarHandler(fn: ((workdir: string, rel: string) => void) | null): void {
     this.sidecarHandler = fn;
@@ -399,7 +429,7 @@ export class DocSyncEngine {
     const onChange = (path: string) => {
       if (!path.endsWith(".json")) return;
       const rel = toPosix(path.slice(dir.length + 1)).replace(/\.json$/, "");
-      if (!rel || rel.startsWith("..") || rel === ".history" || rel.startsWith(".history/")) return;
+      if (!rel || rel.startsWith("..") || rel === ".history" || rel.startsWith(".history/") || rel.startsWith(".watchlist")) return;
       const sidecarKey = `${workdir}::${rel}`;
       const latest = this.recentSidecarWrites.get(sidecarKey);
       if (latest) {
@@ -444,7 +474,7 @@ export class DocSyncEngine {
     return this.buffer.filter((e) => e.workdir === workdir && e.seq > lastSeq);
   }
 
-  private publish(event: Omit<SyncEvent, "seq"> | Omit<CommentsEvent, "seq">): void {
+  private publish(event: Omit<SyncEvent, "seq"> | Omit<CommentsEvent, "seq"> | Omit<WatchlistEvent, "seq">): void {
     if (this.disposed) return;
     const seq = ++this.seq;
     const full = { ...event, seq } as DocStudioEvent;

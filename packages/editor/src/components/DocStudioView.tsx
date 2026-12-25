@@ -39,6 +39,7 @@ import type {
   SnapshotEntry,
   MilestoneGroup,
   HumanEditSummary,
+  WatchlistState,
 } from "../types.js";
 import {
   ACTIONABLE_MARK_KINDS,
@@ -58,6 +59,7 @@ import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
 import { PdfReviewView, type PdfRegionPayload, type PdfSelectionPayload } from "./PdfReviewView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
+import { SidebarIcon, WatchIcon, WorkbenchSidebar, sortWatchedItems } from "./WorkbenchSidebar.js";
 import { isAgentHandledThread, partitionThreads, previousRoundThreadIds, visibleEditorThreads } from "../thread-state.js";
 
 export type ViewMode = EditorMode | "read";
@@ -81,13 +83,28 @@ export interface DocStudioViewProps {
   workdirControl?: { sessionWorkdir?: string; onOverride(workdir: string): void; onReset(): void };
   /** Reports the open document. */
   onFileChange?(file: string | null): void;
+  /** Reports whether this tab currently holds unsaved edits (used to guard cross-tab switches). */
+  onDirtyChange?(dirty: boolean): void;
   /** Shared preview owner handles navigation and remembers the active scrollport. */
   scrollportRef?(element: HTMLElement | null): void;
   /** Initial file (workspace-relative). When omitted the first file is opened. */
   file?: string;
+  /** Host navigation revision (DSH `tab.navigation.revision`): re-selecting the tab's original file returns to it after in-tab switching. */
+  navRevision?: number;
   author?: string;
   /** Receive the pointer instruction for the left-hand Composer. */
   onCompose?(pointer: ComposerPointer): void;
+  /** Host tab visibility hint (DSH `tab.visible`): pauses background work immediately without waiting for observers. */
+  visible?: boolean;
+  /** When `"page"`, renders the full-pane Doc Studio Workbench when no file is selected yet (`+ → Doc Studio`). */
+  workbenchMode?: "doc" | "page";
+  /** Open a file in a separate DSH resource tab (`⌘+Click` or行尾新 Tab 按钮). */
+  onOpenInNewTab?(file: string): void;
+  /** Escape hatch: open the current file in DSH's built-in read-only text preview. */
+  onOpenNativePreview?(file: string): void;
+  /** Controlled toggle for gentle `.md / .tex` left-click takeover in DSH file tree. Return `false` if blocked by dirty tabs. */
+  defaultOpenEnabled?: boolean;
+  onToggleDefaultOpen?(enabled: boolean): boolean | void;
   className?: string;
 }
 
@@ -149,13 +166,18 @@ export interface ReviewState {
   baseHash: string;
 }
 
+/** Minimum outer `.ds-body` width required to allow docking a side rail inline beside the editor. */
+export const RAIL_DOCK_MIN_WIDTH = 1040;
+
 /**
- * The rail floats over the text only when the OUTER body is narrow. Deciding on
- * the outer width keeps this independent of whether the rail is docked or
- * floating, so there is no feedback loop (the previous 60fps oscillation).
+ * Side rails (CommentRail / HistoryPanel / WorkbenchSidebar) float as an overlay drawer on
+ * laptop screens (`< 1040px`) and whenever not explicitly pinned by the user, keeping 100%
+ * horizontal space for reading and editing. Deciding on the outer width avoids layout oscillation.
  */
-export function isRailOverlay(bodyWidth: number): boolean {
-  return bodyWidth > 0 && bodyWidth < 720;
+export function isRailOverlay(bodyWidth: number, pinned = false): boolean {
+  if (bodyWidth <= 0) return false;
+  if (bodyWidth < RAIL_DOCK_MIN_WIDTH) return true;
+  return !pinned;
 }
 
 /** Debounced dirty → adapter.watchSync so the Host can diff3-protect the draft. */
@@ -187,7 +209,25 @@ interface ConflictInfo {
 }
 
 export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>(function DocStudioView(
-  { adapter, workdir, file: initialFile, author = "user", onCompose, onFileChange, className, workdirControl, scrollportRef },
+  {
+    adapter,
+    workdir,
+    file: initialFile,
+    navRevision,
+    author = "user",
+    onCompose,
+    onFileChange,
+    onDirtyChange,
+    className,
+    workdirControl,
+    scrollportRef,
+    visible: hostVisible,
+    workbenchMode = "doc",
+    onOpenInNewTab,
+    onOpenNativePreview,
+    defaultOpenEnabled,
+    onToggleDefaultOpen,
+  },
   ref,
 ) {
   const [file, setFile] = useState<string | null>(null);
@@ -282,6 +322,53 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const [draftY, setDraftY] = useState<number | null>(null);
   /** The rail is shown only when the user opens it; single comments float beside the text when closed. */
   const [railPinned, setRailPinned] = useState(false);
+  /** Whether the right drawer (CommentRail / HistoryPanel) is explicitly docked on wide screens (>= 1040px). */
+  const [rightDockPinned, setRightDockPinned] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("dsh-doc-studio:right-dock-pinned") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const updateRightDockPinned = useCallback((next: boolean) => {
+    setRightDockPinned(next);
+    try {
+      localStorage.setItem("dsh-doc-studio:right-dock-pinned", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, []);
+  /** Floating vertical left workbench drawer (collapsed by default on laptops). */
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [workbenchPinned, setWorkbenchPinned] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("dsh-doc-studio:workbench-pinned") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const updateWorkbenchPinned = useCallback((next: boolean) => {
+    setWorkbenchPinned(next);
+    try {
+      localStorage.setItem("dsh-doc-studio:workbench-pinned", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, []);
+  const watchlistSupported = typeof adapter.watchlistStatus === "function";
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [workspaceFilesLoading, setWorkspaceFilesLoading] = useState(false);
+  const [watchlist, setWatchlist] = useState<WatchlistState | null>(null);
+  const watchlistRef = useRef<WatchlistState | null>(null);
+  watchlistRef.current = watchlist;
+  const [watchlistLoading, setWatchlistLoading] = useState(false);
+  const [watchlistError, setWatchlistError] = useState<string | null>(null);
+  const [watchlistCorrupted, setWatchlistCorrupted] = useState(false);
+  const watchlistRefreshTimerRef = useRef(0);
+  const prevNavRevRef = useRef<number | undefined>(navRevision);
+  const [nextReviewPrompt, setNextReviewPrompt] = useState<{ nextFile: string; remainingCount: number } | null>(null);
+  /** Per-file viewport cache (scrollTop + cursor) for instant in-tab document switching. */
+  const docViewCacheRef = useRef<Map<string, { scrollTop: number; anchor: number; head: number }>>(new Map());
   /** Vertical offset (px) inside `.ds-editor-pane` for the Notion-style floating comment popover. */
   const [commentPopTop, setCommentPopTop] = useState(8);
   /** Width of the OUTER `.ds-body` (independent of the rail being docked or floating). */
@@ -295,9 +382,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const rootRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   // Foreground / background visibility lifecycle for DSH `keepMounted: true` tabs.
-  // Defaults to `true` so headless / jsdom test environments without layout stay active.
-  const [paneVisible, setPaneVisible] = useState(true);
-  const paneVisibleRef = useRef(true);
+  // Combines host `tab.visible` (immediate, zero observer lag) with DOM layout fallback.
+  const [domVisible, setDomVisible] = useState(true);
+  const paneVisible = hostVisible !== undefined ? hostVisible && domVisible : domVisible;
+  const paneVisibleRef = useRef(paneVisible);
   paneVisibleRef.current = paneVisible;
   const pendingBgSyncRef = useRef<SyncState | null>(null);
   const pendingBgSyncFetchRef = useRef(false);
@@ -447,19 +535,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   showTexPdfRef.current = showTexPdf;
   const showTexSource = kind === "tex" && (historyCompare !== null || effectiveTexView === "source" || effectiveTexView === "split");
 
-  // When `.ds-editor-pane` unhides (e.g. switching PDF -> Source or Split), trigger a CM6 re-measure
-  // so soft line-wrapping and visibleRanges math decorations sync immediately to the pane width.
+  // When `.ds-editor-pane` unhides (e.g. switching PDF -> Source or Workbench page -> doc), trigger
+  // a CM6 re-measure so soft line-wrapping and visibleRanges decorations sync immediately.
   useEffect(() => {
-    if (!showTexSource) return;
+    if (!showTexSource && !file) return;
     const raf = requestAnimationFrame(() => {
       editor.current?.view.requestMeasure();
     });
     return () => cancelAnimationFrame(raf);
-  }, [showTexSource, effectiveTexView]);
+  }, [showTexSource, effectiveTexView, file]);
 
   useEffect(() => {
     onFileChange?.(file);
   }, [file, onFileChange]);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   useImperativeHandle(
     ref,
@@ -669,11 +761,17 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         prevModeBeforeReview.current = "read";
         setModeTracked("live");
       }
+      // Yield unpinned right drawer so Diff review gets 100% horizontal space on laptops.
+      if (isRailOverlay(bodyRef.current?.clientWidth ?? 0, rightDockPinned)) {
+        setRailPinned(false);
+        setHistoryOpen(false);
+      }
+      setNextReviewPrompt(null);
       reviewDiskHashRef.current = diskHash ?? "";
       merge.enter(baselineText);
       setReview({ remaining: merge.remaining });
     },
-    [replaceDoc, reanchor, setModeTracked],
+    [replaceDoc, reanchor, setModeTracked, rightDockPinned],
   );
 
   /** Apply a sync snapshot from the Host: the single place that reacts to disk changes. */
@@ -789,6 +887,27 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return false;
       }
       const seq = ++openSeqRef.current;
+      // Save previous file's scroll & cursor position before switching in-place.
+      const prevFile = fileRef.current;
+      const prevView = editor.current?.view;
+      if (prevFile && prevFile !== path && prevView) {
+        const sel = prevView.state.selection.main;
+        const cache = docViewCacheRef.current;
+        const key = `${workdir}::${prevFile}`;
+        cache.delete(key);
+        cache.set(key, { scrollTop: prevView.scrollDOM.scrollTop, anchor: sel.anchor, head: sel.head });
+        while (cache.size > 40) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+          else break;
+        }
+      }
+      // Auto-dismiss unpinned overlay drawers on document switch.
+      if (isRailOverlay(bodyRef.current?.clientWidth ?? 0, rightDockPinned)) {
+        setRailPinned(false);
+        setHistoryOpen(false);
+      }
+      setNextReviewPrompt(null);
       setBusy(true);
       setError(null);
       try {
@@ -862,6 +981,21 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               effects: EditorView.scrollIntoView(ln.from, { y: "center" }),
             });
             view.focus();
+          }
+        } else if (editor.current) {
+          // Restore cached scroll & cursor when switching back to a previously viewed file in this tab.
+          const cached = docViewCacheRef.current.get(`${workdir}::${path}`);
+          if (cached) {
+            const view = editor.current.view;
+            const len = view.state.doc.length;
+            const anchor = Math.max(0, Math.min(len, cached.anchor));
+            const head = Math.max(0, Math.min(len, cached.head));
+            view.dispatch({ selection: { anchor, head } });
+            requestAnimationFrame(() => {
+              if (fileRef.current === path && editor.current?.view === view) {
+                view.scrollDOM.scrollTop = cached.scrollTop;
+              }
+            });
           }
         }
         return true;
@@ -1136,10 +1270,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       const styleHidden = typeof window !== "undefined" && window.getComputedStyle(el).visibility === "hidden";
       const hiddenByLayout = styleHidden || (!intersecting && (el.offsetParent === null || zeroSized)) || (sawLayoutSize && zeroSized);
       const next = !docHidden && !hiddenByLayout;
-      if (paneVisibleRef.current !== next) {
-        paneVisibleRef.current = next;
-        setPaneVisible(next);
-      }
+      setDomVisible((prev) => (prev === next ? prev : next));
     };
     const onVisibility = () => recompute();
     document.addEventListener("visibilitychange", onVisibility);
@@ -1307,33 +1438,44 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   reconcileSyncRef.current = reconcileSync;
 
   // Reconcile any deferred background events once when this tab returns to the foreground.
+  // Yield one animation frame so the browser paints the newly focused tab first (zero switch stutter).
   useEffect(() => {
     if (!paneVisible) return;
-    const path = fileRef.current;
-    const pendingSync = pendingBgSyncRef.current;
-    const needsSyncFetch = pendingBgSyncFetchRef.current;
-    const needsTexStale = pendingBgTexStaleRef.current;
-    const needsTexAnn = pendingBgTexAnnotationsRef.current;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled || !paneVisibleRef.current) return;
+      const path = fileRef.current;
+      const pendingSync = pendingBgSyncRef.current;
+      const needsSyncFetch = pendingBgSyncFetchRef.current;
+      const needsTexStale = pendingBgTexStaleRef.current;
+      const needsTexAnn = pendingBgTexAnnotationsRef.current;
 
-    if (needsTexStale) {
-      pendingBgTexStaleRef.current = false;
-      setTexPdfStale(true);
-    }
-    if (needsSyncFetch && path) {
-      // Keep `pendingBgSyncFetchRef` & `pendingBgCommentsRef` until `reconcileSync` applies cleanly!
-      syncRetryCountRef.current = 0;
-      void reconcileSync();
-    } else {
-      if (pendingSync && pendingSync.file === path) {
-        pendingBgSyncRef.current = null;
-        applySync(pendingSync);
+      if (needsTexStale) {
+        pendingBgTexStaleRef.current = false;
+        setTexPdfStale(true);
       }
-      if (path) flushQueuedComments(path);
-    }
-    if (needsTexAnn && path && fileKind(path) === "tex") {
-      pendingBgTexAnnotationsRef.current = false;
-      void refreshTexAnnotationsRef.current();
-    }
+      if (needsSyncFetch && path) {
+        // Keep `pendingBgSyncFetchRef` & `pendingBgCommentsRef` until `reconcileSync` applies cleanly!
+        syncRetryCountRef.current = 0;
+        void reconcileSync();
+      } else {
+        if (pendingSync && pendingSync.file === path) {
+          pendingBgSyncRef.current = null;
+          applySync(pendingSync);
+        }
+        if (path) flushQueuedComments(path);
+      }
+      if (needsTexAnn && path && fileKind(path) === "tex") {
+        pendingBgTexAnnotationsRef.current = false;
+        void refreshTexAnnotationsRef.current();
+      }
+    };
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : 0;
+    if (!raf) run();
+    return () => {
+      cancelled = true;
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paneVisible, reconcileSync, applySync, applyThreads]);
 
@@ -1346,7 +1488,99 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     pendingBgTexAnnotationsRef.current = false;
   }, [file]);
 
-  // Live events (shared 6s-rotating SSE hub): sync + comments.
+  // ---- Watchlist & Workspace file tree loaders ----
+  const setWatchlistErrFrom = useCallback((e: unknown) => {
+    setWatchlistError(e instanceof Error ? e.message : String(e));
+    setWatchlistCorrupted(e instanceof HttpError && e.code === "WATCHLIST_CORRUPTED");
+  }, []);
+
+  const refreshWatchlist = useCallback(async () => {
+    if (!adapter.watchlistStatus) return;
+    setWatchlistLoading(true);
+    setWatchlistError(null);
+    setWatchlistCorrupted(false);
+    try {
+      const next = await adapter.watchlistStatus(workdir);
+      setWatchlist(next);
+    } catch (e) {
+      setWatchlistErrFrom(e);
+    } finally {
+      setWatchlistLoading(false);
+    }
+  }, [adapter, workdir, setWatchlistErrFrom]);
+
+  const refreshWorkspaceFiles = useCallback(async () => {
+    setWorkspaceFilesLoading(true);
+    try {
+      const res = await adapter.listFiles(workdir);
+      setWorkspaceFiles(res.files.filter(isSupportedFile));
+    } catch {
+      // keep previous list
+    } finally {
+      setWorkspaceFilesLoading(false);
+    }
+  }, [adapter, workdir]);
+
+  const scheduleWatchlistRefresh = useCallback(
+    (includeFiles = false) => {
+      window.clearTimeout(watchlistRefreshTimerRef.current);
+      watchlistRefreshTimerRef.current = window.setTimeout(() => {
+        void refreshWatchlist();
+        if (includeFiles) void refreshWorkspaceFiles();
+      }, 180);
+    },
+    [refreshWatchlist, refreshWorkspaceFiles],
+  );
+  useEffect(() => () => window.clearTimeout(watchlistRefreshTimerRef.current), []);
+
+  // Load lightweight watchlist summary once per workdir so toolbar badge & explicit watch icon stay live.
+  useEffect(() => {
+    if (adapter.watchlistStatus) void refreshWatchlist();
+  }, [adapter, workdir, refreshWatchlist]);
+
+  // Load workspace document list lazily when the workbench drawer opens or when mounted in full-page workbench mode.
+  const showWorkbenchPage = workbenchMode === "page" && !file;
+  useEffect(() => {
+    if (workbenchOpen || showWorkbenchPage) {
+      void refreshWorkspaceFiles();
+      if (adapter.watchlistStatus) void refreshWatchlist();
+    }
+  }, [workbenchOpen, showWorkbenchPage, adapter, refreshWorkspaceFiles, refreshWatchlist]);
+
+  const ensureWatchedOnSendToAi = useCallback(
+    async (targetFile: string) => {
+      if (!adapter.watchlistAdd || !targetFile) return;
+      const already = watchlistRef.current?.items.some((item) => item.file === targetFile);
+      if (already) return;
+      try {
+        const next = await adapter.watchlistAdd({ workdir, file: targetFile });
+        setWatchlist(next);
+        showToast("已加入追踪，AI 改完后可查看 Diff");
+      } catch {
+        // non-fatal
+      }
+    },
+    [adapter, workdir, showToast],
+  );
+
+  const checkNextPendingReview = useCallback((finishedFile: string) => {
+    const currentList = watchlistRef.current?.items ?? [];
+    const remaining = sortWatchedItems(
+      currentList.filter(
+        (item) =>
+          item.file !== finishedFile &&
+          item.exists &&
+          (item.hasExternalDiff || item.hasConflict || item.isNew),
+      ),
+    );
+    if (remaining.length > 0) {
+      setNextReviewPrompt({ nextFile: remaining[0]!.file, remainingCount: remaining.length });
+    } else {
+      setNextReviewPrompt(null);
+    }
+  }, []);
+
+  // Live events (shared 6s-rotating SSE hub): sync + comments + watchlist.
   useEffect(() => {
     const ac = new AbortController();
     eventsAbort.current = ac;
@@ -1359,7 +1593,42 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       workdir,
       (event: StudioEvent) => {
         if (event.type === "rotate") return;
+        if (event.type === "watchlist") {
+          scheduleWatchlistRefresh(event.reason === "dir_change");
+          return;
+        }
         if (event.type === "sync") {
+          // Patch matching watchlist item in-place with zero extra HTTP calls.
+          if (watchlistRef.current && event.state.file) {
+            setWatchlist((prev) => {
+              if (!prev) return prev;
+              const idx = prev.items.findIndex((i) => i.file === event.state.file);
+              if (idx < 0) return prev;
+              const cur = prev.items[idx]!;
+              const nextDiff = event.state.hasExternalDiff === true;
+              const nextConflict = event.state.hasConflict === true;
+              const nextNew = nextDiff ? cur.isNew : false;
+              if (
+                cur.hasExternalDiff === nextDiff &&
+                cur.hasConflict === nextConflict &&
+                cur.isNew === nextNew &&
+                cur.baselineHash === event.state.baselineHash &&
+                cur.diskHash === event.state.diskHash
+              ) {
+                return prev;
+              }
+              const items = prev.items.slice();
+              items[idx] = {
+                ...cur,
+                hasExternalDiff: nextDiff,
+                hasConflict: nextConflict,
+                isNew: nextNew,
+                baselineHash: event.state.baselineHash,
+                diskHash: event.state.diskHash,
+              };
+              return { ...prev, items };
+            });
+          }
           const isCurrentFile = event.state.file === fileRef.current;
           const isTexProjectFile = Boolean(event.state.file && fileKind(event.state.file) === "tex" && isRelevantTexFile(event.state.file));
           if (!isCurrentFile && !isTexProjectFile) return;
@@ -1416,6 +1685,35 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           }
           if (isTexProjectFile) setTexPdfStale(true);
         } else if (event.type === "comments") {
+          // Patch matching watchlist item's comment/mark counts in-place with zero HTTP calls.
+          if (watchlistRef.current && event.file) {
+            setWatchlist((prev) => {
+              if (!prev) return prev;
+              const idx = prev.items.findIndex((i) => i.file === event.file);
+              if (idx < 0) return prev;
+              let openCommentCount = 0;
+              let aiHandledCount = 0;
+              for (const t of event.threads) {
+                if (t.status !== "open") continue;
+                if (isAgentHandledThread(t)) aiHandledCount += 1;
+                else openCommentCount += 1;
+              }
+              const actionableMarkCount = event.marks
+                ? event.marks.filter((m) => isActionableMarkKind(m.kind)).length
+                : prev.items[idx]!.actionableMarkCount;
+              const cur = prev.items[idx]!;
+              if (
+                cur.openCommentCount === openCommentCount &&
+                cur.aiHandledCount === aiHandledCount &&
+                cur.actionableMarkCount === actionableMarkCount
+              ) {
+                return prev;
+              }
+              const items = prev.items.slice();
+              items[idx] = { ...cur, openCommentCount, aiHandledCount, actionableMarkCount };
+              return { ...prev, items };
+            });
+          }
           const isCurrentFile = event.file === fileRef.current;
           const isTexProjectFile = isRelevantTexFile(event.file);
           if (!isCurrentFile && !isTexProjectFile) return;
@@ -1452,25 +1750,38 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       unsubscribe();
       ac.abort();
     };
-  }, [adapter, workdir, applySync, applyThreads, flushQueuedComments]);
+  }, [adapter, workdir, applySync, applyThreads, flushQueuedComments, scheduleWatchlistRefresh]);
 
   useEffect(() => {
     if (initialFile) {
       if (isSupportedFile(initialFile)) void openFile(initialFile);
       return;
     }
+    if (workbenchMode === "page") return;
     let current = true;
     adapter
       .listFiles(workdir)
       .then((res) => {
         if (!current) return;
         const list = res.files.filter(isSupportedFile);
+        setWorkspaceFiles(list);
         const target = list[0];
         if (target) void openFile(target);
       })
       .catch((e) => { if (current) setError(e instanceof Error ? e.message : String(e)); });
     return () => { current = false; };
-  }, [adapter, workdir, initialFile, openFile, scrollportRef]);
+  }, [adapter, workdir, initialFile, workbenchMode, openFile, scrollportRef]);
+
+  // P0-1: When DSH re-navigates this tab back to its original resource (`tab.navigation.revision` bumps)
+  // after the user switched to another file in-place, navigate back to `initialFile`.
+  useEffect(() => {
+    if (navRevision === undefined) return;
+    if (prevNavRevRef.current === navRevision) return;
+    prevNavRevRef.current = navRevision;
+    if (initialFile && isSupportedFile(initialFile) && fileRef.current !== initialFile) {
+      void openFile(initialFile);
+    }
+  }, [navRevision, initialFile, openFile]);
 
   useEffect(() => {
     if (!scrollportRef) return;
@@ -1543,7 +1854,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         void adapter.watchSync({ workdir, file: path, editorDirty: true, localDraftText: getDoc() }).catch(() => {});
       }
       if (fileKind(path) === "tex") notifyTexSourceChangedRef.current();
-      void loadHistoryRef.current();
+      if (historyOpenRef.current) void loadHistoryRef.current();
       return true;
     } catch (e) {
       if (fileRef.current !== path) return false;
@@ -1649,7 +1960,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           notifyTexSourceChangedRef.current();
         }
         if (progress.remainingChunks === 0) {
-          void loadHistoryRef.current();
+          if (historyOpenRef.current) void loadHistoryRef.current();
+          if (!session.current?.isActive) checkNextPendingReview(path);
         }
       } catch (e) {
         if (e instanceof HttpError && (e.code === "VERSION_CONFLICT" || e.status === 409)) {
@@ -1685,8 +1997,22 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   loadHistoryRef.current = loadHistory;
 
   useEffect(() => {
-    if (file && adapter.historyList) void loadHistory();
-  }, [historyOpen, file, adapter.historyList, loadHistory]);
+    if (!file || !adapter.historyList) return;
+    if (historyOpen) {
+      void loadHistory();
+      return;
+    }
+    // Lazy lightweight fetch for `humanEditsSinceLastAi` only when the user opens the comment rail.
+    if (railPinned && humanEditsSummary === null) {
+      const target = file;
+      void adapter
+        .historyList(workdir, target, { limit: 1 })
+        .then((res) => {
+          if (fileRef.current === target) setHumanEditsSummary(res.humanEditsSinceLastAi ?? null);
+        })
+        .catch(() => {});
+    }
+  }, [historyOpen, railPinned, file, workdir, adapter, loadHistory, humanEditsSummary]);
 
   const copyToClipboard = useCallback(
     async (text: string, label: string) => {
@@ -2146,9 +2472,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setDirty(false);
       dirtyRef.current = false;
       reanchor();
-      void loadHistoryRef.current();
+      if (historyOpenRef.current) void loadHistoryRef.current();
       if (source === "external") {
         void autoArchiveRef.current("审阅完成，已自动归档");
+        checkNextPendingReview(file);
       }
     } catch (e) {
       // keep the review and its selections; the human can retry or re-open the document
@@ -2897,6 +3224,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     });
     if (onCompose) onCompose(pointer);
     else void copyToClipboard(pointer.text, "待改标记指令");
+    if (railOverlay) setRailPinned(false);
+    void ensureWatchedOnSendToAi(path);
   };
 
   const clearActionableMarks = async () => {
@@ -3079,7 +3408,160 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   const openCount = pendingCount + aiHandledCount;
   // Right list rail stays collapsed by default; single highlights & drafts float cleanly beside the text.
   const railVisible = railPinned;
-  const railOverlay = isRailOverlay(bodyWidth);
+  const canPinSide = bodyWidth >= RAIL_DOCK_MIN_WIDTH;
+  const railOverlay = isRailOverlay(bodyWidth, rightDockPinned);
+  const workbenchOverlay = isRailOverlay(bodyWidth, workbenchPinned);
+  const currentWatchedItem = useMemo(
+    () => (file ? watchlist?.items.find((i) => i.file === file) ?? null : null),
+    [file, watchlist],
+  );
+  const isCurrentExplicitFile = Boolean(file && watchlist?.manifest.files.includes(file));
+  const pendingWatchDiffCount = useMemo(
+    () => (watchlist?.items ?? []).filter((i) => i.exists && (i.hasExternalDiff || i.hasConflict || i.isNew)).length,
+    [watchlist],
+  );
+
+  // Explicit Watchlist mutation wrappers
+  const handleWatchAddFile = useCallback(
+    async (targetFile: string) => {
+      if (!adapter.watchlistAdd) return;
+      try {
+        const next = await adapter.watchlistAdd({ workdir, file: targetFile });
+        setWatchlist(next);
+        setWatchlistError(null);
+        setWatchlistCorrupted(false);
+      } catch (e) {
+        setWatchlistErrFrom(e);
+      }
+    },
+    [adapter, workdir, setWatchlistErrFrom],
+  );
+  const handleWatchRemoveFile = useCallback(
+    async (targetFile: string) => {
+      if (!adapter.watchlistRemove) return;
+      try {
+        const next = await adapter.watchlistRemove({ workdir, file: targetFile });
+        setWatchlist(next);
+        setWatchlistError(null);
+        setWatchlistCorrupted(false);
+      } catch (e) {
+        setWatchlistErrFrom(e);
+      }
+    },
+    [adapter, workdir, setWatchlistErrFrom],
+  );
+  const handleWatchAddDir = useCallback(
+    async (targetDir: string) => {
+      if (!adapter.watchlistAdd) return;
+      try {
+        const next = await adapter.watchlistAdd({ workdir, dir: targetDir });
+        setWatchlist(next);
+        setWatchlistError(null);
+        setWatchlistCorrupted(false);
+        showToast(targetDir ? `已开始追踪目录：${targetDir}` : "已开始追踪当前工作区全部文档");
+      } catch (e) {
+        setWatchlistErrFrom(e);
+      }
+    },
+    [adapter, workdir, showToast, setWatchlistErrFrom],
+  );
+  const handleWatchRemoveDir = useCallback(
+    async (targetDir: string) => {
+      if (!adapter.watchlistRemove) return;
+      try {
+        const next = await adapter.watchlistRemove({ workdir, dir: targetDir });
+        setWatchlist(next);
+        setWatchlistError(null);
+        setWatchlistCorrupted(false);
+      } catch (e) {
+        setWatchlistErrFrom(e);
+      }
+    },
+    [adapter, workdir, setWatchlistErrFrom],
+  );
+  const handleWatchResetBaseline = useCallback(
+    async (targetFiles?: string[]) => {
+      if (!adapter.watchlistResetBaseline) return;
+      try {
+        const next = await adapter.watchlistResetBaseline({ workdir, ...(targetFiles ? { files: targetFiles } : {}) });
+        setWatchlist(next);
+        setWatchlistError(null);
+        setWatchlistCorrupted(false);
+        showToast(
+          next.skippedDirtyCount > 0
+            ? `已重设 ${next.resetCount} 份文档基线（跳过 ${next.skippedDirtyCount} 份未保存草稿）`
+            : `已重设 ${next.resetCount} 份文档基线`,
+        );
+      } catch (e) {
+        setWatchlistErrFrom(e);
+      }
+    },
+    [adapter, workdir, showToast, setWatchlistErrFrom],
+  );
+  const handleWatchClearClean = useCallback(async () => {
+    if (!adapter.watchlistClearClean) return;
+    try {
+      const next = await adapter.watchlistClearClean(workdir);
+      setWatchlist(next);
+      setWatchlistError(null);
+      setWatchlistCorrupted(false);
+      if (next.removedCount > 0) showToast(`已清理 ${next.removedCount} 份干净的单文件追踪项`);
+    } catch (e) {
+      setWatchlistErrFrom(e);
+    }
+  }, [adapter, workdir, showToast, setWatchlistErrFrom]);
+  const handleWatchRecover = useCallback(async () => {
+    if (!adapter.watchlistRecover) return;
+    try {
+      const next = await adapter.watchlistRecover(workdir);
+      setWatchlist(next);
+      setWatchlistError(null);
+      setWatchlistCorrupted(false);
+      showToast(next.backupFile ? `已备份损坏清单至 ${next.backupFile} 并重置` : "已重置追踪清单");
+    } catch (e) {
+      setWatchlistErrFrom(e);
+    }
+  }, [adapter, workdir, showToast, setWatchlistErrFrom]);
+
+  const handleToggleCurrentWatch = useCallback(async () => {
+    const path = fileRef.current;
+    if (!path || !adapter.watchlistAdd || !adapter.watchlistRemove) return;
+    if (currentWatchedItem) {
+      await handleWatchRemoveFile(path);
+      showToast(
+        isCurrentExplicitFile
+          ? "已停止追踪当前文档"
+          : `已单独排除当前文档（不再受目录规则「${currentWatchedItem.sourceDir || "根目录"}」追踪）`,
+      );
+      return;
+    }
+    await handleWatchAddFile(path);
+    showToast("已加入追踪（关闭或切换 Tab 后仍保留基线与 Diff）");
+  }, [adapter, isCurrentExplicitFile, currentWatchedItem, handleWatchAddFile, handleWatchRemoveFile, showToast]);
+
+  const toggleWorkbenchDrawer = useCallback(() => {
+    setWorkbenchOpen((prev) => {
+      const next = !prev;
+      if (next && bodyWidth < 820 && railOverlay) {
+        setRailPinned(false);
+        setHistoryOpen(false);
+      }
+      return next;
+    });
+  }, [bodyWidth, railOverlay]);
+
+  // Global shortcut `⌘\` (or `Ctrl+\`) toggles the floating vertical workbench sidebar.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!paneVisibleRef.current || event.defaultPrevented || CommentDraftController.isComposing(event)) return;
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key === "\\") {
+        event.preventDefault();
+        toggleWorkbenchDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleWorkbenchDrawer]);
 
   // Dismiss the Notion-style floating comment popover on ⌘., outside click, or Esc in pure view mode.
   // While composing a draft or focused in any text input, Esc is reserved 100% for Chinese IME.
@@ -3096,7 +3578,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return;
       }
       if (event.key !== "Escape") return;
+      if (cmdkRef.current.open || markPop !== null) return;
       if (draftSnap.draft !== null || CommentDraftController.isTextInputTarget(event.target)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
       setActiveId(null);
     };
     const onDown = (event: MouseEvent) => {
@@ -3116,7 +3601,63 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown, true);
     };
-  }, [hasFloatingComment, draftSnap.draft]);
+  }, [hasFloatingComment, draftSnap.draft, markPop]);
+
+  // Dismiss floating left workbench or right comment/history drawers on outside click (non-drag) or layered Esc.
+  const hasFloatingLeft = workbenchOpen && workbenchOverlay && !showWorkbenchPage;
+  const hasFloatingRight = (railVisible || historyOpen) && railOverlay;
+  useEffect(() => {
+    if (!hasFloatingLeft && !hasFloatingRight) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!paneVisibleRef.current || event.defaultPrevented || CommentDraftController.isComposing(event)) return;
+      if (event.key !== "Escape") return;
+      // Strict Esc layering: higher overlays (Cmd+K / MarkCard / FloatingComment) consume Esc first.
+      if (cmdkRef.current.open || markPop !== null || hasFloatingComment) return;
+      if (CommentDraftController.isTextInputTarget(event.target) || draftSnap.draft !== null) return;
+      event.preventDefault();
+      if (hasFloatingRight) {
+        setRailPinned(false);
+        setHistoryOpen(false);
+      } else if (hasFloatingLeft) {
+        setWorkbenchOpen(false);
+      }
+    };
+    // R-2: Track pointer-down coordinates so real drag-selections never dismiss drawers, while a
+    // subsequent plain click cleanly dismisses even if an older selection was previously highlighted.
+    let downPos: { x: number; y: number } | null = null;
+    const onMouseDown = (event: MouseEvent) => {
+      downPos = { x: event.clientX, y: event.clientY };
+    };
+    const onClick = (event: MouseEvent) => {
+      if (!paneVisibleRef.current) return;
+      const start = downPos;
+      downPos = null;
+      const moved = start ? Math.hypot(event.clientX - start.x, event.clientY - start.y) : 0;
+      const sel = typeof window !== "undefined" ? window.getSelection() : null;
+      if (moved > 4 || (moved > 1 && sel && !sel.isCollapsed)) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (hasFloatingLeft && !target.closest?.(".ds-workbench, .ds-wb-trigger, .ds-watch-toggle, .ds-rail")) {
+        setWorkbenchOpen(false);
+      }
+      if (
+        hasFloatingRight &&
+        draftSnap.draft === null &&
+        !target.closest?.(".ds-rail, .ds-rail-toggle, .ds-history-toggle, .ds-workbench, .ds-wb-trigger, .ds-float-comment, .ds-markcard, .ds-cmdk, .ds-capsule, .ds-context-menu, .ds-popover, .ds-post-review-bar")
+      ) {
+        setRailPinned(false);
+        setHistoryOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("click", onClick, true);
+    };
+  }, [hasFloatingLeft, hasFloatingRight, hasFloatingComment, draftSnap.draft, markPop]);
 
   const floatingComment = hasFloatingComment && file ? (
     <FloatingCommentPopover
@@ -3339,6 +3880,41 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
 
   const toolbar = (
     <div className="ds-toolbar" role="toolbar">
+      {!showWorkbenchPage && (
+        <button
+          type="button"
+          className={`ds-btn ds-icon-btn ds-wb-trigger${workbenchOpen ? " ds-on" : ""}`}
+          onClick={toggleWorkbenchDrawer}
+          aria-expanded={workbenchOpen}
+          aria-label="打开或收起文档工作台"
+          title={
+            pendingWatchDiffCount > 0
+              ? `文档与追踪工作台（⌘\\）· ${pendingWatchDiffCount} 份待审变更`
+              : "文档与追踪工作台（⌘\\）"
+          }
+        >
+          <SidebarIcon />
+          {pendingWatchDiffCount > 0 && <span className="ds-wb-trigger-dot" aria-hidden="true" />}
+        </button>
+      )}
+      {file && watchlistSupported && (
+        <button
+          type="button"
+          className={`ds-btn ds-icon-btn ds-watch-toggle${currentWatchedItem ? " ds-watch-on" : ""}`}
+          onClick={() => void handleToggleCurrentWatch()}
+          aria-pressed={Boolean(currentWatchedItem)}
+          aria-label={currentWatchedItem ? "已追踪当前文档基线" : "加入追踪清单"}
+          title={
+            isCurrentExplicitFile
+              ? "已显式追踪基线（关闭 Tab 仍监听 AI 改动）· 点击停止追踪"
+              : currentWatchedItem
+                ? `已由目录规则「${currentWatchedItem.sourceDir || "根目录"}」追踪 · 点击单独排除此文档`
+                : "未加入追踪清单 · 点击显式追踪此文档基线与 Diff"
+          }
+        >
+          <WatchIcon active={Boolean(currentWatchedItem)} />
+        </button>
+      )}
       {kind === "md" && (
         <span className="ds-seg" role="tablist">
           {(["live", "read"] as ViewMode[]).map((m) => (
@@ -3440,7 +4016,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         onClick={() => {
           setRailPinned((v) => {
             const next = !v;
-            if (next) setHistoryOpen(false);
+            if (next) {
+              setHistoryOpen(false);
+              if (bodyWidth < 820 && workbenchOverlay) setWorkbenchOpen(false);
+            }
             return next;
           });
         }}
@@ -3468,7 +4047,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           onClick={() => {
             setHistoryOpen((v) => {
               const next = !v;
-              if (next) setRailPinned(false);
+              if (next) {
+                setRailPinned(false);
+                if (bodyWidth < 820 && workbenchOverlay) setWorkbenchOpen(false);
+              }
               return next;
             });
           }}
@@ -3563,6 +4145,42 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 >
                   复制文档链接
                 </button>
+                {file && onOpenNativePreview && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ds-btn"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onOpenNativePreview(file);
+                    }}
+                  >
+                    在原生预览中打开
+                  </button>
+                )}
+                {onToggleDefaultOpen && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={Boolean(defaultOpenEnabled)}
+                    className={`ds-btn ${defaultOpenEnabled ? "ds-on" : ""}`}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      if (dirtyRef.current) {
+                        showToast("请先保存当前未保存修改，再切换默认打开方式");
+                        return;
+                      }
+                      const next = !defaultOpenEnabled;
+                      if (onToggleDefaultOpen(next) === false) {
+                        showToast("其他打开的 Doc Studio 标签页有未保存修改，请先保存后再切换");
+                        return;
+                      }
+                      showToast(next ? "已开启：左键单击 .md / .tex 默认用 Doc Studio 打开" : "已关闭默认接管：左键恢复 DSH 原生预览");
+                    }}
+                  >
+                    {defaultOpenEnabled ? "✓ " : ""}左键默认用 Doc Studio 打开
+                  </button>
+                )}
                 <div className="ds-menu-divider" role="separator" />
               </>
             )}
@@ -3595,6 +4213,42 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 >
                   {texCompileMode === "auto" ? "✓ " : ""}保存时自动编译（仅 PDF/分栏）
                 </button>
+                {file && onOpenNativePreview && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ds-btn"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onOpenNativePreview(file);
+                    }}
+                  >
+                    在原生预览中打开
+                  </button>
+                )}
+                {onToggleDefaultOpen && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={Boolean(defaultOpenEnabled)}
+                    className={`ds-btn ${defaultOpenEnabled ? "ds-on" : ""}`}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      if (dirtyRef.current) {
+                        showToast("请先保存当前未保存修改，再切换默认打开方式");
+                        return;
+                      }
+                      const next = !defaultOpenEnabled;
+                      if (onToggleDefaultOpen(next) === false) {
+                        showToast("其他打开的 Doc Studio 标签页有未保存修改，请先保存后再切换");
+                        return;
+                      }
+                      showToast(next ? "已开启：左键单击 .md / .tex 默认用 Doc Studio 打开" : "已关闭默认接管：左键恢复 DSH 原生预览");
+                    }}
+                  >
+                    {defaultOpenEnabled ? "✓ " : ""}左键默认用 Doc Studio 打开
+                  </button>
+                )}
                 <div className="ds-menu-divider" role="separator" />
               </>
             )}
@@ -3952,13 +4606,37 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reviewState, focusId, pendingUnits.length]);
 
+  const nextReviewBar = nextReviewPrompt && !review && !reviewState && (
+    <div className="ds-next-review-bar" role="status" aria-label="下一份待审文档">
+      <span>
+        本文件变更已审完 · 还有 {nextReviewPrompt.remainingCount} 份待审变更/新增
+      </span>
+      <span className="ds-spacer" />
+      <button
+        type="button"
+        className="ds-btn ds-btn-primary"
+        onClick={() => {
+          const target = nextReviewPrompt.nextFile;
+          setNextReviewPrompt(null);
+          void openFile(target);
+        }}
+      >
+        审阅下一份：{nextReviewPrompt.nextFile.slice(nextReviewPrompt.nextFile.lastIndexOf("/") + 1)}
+      </button>
+      <button type="button" className="ds-btn" onClick={() => setNextReviewPrompt(null)}>
+        关闭
+      </button>
+    </div>
+  );
+
   return (
     <div ref={rootRef} className={["ds-studio", review || historyCompare ? "ds-studio-review" : "", className].filter(Boolean).join(" ")}>
-      {toolbar}
+      {!showWorkbenchPage && toolbar}
       {historyBar}
       {!historyCompare && reviewBar}
       {!historyCompare && stashedDraftBar}
       {sourceTexErrorBar}
+      {nextReviewBar}
       {postReviewBar}
       {conflictBar}
       {error && (
@@ -3970,13 +4648,94 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         </div>
       )}
       <div className={`ds-body${effectiveTexView === "split" ? " ds-body-tex-split" : ""}`} ref={bodyRef}>
+        {showWorkbenchPage && (
+          <WorkbenchSidebar
+            variant="page"
+            workdir={workdir}
+            currentFile={file}
+            files={workspaceFiles}
+            filesLoading={workspaceFilesLoading}
+            watchlist={watchlist}
+            watchlistLoading={watchlistLoading}
+            watchlistError={watchlistError}
+            watchlistCorrupted={watchlistCorrupted}
+            onRecoverCorrupted={adapter.watchlistRecover ? handleWatchRecover : undefined}
+            onRefresh={() => {
+              void refreshWorkspaceFiles();
+              void refreshWatchlist();
+            }}
+            onSelectFile={(target) => void openFile(target)}
+            onOpenInNewTab={onOpenInNewTab}
+            onAddFile={handleWatchAddFile}
+            onRemoveFile={handleWatchRemoveFile}
+            onAddDir={handleWatchAddDir}
+            onRemoveDir={handleWatchRemoveDir}
+            onResetBaseline={handleWatchResetBaseline}
+            onClearClean={handleWatchClearClean}
+            onSendMultiFileToAi={
+              onCompose
+                ? (pointer) => {
+                    onCompose(pointer);
+                    showToast("已将多文件批注指令插入左侧对话");
+                  }
+                : (pointer) => void copyToClipboard(pointer.text, "多文件批注指令")
+            }
+          />
+        )}
+        {!showWorkbenchPage && workbenchOpen && (
+          <WorkbenchSidebar
+            variant="drawer"
+            workdir={workdir}
+            currentFile={file}
+            files={workspaceFiles}
+            filesLoading={workspaceFilesLoading}
+            watchlist={watchlist}
+            watchlistLoading={watchlistLoading}
+            watchlistError={watchlistError}
+            pinned={workbenchPinned && canPinSide}
+            canPin={canPinSide}
+            onTogglePin={() => updateWorkbenchPinned(!workbenchPinned)}
+            onClose={() => setWorkbenchOpen(false)}
+            onRefresh={() => {
+              void refreshWorkspaceFiles();
+              void refreshWatchlist();
+            }}
+            onSelectFile={(target) => {
+              if (target === file) {
+                if (workbenchOverlay) setWorkbenchOpen(false);
+                return;
+              }
+              void openFile(target).then((ok) => {
+                if (ok && workbenchOverlay) setWorkbenchOpen(false);
+              });
+            }}
+            onOpenInNewTab={onOpenInNewTab}
+            onAddFile={handleWatchAddFile}
+            onRemoveFile={handleWatchRemoveFile}
+            onAddDir={handleWatchAddDir}
+            onRemoveDir={handleWatchRemoveDir}
+            onResetBaseline={handleWatchResetBaseline}
+            onClearClean={handleWatchClearClean}
+            onSendMultiFileToAi={
+              onCompose
+                ? (pointer) => {
+                    if (workbenchOverlay) setWorkbenchOpen(false);
+                    onCompose(pointer);
+                    showToast("已将多文件批注指令插入左侧对话");
+                  }
+                : (pointer) => void copyToClipboard(pointer.text, "多文件批注指令")
+            }
+            className={!workbenchOverlay ? "ds-workbench-pinned" : ""}
+          />
+        )}
         <div
           className="ds-editor-pane"
           style={{
             display:
-              historyCompare === null &&
-              ((kind === "md" && (mode === "read" || (reviewState !== null && !review))) ||
-                (kind === "tex" && !showTexSource))
+              showWorkbenchPage ||
+              (historyCompare === null &&
+                ((kind === "md" && (mode === "read" || (reviewState !== null && !review))) ||
+                  (kind === "tex" && !showTexSource)))
                 ? "none"
                 : "flex",
           }}
@@ -4170,6 +4929,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
               if (historyCompare) exitHistoryCompare();
               setHistoryOpen(false);
             }}
+            dockPinned={rightDockPinned && canPinSide}
+            canDockPin={canPinSide}
+            onToggleDockPin={() => updateRightDockPinned(!rightDockPinned)}
+            className={railOverlay ? "ds-rail-overlay" : ""}
           />
         )}
         {railVisible && (
@@ -4214,6 +4977,8 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           reviewActive={review !== null || reviewState !== null}
           onHandOff={(ids) => {
             for (const id of ids) sentRoundIdsRef.current.add(id);
+            if (railOverlay) setRailPinned(false);
+            if (fileRef.current) void ensureWatchedOnSendToAi(fileRef.current);
           }}
           onStartNewRound={() => {
             void autoArchiveRef.current("已自动归档上一轮");
@@ -4290,6 +5055,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           }}
           onDraftSubmit={() => void submitDraft()}
           onDraftCancel={cancelDraft}
+          pinned={rightDockPinned && canPinSide}
+          canPin={canPinSide}
+          onTogglePin={() => updateRightDockPinned(!rightDockPinned)}
+          onClose={() => setRailPinned(false)}
           className={railOverlay ? "ds-rail-overlay" : ""}
         />
         )}

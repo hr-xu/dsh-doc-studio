@@ -11,7 +11,9 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { createHttpAdapter, DocStudioView, isSupportedFile, type ComposerPointer } from "@dsh-doc-studio/editor";
-import { parseFileAddress, sessionDirectory } from "./dsh-compat.js";
+import { isDefaultOpenEnabled, setDefaultOpenEnabled, subscribeDefaultOpen } from "./default-open.js";
+import { clearTabActiveFile, hasAnyDirtyTab, setTabActiveFile, setTabDirty } from "./tab-title-store.js";
+import { absoluteFileAddress, parseFileAddress, sessionDirectory, sessionFileAddress } from "./dsh-compat.js";
 import { getRootContext } from "./root.js";
 import type { DocStudioBodyProps } from "./dsh-types.js";
 
@@ -36,6 +38,10 @@ export function DocStudioBody({ useTabInfo, sessionId, inputActions, t }: DocStu
   const [overrideWorkdir, setOverrideWorkdir] = useState<string>("");
   const [draftWorkdir, setDraftWorkdir] = useState<string>("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [defaultOpen, setDefaultOpen] = useState<boolean>(() => isDefaultOpenEnabled());
+
+  useEffect(() => subscribeDefaultOpen(setDefaultOpen), []);
+  useEffect(() => () => clearTabActiveFile(tab.id), [tab.id]);
 
   const params = tab.navigation.params as { file?: string; workdir?: string; line?: number } | undefined;
   const resolvedTarget = useMemo(() => {
@@ -83,7 +89,22 @@ export function DocStudioBody({ useTabInfo, sessionId, inputActions, t }: DocStu
     if (trimmed) setOverrideWorkdir(trimmed);
   };
 
-  if (!resolvedTarget.file) return <p className="ds-studio-notice" role="status">{t("status.openHint")}</p>;
+  const addressForRelFile = (relFile: string): string => {
+    const cleanWorkdir = (resolvedTarget.workdir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const cleanSession = (sessionWorkdir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (cleanWorkdir && cleanWorkdir !== cleanSession) {
+      return absoluteFileAddress(`${cleanWorkdir}/${relFile}`);
+    }
+    return sessionFileAddress(sessionId, relFile);
+  };
+
+  const handleOpenInNewTab = (relFile: string) => {
+    ctx.sidebarRight.openResource(addressForRelFile(relFile), { kind: "doc-studio" });
+  };
+
+  const handleOpenNativePreview = (relFile: string) => {
+    ctx.sidebarRight.openResource(addressForRelFile(relFile), { kind: "text" });
+  };
 
   if (!resolvedTarget.workdir) {
     return (
@@ -118,12 +139,25 @@ export function DocStudioBody({ useTabInfo, sessionId, inputActions, t }: DocStu
         </div>
       )}
       <DocStudioView
-        key={`${resolvedTarget.workdir}/${resolvedTarget.file}`}
+        key={`${resolvedTarget.workdir}/${resolvedTarget.file ?? "__workbench__"}`}
         adapter={adapter}
         workdir={resolvedTarget.workdir}
         file={resolvedTarget.file}
+        navRevision={tab.navigation.revision}
+        onFileChange={(nextFile) => setTabActiveFile(tab.id, nextFile)}
+        onDirtyChange={(isDirty) => setTabDirty(tab.id, isDirty)}
+        workbenchMode={resolvedTarget.file ? "doc" : "page"}
+        visible={tab.visible}
         author="user"
         onCompose={onCompose}
+        onOpenInNewTab={handleOpenInNewTab}
+        onOpenNativePreview={handleOpenNativePreview}
+        defaultOpenEnabled={defaultOpen}
+        onToggleDefaultOpen={(next) => {
+          if (hasAnyDirtyTab()) return false;
+          setDefaultOpenEnabled(next);
+          return true;
+        }}
       />
     </div>
   );

@@ -42,6 +42,7 @@ export async function apply(ctx: Context, config: HostConfig = {}): Promise<void
 
   // 0) Every watcher, timer, active TeX build and listener dies with the plugin fiber.
   ctx.effect(() => () => {
+    service.watchlist.dispose();
     tex.dispose();
     sync.dispose();
   }, "dsh-doc-studio: sync & tex runtime");

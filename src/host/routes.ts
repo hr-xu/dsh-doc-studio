@@ -313,6 +313,27 @@ export function buildRoutes(service: CommentService, options: RouteOptions = {})
         }),
       });
     } },
+    { method: "GET", path: `${API_PREFIX}/watchlist`, handler: async ({ query }) =>
+      service.watchlist.getStatus(query.get("workdir") || undefined) },
+    { method: "POST", path: `${API_PREFIX}/watchlist/add`, handler: async ({ body }) =>
+      service.watchlist.add(typeof body.workdir === "string" ? body.workdir : undefined, {
+        ...(typeof body.file === "string" ? { file: body.file } : {}),
+        ...(typeof body.dir === "string" ? { dir: body.dir } : {}),
+      }) },
+    { method: "POST", path: `${API_PREFIX}/watchlist/remove`, handler: async ({ body }) =>
+      service.watchlist.remove(typeof body.workdir === "string" ? body.workdir : undefined, {
+        ...(typeof body.file === "string" ? { file: body.file } : {}),
+        ...(typeof body.dir === "string" ? { dir: body.dir } : {}),
+      }) },
+    { method: "POST", path: `${API_PREFIX}/watchlist/reset-baseline`, handler: async ({ body }) =>
+      service.watchlist.resetBaseline(
+        typeof body.workdir === "string" ? body.workdir : undefined,
+        Array.isArray(body.files) ? body.files.filter((f): f is string => typeof f === "string") : undefined,
+      ) },
+    { method: "POST", path: `${API_PREFIX}/watchlist/clear-clean`, handler: async ({ body }) =>
+      service.watchlist.clearClean(typeof body.workdir === "string" ? body.workdir : undefined) },
+    { method: "POST", path: `${API_PREFIX}/watchlist/recover`, handler: async ({ body }) =>
+      service.watchlist.recoverCorrupted(typeof body.workdir === "string" ? body.workdir : undefined) },
     ...buildTexRoutes(service, texRuntime),
     ...buildHistoryRoutes(service, texRuntime, { revealExecutor: options.revealExecutor }),
   ];

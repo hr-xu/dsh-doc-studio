@@ -283,14 +283,15 @@ describe("Live mode: tables render as a block widget from a StateField; marks un
 });
 
 describe("rail overlay decision uses the OUTER body width", () => {
-  it("is a pure function of the body width (no dependence on the rail state → no oscillation)", () => {
+  it("is a pure function of the body width & pin flag (no dependence on inner width → no oscillation)", () => {
     expect(isRailOverlay(0)).toBe(false);
     expect(isRailOverlay(600)).toBe(true);
-    expect(isRailOverlay(719)).toBe(true);
-    expect(isRailOverlay(720)).toBe(false);
-    expect(isRailOverlay(780)).toBe(false);
-    // 780 with a docked rail and a 560px text column: still "docked" (the inner width is irrelevant)
-    expect(isRailOverlay(780)).toBe(false);
+    expect(isRailOverlay(960, true)).toBe(true);
+    expect(isRailOverlay(1039, true)).toBe(true);
+    expect(isRailOverlay(1040, false)).toBe(true);
+    expect(isRailOverlay(1040, true)).toBe(false);
+    // 1100 pinned with a docked rail: still "docked" (the inner editor width is irrelevant)
+    expect(isRailOverlay(1100, true)).toBe(false);
   });
 });
 

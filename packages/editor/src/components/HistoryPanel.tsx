@@ -22,6 +22,10 @@ export interface HistoryPanelProps {
   onDistillPreferences?: () => void;
   onRefresh: () => void;
   onClose: () => void;
+  dockPinned?: boolean;
+  canDockPin?: boolean;
+  onToggleDockPin?: () => void;
+  className?: string;
 }
 
 const REASON_LABELS: Record<SnapshotReason, string> = {
@@ -90,6 +94,10 @@ export function HistoryPanel({
   onDistillPreferences,
   onRefresh,
   onClose,
+  dockPinned = false,
+  canDockPin = false,
+  onToggleDockPin,
+  className = "",
 }: HistoryPanelProps) {
   const [filter, setFilter] = useState<"all" | "milestones">("all");
   const [creating, setCreating] = useState(false);
@@ -130,7 +138,7 @@ export function HistoryPanel({
   };
 
   return (
-    <aside className="ds-rail ds-history-panel" aria-label="版本历史">
+    <aside className={`ds-rail ds-history-panel${className ? ` ${className}` : ""}`} aria-label="版本历史">
       <div className="ds-rail-head">
         <span className="ds-rail-title">版本历史</span>
         <span className="ds-spacer" />
@@ -146,6 +154,21 @@ export function HistoryPanel({
         <button type="button" className="ds-btn ds-icon-btn" onClick={onRefresh} title="刷新历史列表" aria-label="刷新历史列表">
           ↻
         </button>
+        {canDockPin && onToggleDockPin && (
+          <button
+            type="button"
+            className={`ds-btn ds-icon-btn${dockPinned ? " ds-on" : ""}`}
+            onClick={onToggleDockPin}
+            title={dockPinned ? "取消固定（恢复浮层自动收起）" : "固定到右侧（宽屏常驻）"}
+            aria-label={dockPinned ? "取消固定版本历史栏" : "固定版本历史栏"}
+            aria-pressed={dockPinned}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill={dockPinned ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5.5 2.5h5l-.8 3.6 2 2v1H4.3v-1l2-2-.8-3.6z" />
+              <line x1="8" y1="9.1" x2="8" y2="13.8" />
+            </svg>
+          </button>
+        )}
         <button type="button" className="ds-btn ds-icon-btn" onClick={onClose} title="收起版本历史" aria-label="收起版本历史">
           ✕
         </button>

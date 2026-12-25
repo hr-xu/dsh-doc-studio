@@ -53,6 +53,10 @@ export type {
   HistoryExportResult,
   FileRevealInput,
   FileRevealResult,
+  WatchlistManifest,
+  WatchedItemStatus,
+  WatchlistDirSummary,
+  WatchlistState,
 } from "./types.js";
 export { isAgentHandledThread, sortThreadsForDisplay, partitionThreads, visibleEditorThreads, previousRoundThreadIds, normalizeWheelDeltaY } from "./thread-state.js";
 export type { PartitionedThreads } from "./thread-state.js";
@@ -69,7 +73,9 @@ export type { MarkEntry, MarkTarget, MarksHandlers } from "./extensions/marks.js
 export { MARK_KINDS, ACTIONABLE_MARK_KINDS, REFERENCE_MARK_KINDS, isActionableMarkKind, MARK_LABELS, MARK_MEANINGS } from "./types.js";
 export type { Mark, MarkKind, MarkMutationResult, SetMarkInput, RemoveMarkInput, InlineMarkRef } from "./types.js";
 export type { FloatingMenuItem } from "./extensions/comments.js";
-export { isRailOverlay } from "./components/DocStudioView.js";
+export { isRailOverlay, RAIL_DOCK_MIN_WIDTH } from "./components/DocStudioView.js";
+export { WorkbenchSidebar, SidebarIcon, WatchIcon, buildFileTree, sortWatchedItems, buildMultiFilePointer } from "./components/WorkbenchSidebar.js";
+export type { WorkbenchSidebarProps, TreeDirNode, TreeFileNode } from "./components/WorkbenchSidebar.js";
 export type { ReviewState } from "./components/DocStudioView.js";
 export { buildReview, applyReview, reviewMarkdown, wordSegments, splitBlocks, cleanupInlineSegments } from "./review-model.js";
 export type { ReviewUnit, ReviewUnitMode, Segment, DocBlock, BlockKind } from "./review-model.js";

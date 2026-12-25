@@ -28,6 +28,10 @@ import type {
   Mark,
   RemoveMarkInput,
   SetMarkInput,
+  WatchedItemStatus,
+  WatchlistDirSummary,
+  WatchlistManifest,
+  WatchlistState,
 } from "./types.js";
 
 const API_BASE = "api/doc-studio/";
@@ -171,6 +175,12 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
     historyRestore: (input) => post("history/restore", input),
     historyExport: (input) => post("history/export", input),
     revealFile: (input) => post("file/reveal", input),
+    watchlistStatus: (workdir) => get(`watchlist?${q({ workdir })}`),
+    watchlistAdd: (input) => post("watchlist/add", input),
+    watchlistRemove: (input) => post("watchlist/remove", input),
+    watchlistResetBaseline: (input) => post("watchlist/reset-baseline", input),
+    watchlistClearClean: (workdir) => post("watchlist/clear-clean", { workdir }),
+    watchlistRecover: (workdir) => post("watchlist/recover", { workdir }),
     async listInlineModels() {
       const catalog = await get<{ default: { backend: string; provider?: string; model: string; label: string } | null; models: InlineModelsResult['models']; unavailable?: Array<{ provider: string }> }>("inline-models");
       const selected = catalog.default;
@@ -260,6 +270,23 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
               dispatch({ type: "rotate" });
               return;
             }
+            if (frame.event === "watchlist") {
+              try {
+                const data = JSON.parse(frame.data) as { seq?: number; workdir?: string; reason?: "updated" | "dir_change"; file?: string; dir?: string };
+                const seq = Number(frame.id ?? data.seq ?? 0);
+                dispatch({
+                  type: "watchlist",
+                  seq,
+                  workdir: data.workdir ?? workdir,
+                  reason: data.reason === "dir_change" ? "dir_change" : "updated",
+                  ...(typeof data.file === "string" ? { file: data.file } : {}),
+                  ...(typeof data.dir === "string" ? { dir: data.dir } : {}),
+                });
+              } catch {
+                // malformed frame: ignore
+              }
+              return;
+            }
             if (frame.event !== "sync" && frame.event !== "comments") return;
             try {
               const data = JSON.parse(frame.data) as { seq?: number };
@@ -341,6 +368,8 @@ export type MockDocStudioAdapter = DocStudioAdapter & MockAdapterExtras;
 /** In-memory adapter: same semantics as the Host, no network. */
 export function createMockAdapter(store: MockStore = createMockStore(), latencyMs = 120): MockDocStudioAdapter {
   const wait = () => new Promise<void>((resolve) => setTimeout(resolve, latencyMs));
+  const mockWatchlist: WatchlistManifest = { version: 1, files: [], dirs: [], ignoredFiles: [], updatedAt: "" };
+  const mockNewFiles = new Set<string>();
   const mockPdfCache = new Map<string, { url: string; version: string; lineRects: Map<number, { x: number; y: number; w: number; h: number }> }>();
   const mockHistory = new Map<string, Array<{ entry: import("./types.js").SnapshotEntry; content: string }>>();
   const recordMockSnap = (
@@ -932,7 +961,173 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
       await wait();
       throw new HttpError(501, `离线演示模式下不可调用系统文件管理器（${input.file}），请在桌面版 DSH 中使用。`);
     },
+    async watchlistStatus(workdir) {
+      await wait();
+      return buildMockWatchlist(workdir);
+    },
+    async watchlistAdd(input) {
+      await wait();
+      let changed = false;
+      const ignored = mockWatchlist.ignoredFiles ?? [];
+      if (input.file) {
+        if (ignored.includes(input.file)) {
+          mockWatchlist.ignoredFiles = ignored.filter((f) => f !== input.file);
+          changed = true;
+        }
+        const coveredByDir = mockWatchlist.dirs.some((d) => d === "" || input.file!.startsWith(`${d}/`));
+        if (!coveredByDir && !mockWatchlist.files.includes(input.file)) {
+          mockWatchlist.files = [...mockWatchlist.files, input.file].sort();
+          changed = true;
+        }
+        const s = syncEntry(input.file);
+        if (!s.editorDirty) s.baseline = s.disk;
+        mockNewFiles.delete(input.file);
+      }
+      if (input.dir !== undefined) {
+        const cleanDir = input.dir.replace(/^\/+|\/+$/g, "");
+        if (!mockWatchlist.dirs.includes(cleanDir)) {
+          mockWatchlist.dirs = [...mockWatchlist.dirs, cleanDir].sort();
+          changed = true;
+        }
+      }
+      if (changed) {
+        mockWatchlist.updatedAt = now();
+        emit({ type: "watchlist", seq: ++seq, workdir: input.workdir, reason: "updated", ...(input.file ? { file: input.file } : {}), ...(input.dir !== undefined ? { dir: input.dir } : {}) });
+      }
+      return buildMockWatchlist(input.workdir);
+    },
+    async watchlistRemove(input) {
+      await wait();
+      let changed = false;
+      const ignored = mockWatchlist.ignoredFiles ?? [];
+      if (input.file) {
+        const next = mockWatchlist.files.filter((f) => f !== input.file);
+        if (next.length !== mockWatchlist.files.length) {
+          mockWatchlist.files = next;
+          changed = true;
+        }
+        const coveredByDir = mockWatchlist.dirs.some((d) => d === "" || input.file!.startsWith(`${d}/`));
+        if (coveredByDir && !ignored.includes(input.file)) {
+          mockWatchlist.ignoredFiles = [...ignored, input.file].sort();
+          changed = true;
+        }
+      }
+      if (input.dir !== undefined) {
+        const cleanDir = input.dir.replace(/^\/+|\/+$/g, "");
+        const next = mockWatchlist.dirs.filter((d) => d !== cleanDir);
+        if (next.length !== mockWatchlist.dirs.length) {
+          mockWatchlist.dirs = next;
+          mockWatchlist.ignoredFiles = ignored.filter((f) => next.some((d) => d === "" || f.startsWith(`${d}/`)));
+          changed = true;
+        }
+      }
+      if (changed) {
+        mockWatchlist.updatedAt = now();
+        emit({ type: "watchlist", seq: ++seq, workdir: input.workdir, reason: "updated" });
+      }
+      return buildMockWatchlist(input.workdir);
+    },
+    async watchlistResetBaseline(input) {
+      await wait();
+      const state = buildMockWatchlist(input.workdir);
+      const targets = input.files && input.files.length > 0 ? new Set(input.files) : null;
+      let resetCount = 0;
+      let skippedDirtyCount = 0;
+      for (const item of state.items) {
+        if (targets && !targets.has(item.file)) continue;
+        const s = syncEntry(item.file);
+        if (s.editorDirty) {
+          skippedDirtyCount += 1;
+          continue;
+        }
+        s.baseline = s.disk;
+        mockNewFiles.delete(item.file);
+        emit({ type: "sync", seq: ++seq, workdir: input.workdir, state: snapshot(item.file) });
+        resetCount += 1;
+      }
+      if (resetCount > 0) emit({ type: "watchlist", seq: ++seq, workdir: input.workdir, reason: "updated" });
+      return { ...buildMockWatchlist(input.workdir), resetCount, skippedDirtyCount };
+    },
+    async watchlistClearClean(workdir) {
+      await wait();
+      const state = buildMockWatchlist(workdir);
+      const byFile = new Map(state.items.map((i) => [i.file, i]));
+      const next: string[] = [];
+      let removedCount = 0;
+      for (const f of mockWatchlist.files) {
+        const st = byFile.get(f);
+        if (!st || (!st.hasExternalDiff && !st.hasConflict && !st.isNew && st.openCommentCount === 0 && st.aiHandledCount === 0 && st.actionableMarkCount === 0)) {
+          removedCount += 1;
+        } else {
+          next.push(f);
+        }
+      }
+      if (removedCount > 0) {
+        mockWatchlist.files = next;
+        mockWatchlist.updatedAt = now();
+        emit({ type: "watchlist", seq: ++seq, workdir, reason: "updated" });
+      }
+      return { ...buildMockWatchlist(workdir), removedCount };
+    },
+    async watchlistRecover(workdir) {
+      await wait();
+      mockWatchlist.files = [];
+      mockWatchlist.dirs = [];
+      mockWatchlist.ignoredFiles = [];
+      mockWatchlist.updatedAt = now();
+      emit({ type: "watchlist", seq: ++seq, workdir, reason: "updated" });
+      return { ...buildMockWatchlist(workdir), backupFile: null };
+    },
   };
+
+  function buildMockWatchlist(workdir: string): WatchlistState {
+    const allFiles = [...store.docs.keys()].sort();
+    const ignored = new Set(mockWatchlist.ignoredFiles ?? []);
+    const seen = new Map<string, { file: string; source: "file" | "dir"; sourceDir?: string }>();
+    for (const f of mockWatchlist.files) {
+      const covering = mockWatchlist.dirs.find((d) => d === "" || f.startsWith(`${d}/`));
+      seen.set(f, { file: f, source: "file", ...(covering !== undefined ? { sourceDir: covering } : {}) });
+    }
+    const dirs: WatchlistDirSummary[] = mockWatchlist.dirs.map((dir) => {
+      const matched = allFiles.filter((f) => !ignored.has(f) && (dir === "" || f.startsWith(`${dir}/`)));
+      for (const f of matched) {
+        const ex = seen.get(f);
+        if (ex) {
+          if (ex.sourceDir === undefined) ex.sourceDir = dir;
+        } else {
+          seen.set(f, { file: f, source: "dir", sourceDir: dir });
+        }
+      }
+      return { dir, fileCount: matched.length, exists: true };
+    });
+    const items: WatchedItemStatus[] = [...seen.values()].map((entry) => {
+      const exists = store.docs.has(entry.file);
+      const s = exists ? syncEntry(entry.file) : undefined;
+      const ths = store.threads.filter((t) => t.file === entry.file && t.status === "open");
+      let openCommentCount = 0;
+      let aiHandledCount = 0;
+      for (const t of ths) {
+        const last = t.messages[t.messages.length - 1];
+        if (last?.role === "agent") aiHandledCount += 1;
+        else openCommentCount += 1;
+      }
+      const actionableMarkCount = (store.marks ?? []).filter((m) => m.file === entry.file && (m.kind === "ai_tone" || m.kind === "rewrite")).length;
+      return {
+        file: entry.file,
+        source: entry.source,
+        ...(entry.sourceDir !== undefined ? { sourceDir: entry.sourceDir } : {}),
+        exists,
+        hasExternalDiff: Boolean(s && s.disk !== s.baseline),
+        hasConflict: false,
+        isNew: mockNewFiles.has(entry.file),
+        openCommentCount,
+        aiHandledCount,
+        actionableMarkCount,
+        ...(s ? { baselineHash: hashOf(s.baseline), diskHash: hashOf(s.disk) } : {}),
+      };
+    });
+    return { workdir, manifest: structuredClone(mockWatchlist), items, dirs, truncated: false, limit: 100, seq };
+  }
 
   return Object.assign(adapter, {
     store,

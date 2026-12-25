@@ -152,5 +152,5 @@ export type SidecarFile = z.infer<typeof SidecarFileSchema>;
 export const PLUGIN_NAME = "dsh-doc-studio";
 export const API_PREFIX = "/api/doc-studio";
 export const SIDECAR_DIR = ".ds-comments";
-export const SUPPORTED_EXTENSIONS = [".md", ".tex"] as const;
+export const SUPPORTED_EXTENSIONS = [".md", ".markdown", ".tex"] as const;
 export const CORE_VERSION = "0.1.0";
