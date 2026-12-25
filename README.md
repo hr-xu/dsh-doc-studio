@@ -4,7 +4,7 @@
 
 `dsh-doc-studio` 是面向 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai) 的原生「左对话、右文档」本地 Markdown（`.md`）与 LaTeX（`.tex`）写作审阅插件，同时打包独立 stdio MCP Server，可直接接入 **Claude Code / Codex** 等本地 Agent。
 
-它坚持以**本地纯文本为唯一真相源**（100% 字节无损、零额外 Git Diff 噪音），把 **Cursor 式的局部掌控感**、**Notion 式的无边界浮动批注**、**面向长文的自适应修订对照（Prose-Aware Diff）**、**LaTeX 隔离编译与 PDF/SyncTeX 审阅**、**内置本地版本历史与手改偏好反馈**，以及**区分「待改」与「参考信号」的五类荧光笔标记**，收拢进同一套清晰、直接、简单的本地工作台。
+它坚持以**本地纯文本为唯一真相源**（100% 字节无损、零额外 Git Diff 噪音），把 **Cursor 式的局部掌控感**、**Notion 式的无边界浮动批注**、**面向长文的自适应修订对照（Prose-Aware Diff）**、**LaTeX 隔离编译与 PDF/SyncTeX 审阅**、**内置本地版本历史与手改偏好反馈**、**解耦 Tab 的显式追踪工作台（Watchlist）**，以及**区分「待改」与「参考信号」的五类荧光笔标记**，收拢进同一套清晰、直接、简单的本地工作台。
 
 <p align="center">
   <img src="./docs/assets/preview-main.png" alt="主界面：本地 Markdown 即时渲染、Notion 式无边界浮动批注与三色荧光笔" width="100%" />
@@ -100,12 +100,20 @@
   - 历史面板底部提供 **「总结我的改稿偏好」** 入口，引导 AI 结合 `doc_history_edit_pairs`（自动抽取「AI 原稿 → 人类手改」成对段落并过滤拼写噪声）与 `marks_list` 提炼可复用的个人去 AI 味写作规范。
 - **溢出菜单 `⋯` 文件快捷操作**：一键「在 Finder / 文件管理器中显示」、「用默认应用打开」、定位编译后的 PDF，以及复制完整路径、相对路径与 `file://` 文档链接。
 
+### 7. 审阅工作台、显式追踪（Watchlist）与笔记本小屏浮层设计
+面向多文件论文与长文组合写作，把「打开 Tab」与「追踪基线」彻底解耦，避免笔记本顶栏被十几个横向 Tab 撑爆：
+- **显式可视化追踪清单**：在顶栏眼睛开关或左侧文档树中显式追踪单个 `.md / .tex` 文件或整个目录（持久化于 `.ds-comments/.watchlist.json`，支持目录规则下单独排除单个文件、损坏自动备份恢复）；即便不打开对应 Tab，后端也复用共享目录 watcher 静默保留基线、发现目录内 AI 新建文档，并汇总为按紧迫度排序的「待审阅 / 追踪中」竖向队列。
+- **浮动竖向工作台 + 单 Tab 内秒切**：按 `⌘\`（或点顶栏最左图标）随时滑出左侧浮动竖向文档栏（也可通过右侧栏 `+ → Doc Studio` 打开完整工作台页）；单击文档在当前 Tab 内复用同一 CodeMirror 实例秒切并保留各自滚动/光标位置、同步更新 Tab 标题，按 `⌘ + 点击` 可新开独立 Tab；审完一份文件的外部 Diff 后平滑提示「审阅下一份」，支持一键打包多份带批注文档发给 AI。
+- **双侧对称浮层抽屉**：在笔记本屏宽（`< 1040px`）下，左侧文档栏与右侧评论栏 / 历史栏默认以半透明浮层展开、绝不挤压正文；正文拖选文字不误关、普通单击与分层 `Esc` 轻收起，宽屏支持显式固定（Pin）。
+- **按需温和接管左键打开**：升级后默认保持原有习惯不侵入原生预览；随时可在 `⋯` 菜单手动开启「左键默认用 Doc Studio 打开 .md / .tex」（有未保存修改时自动保护不误切），并随时可一键「在原生预览中打开」。
+
 ---
 
 ## 快捷键速查
 
 | 快捷键（macOS） | 功能 |
 | :--- | :--- |
+| `⌘\` | 展开或收起左侧浮动竖向文档与追踪工作台 |
 | `⌘⇧M` | 为当前选区或空行插入点添加批注 |
 | `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | 添加参考信号型荧光笔（保留 / 佳作 / 留意） |
 | `⌘⇧4` / `⌘⇧5` | 添加待改型荧光笔（AI 味重 / 需重写） |
@@ -131,9 +139,9 @@ DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预�
    ```text
    https://github.com/hr-xu/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
    ```
-   如需锁定具体版本（当前最新 `v0.4.2`），可使用版本直链：
+   如需锁定具体版本（当前最新 `v0.5.0`），可使用版本直链：
    ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.4.2/dsh-doc-studio-0.4.2.tgz
+   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.5.0/dsh-doc-studio-0.5.0.tgz
    ```
 3. 安装完成后**重启 DSH** 生效。
 
@@ -146,15 +154,14 @@ dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/la
 
 #### C. 离线本地包安装 / 源码开发软链
 
-- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.4.2.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.4.2.tgz`）填入上述输入框或传给 `dsh plugin add`。
+- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.5.0.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.5.0.tgz`）填入上述输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
 > **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 Release 的 `.tgz`（仅含 9 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
 
 #### 安装后开始审阅
 
-- 点击普通 Markdown 文件时继续沿用宿主默认预览；
-- 需要深度审阅、批注、荧光笔或修订对照时，在文件菜单中选择 **「用 Doc Studio 审阅」** 即可在右侧独立标签页打开（`.md` 与 `.tex` 均支持）。
+- 点击普通 Markdown / LaTeX 文件时默认继续沿用宿主预览；可在文件右键菜单选择 **「用 Doc Studio 审阅」**、点右侧栏 **`+ → Doc Studio`** 打开文档与追踪工作台，或在插件右上角 `⋯` 菜单手动开启 **「左键默认用 Doc Studio 打开」**。
 
 ### 方式二：接入外部 Claude Code / Codex（独立 stdio MCP）
 
