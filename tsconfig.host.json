@@ -8,5 +8,5 @@
       "@dsh-doc-studio/core": ["./packages/core/src/index.ts"]
     }
   },
-  "include": ["src/host"]
+  "include": ["src/host", "src/standalone"]
 }

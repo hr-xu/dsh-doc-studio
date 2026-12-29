@@ -37,4 +37,20 @@ await build({
   logLevel: "info",
 });
 
-console.log(`[dsh-doc-studio] host + mcp bundles written (root: ${root})`);
+await build({
+  entryPoints: [fileURLToPath(new URL("../standalone/index.ts", import.meta.url))],
+  outfile: fileURLToPath(new URL("../../dist/standalone/index.js", import.meta.url)),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  minify: true,
+  sourcemap: false,
+  legalComments: "none",
+  banner: { js: "import { createRequire as __dsCreateRequire } from 'node:module'; const require = __dsCreateRequire(import.meta.url);" },
+  tsconfig: fileURLToPath(new URL("../../tsconfig.host.json", import.meta.url)),
+  external: ["@deepseek-ai/*"],
+  logLevel: "info",
+});
+
+console.log(`[dsh-doc-studio] host + mcp + standalone bundles written (root: ${root})`);

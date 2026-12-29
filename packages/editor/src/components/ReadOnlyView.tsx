@@ -22,7 +22,8 @@ import katex from "katex";
 import { fileKind, type CommentThread, type Mark, type ResolvedRange, type TextQuoteAnchor } from "../types.js";
 import { buildAnchor, resolveAnchor } from "../anchor.js";
 import { lineStartsOf, resolveRenderedSelectionToSource, visibleMap, type RawRange, type VisibleChar } from "../markdown-source-map.js";
-import { renderMermaid } from "../extensions/md-live-preview.js";
+import { renderMermaid, scopeMermaidSvg } from "../extensions/md-live-preview.js";
+import { buildSafeImageStyle, matchHtmlImgAt, matchMarkdownImageAt } from "../image-syntax.js";
 import { showFloatingMenu, type FloatingMenuItem } from "../extensions/comments.js";
 import type { AnchorY } from "../extensions/comments.js";
 import type { MarkTarget } from "../extensions/marks.js";
@@ -119,8 +120,71 @@ function pushBlock(state: StateBlock, tex: string): void {
   token.markup = "$$";
 }
 
+function pushImageToken(state: StateInline, src: string, alt: string, widthHint?: string, zoomHint?: string): void {
+  const token = state.push("image", "img", 0);
+  token.attrs = [
+    ["src", src],
+    ["alt", ""],
+  ];
+  const style = buildSafeImageStyle(widthHint, zoomHint);
+  if (style) {
+    token.attrs.push(["style", style]);
+  }
+  const textToken = new state.Token("text", "", 0);
+  textToken.content = alt;
+  token.children = [textToken];
+}
+
+// ---- Typora/Obsidian unescaped-space image: `![alt](/Users/.../Application Support/foo.png)` ----
+function typoraSpaceImage(state: StateInline, silent: boolean): boolean {
+  const start = state.pos;
+  if (state.src.charCodeAt(start) !== 33 /* ! */ || state.src.charCodeAt(start + 1) !== 91 /* [ */) return false;
+  const matched = matchMarkdownImageAt(state.src, start, state.posMax);
+  if (!matched) return false;
+  // Let standard CommonMark handle angle-bracketed destinations or space-free paths (which may carry titles).
+  if (matched.rawDest.trim().startsWith("<") || !/\s/.test(matched.src)) return false;
+  if (!silent) pushImageToken(state, matched.src, matched.alt);
+  state.pos = matched.end;
+  return true;
+}
+
+// ---- Safe `<img src="..." ...>` inline tag (keeps `html: false` with zero XSS surface) ----
+function typoraHtmlImgInline(state: StateInline, silent: boolean): boolean {
+  const start = state.pos;
+  if (state.src.charCodeAt(start) !== 60 /* < */) return false;
+  const matched = matchHtmlImgAt(state.src, start, state.posMax);
+  if (!matched) return false;
+  if (!silent) pushImageToken(state, matched.src, matched.alt, matched.widthHint, matched.zoomHint);
+  state.pos = matched.end;
+  return true;
+}
+
+// ---- Standalone `<img ... />` on its own line (before markdown-it turns it into escaped `html_block`) ----
+function typoraHtmlImgBlock(state: StateBlock, startLine: number, _endLine: number, silent: boolean): boolean {
+  const begin = state.bMarks[startLine]! + state.tShift[startLine]!;
+  const end = state.eMarks[startLine]!;
+  if (state.sCount[startLine]! - state.blkIndent >= 4) return false;
+  const line = state.src.slice(begin, end).trim();
+  if (!line.startsWith("<")) return false;
+  const matched = matchHtmlImgAt(line, 0, line.length);
+  if (!matched || matched.end !== line.length) return false;
+  if (silent) return true;
+  const open = state.push("paragraph_open", "p", 1);
+  open.map = [startLine, startLine + 1];
+  const inline = state.push("inline", "", 0);
+  inline.content = line;
+  inline.map = [startLine, startLine + 1];
+  inline.children = [];
+  state.push("paragraph_close", "p", -1);
+  state.line = startLine + 1;
+  return true;
+}
+
 md.inline.ruler.after("escape", "math_inline", mathInline);
+md.inline.ruler.before("image", "typora_space_image", typoraSpaceImage);
+md.inline.ruler.before("html_inline", "typora_html_img", typoraHtmlImgInline);
 md.block.ruler.after("fence", "math_block", mathBlock);
+md.block.ruler.before("html_block", "typora_html_img_block", typoraHtmlImgBlock);
 md.renderer.rules.math_inline = (tokens, idx) => `<span class="ds-math ds-math-inline">${katex.renderToString(tokens[idx]!.content, { throwOnError: false, strict: "ignore", output: "html" })}</span>`;
 md.renderer.rules.math_block = (tokens, idx) => `<div class="ds-math ds-math-display">${katex.renderToString(tokens[idx]!.content, { throwOnError: false, displayMode: true, strict: "ignore", output: "html" })}</div>`;
 
@@ -157,8 +221,8 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
 };
 
 /** Render inline markdown (math via KaTeX; mermaid fences stay as code) — for the Cmd+K Ask bubble. */
-export function renderMarkdownHtml(text: string): string {
-  return md.render(text);
+export function renderMarkdownHtml(text: string, env?: { resolveAssetUrl?: (src: string) => string | null }): string {
+  return md.render(text, env ?? {});
 }
 
 // markdown-it renders strikethrough as <s>; a review deletion is a <del>
@@ -167,27 +231,27 @@ md.renderer.rules.s_open = () => "<del>";
 md.renderer.rules.s_close = () => "</del>";
 
 function renderMermaidBlocks(root: HTMLElement): () => void {
-  let live = true;
+  const ac = new AbortController();
   for (const node of Array.from(root.querySelectorAll<HTMLElement>(".ds-mermaid[data-mermaid]"))) {
     const code = node.querySelector("pre")?.textContent ?? "";
     const holder = document.createElement("div");
     holder.className = "ds-mermaid-loading";
     holder.textContent = "mermaid…";
     node.appendChild(holder);
-    void renderMermaid(code)
+    void renderMermaid(code, ac.signal)
       .then((svg) => {
-        if (!live) return;
+        if (ac.signal.aborted) return;
         holder.className = "ds-mermaid-svg";
-        holder.innerHTML = svg;
+        holder.innerHTML = scopeMermaidSvg(svg);
       })
       .catch((error: unknown) => {
-        if (!live) return;
+        if (ac.signal.aborted) return;
         holder.className = "ds-mermaid-error";
         holder.textContent = `mermaid: ${error instanceof Error ? error.message : String(error)}`;
       });
   }
   return () => {
-    live = false;
+    ac.abort();
   };
 }
 
@@ -423,14 +487,24 @@ export function ReadOnlyView({
     el?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [review?.focusId, reviewKey]);
 
-  // measurement (scroll / resize / layout) is separate from mapping and only reports real changes
+  // Measurement (resize / layout): never run per-scroll Range.getClientRects() when no
+  // anchor consumer is wired, and rely on ResizeObserver + layout effects for content-relative y.
   useEffect(() => {
     const host = ref.current;
     const article = articleRef.current;
     if (!host || !article || kind !== "md") return;
+    let rafId = 0;
     const measure = () => {
+      rafId = 0;
       const { onMeasureAnchors, onHeight } = measureRef.current;
       if (!onMeasureAnchors && !onHeight) return;
+      if (!onMeasureAnchors) {
+        const key = `|${host.clientHeight}`;
+        if (key === lastSentRef.current) return;
+        lastSentRef.current = key;
+        onHeight?.(host.clientHeight);
+        return;
+      }
       // y inside the SCROLL CONTENT: (viewportTop - hostViewportTop) + scrollTop
       const hostRect = host.getBoundingClientRect();
       const base = hostRect.top - host.scrollTop;
@@ -453,16 +527,24 @@ export function ReadOnlyView({
       const key = `${out.map((x) => `${x.id}:${x.y}`).join(",")}|${host.clientHeight}`;
       if (key === lastSentRef.current) return; // nothing moved: do not re-render the parent
       lastSentRef.current = key;
-      onMeasureAnchors?.(out);
+      onMeasureAnchors(out);
       onHeight?.(host.clientHeight);
     };
+    const scheduleMeasure = () => {
+      if (rafId !== 0) return;
+      if (typeof requestAnimationFrame !== "undefined") {
+        rafId = requestAnimationFrame(measure);
+      } else {
+        measure();
+      }
+    };
     measure();
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(article);
-    host.addEventListener("scroll", measure, { passive: true });
+    ro.observe(host);
     return () => {
+      if (rafId !== 0 && typeof cancelAnimationFrame !== "undefined") cancelAnimationFrame(rafId);
       ro.disconnect();
-      host.removeEventListener("scroll", measure);
     };
   }, [html, highlightKey, reviewKey, kind]);
 

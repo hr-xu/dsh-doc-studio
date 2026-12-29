@@ -7,12 +7,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { CommentService } from "./comments/service.js";
 import { PathError } from "./paths.js";
-import { createCommentTools, toMcpTool, ToolInputError, validateTools } from "./tools.js";
+import { createCommentTools, toMcpTool, ToolInputError, validateTools, type DocTool } from "./tools.js";
 import { CORE_VERSION, PLUGIN_NAME } from "./comments/schema.js";
 
 export interface McpServerOptions {
   /** Default workspace; the MCP host's cwd is the usual choice. */
   workdir?: string;
+  /** Reuse an existing CommentService (e.g. shared with an in-process standalone HTTP server). */
+  service?: CommentService;
+  /** Additional MCP-only tools (e.g. `open_review_studio`) appended after the 8 core review tools. */
+  extraTools?: DocTool[];
   /** Diagnostics sink; stderr only. */
   log?: (message: string) => void;
 }
@@ -20,12 +24,12 @@ export interface McpServerOptions {
 export interface DocStudioMcp {
   server: Server;
   service: CommentService;
-  tools: ReturnType<typeof createCommentTools>;
+  tools: DocTool[];
 }
 
 export function createDocStudioMcpServer(options: McpServerOptions = {}): DocStudioMcp {
-  const service = new CommentService({ defaultWorkdir: options.workdir ?? process.cwd() });
-  const tools = createCommentTools(service);
+  const service = options.service ?? new CommentService({ defaultWorkdir: options.workdir ?? process.cwd() });
+  const tools: DocTool[] = [...createCommentTools(service), ...(options.extraTools ?? [])];
   validateTools(tools);
   const server = new Server({ name: PLUGIN_NAME, version: CORE_VERSION }, { capabilities: { tools: {} } });
 
@@ -56,14 +60,29 @@ export function createDocStudioMcpServer(options: McpServerOptions = {}): DocStu
   return { server, service, tools };
 }
 
-/** Serve over stdio until the client closes stdin. Resolves when the transport ends. */
-export async function runStdio(options: McpServerOptions = {}): Promise<void> {
-  const { server } = createDocStudioMcpServer(options);
+/** Serve an existing MCP Server over stdio until stdin closes or SIGINT/SIGTERM arrives. */
+export async function serveStdioServer(server: Server): Promise<void> {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   await new Promise<void>((resolve) => {
-    transport.onclose = () => resolve();
-    process.stdin.on("end", () => resolve());
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      process.off("SIGINT", finish);
+      process.off("SIGTERM", finish);
+      resolve();
+    };
+    transport.onclose = finish;
+    process.stdin.once("end", finish);
+    process.once("SIGINT", finish);
+    process.once("SIGTERM", finish);
   });
   await server.close().catch(() => {});
+}
+
+/** Serve over stdio until the client closes stdin. Resolves when the transport ends. */
+export async function runStdio(options: McpServerOptions = {}): Promise<void> {
+  const { server } = createDocStudioMcpServer(options);
+  await serveStdioServer(server);
 }

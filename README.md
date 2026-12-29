@@ -81,7 +81,8 @@
 - **6 步文件监听与三方合并安全网**：监听目录防 `.tmp + rename` 原子替换、SHA-256 纯内容哈希、自写回声过滤、未保存脏编辑触发 `node-diff3` 三方合并与冲突横幅保护；规范化绝对路径唯一基线 + SSE 缓冲清理，杜绝重开文件回弹未合并状态。
 
 ### 5. 双格式统一：Markdown 即时渲染 + LaTeX 隔离编译与 PDF/SyncTeX 审阅
-- **Markdown（`.md`）**：支持编辑（Live Preview）/ 预览 / 源码三态切换，内置 KaTeX 公式、Mermaid 图表与**本地相对/绝对路径图片即时渲染**（通过只读接口 `GET /api/doc-studio/asset`，图片后缀白名单 + SVG 沙箱）。
+- **Markdown（`.md`）**：支持编辑（Live Preview）/ 预览 / 源码三态切换，内置 KaTeX 公式、Mermaid 图表与**本地相对/绝对路径图片即时渲染**（通过只读接口 `GET /api/doc-studio/asset`，支持 `ETag / 304` 条件缓存、图片后缀白名单与 SVG 沙箱）；支持**剪贴板截图粘贴与 Finder 拖拽插图**，自动原子落盘到文档同级 `.assets/` 并插入 Markdown/LaTeX 语法。
+- **长文与长论文流畅滚动架构**：PDF 审阅内置离屏 Canvas/TextLayer 双预算 LRU 驻留（128 MiB 预算 + 分配前预留 + 8M 单页像素上限）、双队列优先级调度与高速滚动文字层暂挂；编辑器共享视口公式扫描、KaTeX/Mermaid/Table LRU 缓存与图片尺寸缓存，上下快速往返滑动不再反复白屏重绘。
 - **LaTeX（`.tex`）PDF 审阅工作台**：
   - **默认秒开源码 + 三视图切换**：打开 `.tex` 默认进入轻量 **源码** 视图（零冷编卡顿，看正文与 Diff 更直观），随时一键切换 **PDF 审阅** 或 **宽屏分栏**；自动识别多文件论文根文件（`% !TEX root`、`\documentclass`、`\input`/`\include` 依赖树）与中英文引擎（`pdflatex` / `xelatex` / `lualatex`），顶栏可直接切换分章 `.tex` 文件。
   - **按需低优先级后台编译与零污染隔离**：默认手动编译（按 `⌘B` 或点「编译」自动保存并在后台低优先级编译，期间不阻塞阅读与编辑，可随时精确取消；也支持在菜单切为「保存时自动编译」）；自动探测本地 `latexmk`（默认带 `-no-shell-escape -norc` 与最小环境变量白名单，防止不可信 `.latexmkrc` 执行）或 `tectonic`，所有 `.aux`/`.log`/`.bbl`/`.pdf`/`.synctex.gz` 产物隔离在持久化缓存目录（**不向论文仓库写任何临时文件**）；编译出错时源码与 PDF 视图均提供可直跳行号的错误抽屉与「发给 AI 修复」，并保留上一份可用的 `last-good.pdf`。
@@ -130,34 +131,38 @@
 
 ### 方式一：安装到 DeepSeek Harness（推荐，完整「左对话、右文档」体验）
 
-DSH 插件管理器底层通过包管理器拉取安装，支持直接粘贴预构建的 `.tgz` 链接或本地路径。
+`dsh-doc-studio` 已作为精简运行时包发布到公开 npm，支持所有设备直接填包名安装并按版本号一键更新。
 
-#### A. 在图形界面粘贴安装（最省事）
+#### A. 在图形界面直接输入包名安装（最省事，支持直接更新）
 
 1. 打开 DeepSeek Harness（或 DS Bot）的 **「Settings → Plugins → Add plugin（添加插件）」**，类型选择 **DSH / Bot package**。
-2. 在输入框中直接粘贴**固定最新版直链**（以后发版无需更换链接）并点击安装：
+2. 在输入框中直接填写包名：
    ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
+   dsh-doc-studio
    ```
-   如需锁定具体版本（当前最新 `v0.5.0`），可使用版本直链：
-   ```text
-   https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.5.0/dsh-doc-studio-0.5.0.tgz
-   ```
-3. 安装完成后**重启 DSH** 生效。
+   点击安装并**重启 DSH** 生效。以后发布新版本时无需再复制链接，直接在插件管理页检查并点击更新即可。
 
-#### B. 通过命令行安装
+#### B. 通过命令行安装 / 更新
 
 ```bash
 # 按需将 web 替换为你实际使用的 profile 名称（如 desktop / ds-bot）
-dsh plugin --profile web add https://github.com/hr-xu/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
+dsh plugin --profile web add dsh-doc-studio
 ```
 
-#### C. 离线本地包安装 / 源码开发软链
+#### C. GitHub Release 直链 / 离线包 / 源码软链（备选）
 
-- **离线安装**：如在线拉取 GitHub Release 较慢，可先从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.5.0.tgz`，再将本地文件的绝对路径（例如 `/path/to/dsh-doc-studio-0.5.0.tgz`）填入上述输入框或传给 `dsh plugin add`。
+- **GitHub Release 固定最新版直链**（无需 npm 镜像时使用）：
+  ```text
+  https://github.com/hr-xu/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
+  ```
+  或锁定版本直链：
+  ```text
+  https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.5.1/dsh-doc-studio-0.5.1.tgz
+  ```
+- **离线安装**：从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.5.1.tgz`，将本地绝对路径填入插件输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
-> **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 Release 的 `.tgz`（仅含 9 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
+> **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 npm 包与 Release 的 `.tgz`（仅含 17 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
 
 #### 安装后开始审阅
 
@@ -189,7 +194,7 @@ pnpm --filter @dsh-doc-studio/core build
 }
 ```
 
-暴露 8 个扁平 JSON Schema 工具：`comments_list`、`comments_reply`、`comments_resolve`、`comments_add`、`marks_list`、`doc_history_list`、`doc_history_read`、`doc_history_edit_pairs`；配套审阅行为规范见 [`skills/doc-review/SKILL.md`](./skills/doc-review/SKILL.md)。
+暴露 9 个扁平 JSON Schema 工具：`comments_list`、`comments_reply`、`comments_resolve`、`comments_add`、`marks_list`、`doc_history_list`、`doc_history_read`、`doc_history_edit_pairs`、`open_review_studio`（可在任意本地浏览器自动拉起独立 Web 审阅工作台）；也可直接运行 `npx -y dsh-doc-studio <file.md|file.tex>` 脱离 DSH 使用。配套审阅行为规范见 [`skills/doc-review/SKILL.md`](./skills/doc-review/SKILL.md)。
 
 ### 方式三：本地 Playground 零宿主预览 / 源码开发
 

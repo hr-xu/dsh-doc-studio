@@ -1,10 +1,27 @@
 {
   "name": "dsh-doc-studio",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": false,
   "description": "DS Harness native plugin: local Markdown & LaTeX review/edit studio (left chat, right document).",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hr-xu/dsh-doc-studio.git"
+  },
+  "homepage": "https://github.com/hr-xu/dsh-doc-studio#readme",
+  "bugs": {
+    "url": "https://github.com/hr-xu/dsh-doc-studio/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "markdown",
+    "latex",
+    "review",
+    "comments",
+    "mcp"
+  ],
   "main": "plugin.js",
   "exports": {
     ".": "./plugin.js",
@@ -12,7 +29,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "dsh-doc-studio-mcp": "./bin/dsh-doc-studio-mcp.mjs"
+    "doc-studio": "bin/doc-studio.mjs",
+    "dsh-doc-studio-mcp": "bin/dsh-doc-studio-mcp.mjs"
   },
   "files": [
     "plugin.js",
@@ -34,12 +52,14 @@
     }
   },
   "scripts": {
-    "typecheck": "node $npm_execpath -r typecheck && tsc -p tsconfig.host.json && tsc -p src/client/tsconfig.json",
+    "typecheck": "node $npm_execpath -r typecheck && tsc -p tsconfig.host.json && tsc -p src/client/tsconfig.json && tsc -p src/web/tsconfig.json",
     "test": "vitest run",
-    "build": "node $npm_execpath -r build && node src/host/build.mjs && node scripts/build-client.mjs && node scripts/pack-plugin.mjs",
+    "build": "node $npm_execpath -r build && node src/host/build.mjs && node scripts/build-client.mjs && node scripts/build-web.mjs && node scripts/pack-plugin.mjs",
     "build:host": "node src/host/build.mjs",
     "build:client": "node scripts/build-client.mjs",
+    "build:web": "node scripts/build-web.mjs",
     "pack:plugin": "node scripts/pack-plugin.mjs",
+    "publish:npm": "pnpm build && cd release/dsh-doc-studio && npm publish --access public",
     "playground:dev": "node $npm_execpath --filter @dsh-doc-studio/playground dev",
     "playground:build": "node $npm_execpath --filter @dsh-doc-studio/playground build"
   },

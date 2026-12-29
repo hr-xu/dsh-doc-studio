@@ -27,6 +27,8 @@ export type {
   SyncResolveInput,
   SyncResolveResult,
   StudioEvent,
+  UploadAssetInput,
+  UploadAssetResult,
 } from "./types.js";
 export { isSupportedFile, fileKind } from "./types.js";
 
@@ -65,7 +67,53 @@ export type { CmdKPanelProps, CmdKMode } from "./components/CmdKPanel.js";
 export { MarkdownLite } from "./components/MarkdownLite.js";
 export { buildDomSourceMap, DRAFT_HIGHLIGHT } from "./components/ReadOnlyView.js";
 export { resolveRenderedSelectionToSource, visibleMap, visibleCharsOfLine, isTableSeparator } from "./markdown-source-map.js";
-export { buildLivePreview, livePreviewField } from "./extensions/md-live-preview.js";
+export { buildLivePreview, livePreviewField, renderMermaid, scopeMermaidSvg } from "./extensions/md-live-preview.js";
+export {
+  BoundedLruCache,
+  katexHtmlCache,
+  mermaidSvgCache,
+  tableHtmlCache,
+  widgetMetricsCache,
+  macroSignature,
+  shortHashKey,
+  scopeSvgIds,
+} from "./render-cache.js";
+export type { CacheStats, WidgetMetrics } from "./render-cache.js";
+export {
+  clampPdfDpr,
+  estimatePdfCanvasBytes,
+  PdfPriorityQueue,
+  PdfResidencyManager,
+  DEFAULT_MAX_RESIDENT_PAGES,
+  DEFAULT_MAX_RESIDENT_BYTES,
+  DEFAULT_MAX_TEXT_PAGES,
+  DEFAULT_MAX_SINGLE_PAGE_PIXELS,
+} from "./pdf-perf.js";
+export type { PriorityTaskHandle, PdfResidencyConfig, PdfWindowPlanInput, PdfWindowPlan } from "./pdf-perf.js";
+export {
+  MAX_IMAGE_UPLOAD_BYTES,
+  MAX_FALLBACK_LINE_CHARS,
+  MAX_IMAGE_TOKEN_CHARS,
+  MAX_FALLBACK_IMAGES_PER_LINE,
+  parseMarkdownImageDest,
+  looksLikeImageSrc,
+  parseSafeImageSizing,
+  parseSafeWidthHint,
+  buildSafeImageStyle,
+  parseHtmlImgTag,
+  matchMarkdownImageAt,
+  matchHtmlImgAt,
+  scanFallbackImagesOnLine,
+  isSupportedImageFile,
+  hasDragImageCandidate,
+  inspectDroppedFiles,
+  extractPastedImageFiles,
+  extractDroppedImageFiles,
+  computeTexImagePath,
+  isTexEngineUnsafeImageExt,
+  buildInsertedImageSnippet,
+} from "./image-syntax.js";
+export type { ParsedHtmlImg, FallbackImageMatch } from "./image-syntax.js";
 export { buildMathDecorations } from "./extensions/math-preview.js";
 export { showFloatingMenu, pointerHandlers } from "./extensions/comments.js";
 export { marksExtension, marksField, marksInRange, setMarksEffect, setActiveMarkEffect, marksHandlers, applyMarkKind } from "./extensions/marks.js";
@@ -92,7 +140,7 @@ export type { HttpAdapterOptions, MockAdapterExtras, MockDocStudioAdapter } from
 
 // extensions
 export { createDocStudioEditor, studioTheme } from "./extensions/doc-studio.js";
-export type { DocStudioEditor, DocStudioEditorOptions, DocStudioEditorHandlers, EditorMode, DocKind } from "./extensions/doc-studio.js";
+export type { DocStudioEditor, DocStudioEditorOptions, DocStudioEditorHandlers, PendingImageTarget, TrackedImageRange, EditorMode, DocKind } from "./extensions/doc-studio.js";
 export { markdownLivePreview } from "./extensions/md-live-preview.js";
 export { texMode } from "./extensions/tex-mode.js";
 export { scanMath, renderKatex, mathPreview, MathWidget, envTex } from "./extensions/math-preview.js";

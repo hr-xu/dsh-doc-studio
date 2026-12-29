@@ -271,6 +271,12 @@
   -webkit-user-select: text;
   user-select: text;
 }
+.ds-pdf-page .textLayer[data-stale="true"],
+.ds-pdf-page .textLayer[data-stale="true"] :is(span, br) {
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .ds-pdf-page .textLayer > :not(.markedContent),
 .ds-pdf-page .textLayer .markedContent span:not(.markedContent) {
   z-index: 1;

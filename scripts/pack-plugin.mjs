@@ -19,9 +19,17 @@ const REQUIRED_FILES = [
   "cordis.patch.yml",
   "dist/host/index.js",
   "dist/mcp/index.js",
+  "dist/standalone/index.js",
+  "dist/web/index.html",
+  "dist/web/app.js",
+  "dist/web/app.css",
+  "dist/web/favicon.svg",
   "dist/tex/pdf.worker.min.mjs",
+  "bin/doc-studio.mjs",
   "bin/dsh-doc-studio-mcp.mjs",
   "skills/doc-review/SKILL.md",
+  "README.md",
+  "LICENSE",
 ];
 
 for (const rel of REQUIRED_FILES) {
@@ -50,9 +58,16 @@ const releasePkg = {
   description: rawPkg.description,
   type: rawPkg.type,
   license: rawPkg.license,
+  ...(rawPkg.repository ? { repository: rawPkg.repository } : {}),
+  ...(rawPkg.homepage ? { homepage: rawPkg.homepage } : {}),
+  ...(rawPkg.bugs ? { bugs: rawPkg.bugs } : {}),
+  ...(rawPkg.keywords ? { keywords: rawPkg.keywords } : {}),
   main: rawPkg.main,
   exports: rawPkg.exports,
-  bin: rawPkg.bin,
+  bin: {
+    "doc-studio": "bin/doc-studio.mjs",
+    "dsh-doc-studio-mcp": "bin/dsh-doc-studio-mcp.mjs",
+  },
   files: [
     "plugin.js",
     "client.js",
@@ -60,6 +75,8 @@ const releasePkg = {
     "dist",
     "bin",
     "skills",
+    "README.md",
+    "LICENSE",
   ],
   dsh: rawPkg.dsh,
   peerDependencies: rawPkg.peerDependencies,
@@ -72,6 +89,7 @@ for (const target of [stageDir, tarPkgDir]) {
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(join(ROOT, rel), dest);
   }
+  chmodSync(join(target, "bin/doc-studio.mjs"), 0o755);
   chmodSync(join(target, "bin/dsh-doc-studio-mcp.mjs"), 0o755);
 }
 

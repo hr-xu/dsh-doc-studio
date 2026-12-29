@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "paths": {
+      "@dsh-doc-studio/editor": ["../../packages/editor/src/index.ts"],
+      "react": ["../../packages/editor/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../../packages/editor/node_modules/@types/react/jsx-runtime.d.ts"],
+      "react-dom/client": ["../../packages/editor/node_modules/@types/react-dom/client.d.ts"]
+    }
+  },
+  "include": ["./"]
+}

@@ -295,6 +295,8 @@ export interface DocStudioAdapter {
   listInlineModels(): Promise<InlineModelsResult>;
   /** Resolve a Markdown image path (relative or local absolute) into a browser-loadable URL. */
   resolveAssetUrl?(workdir: string, file: string, src: string): string | null;
+  /** Save a pasted or dropped image into `<doc-dir>/.assets/` and return its relative path. */
+  uploadAsset?(input: UploadAssetInput): Promise<UploadAssetResult>;
   /** LaTeX: discover root file, dependency tree, toolchains and cached PDF status. */
   texProject?(workdir: string, file: string, rootFile?: string): Promise<TexProjectInfo>;
   /** LaTeX: run isolated incremental compile (preserves last-good PDF on error). */
@@ -337,6 +339,22 @@ export interface DocStudioAdapter {
   watchlistClearClean?(workdir: string): Promise<WatchlistState & { removedCount: number }>;
   /** Explicit Watchlist: backup a corrupted `.watchlist.json` and reset to an empty manifest. */
   watchlistRecover?(workdir: string): Promise<WatchlistState & { backupFile: string | null }>;
+}
+
+export interface UploadAssetInput {
+  workdir: string;
+  file: string;
+  dataBase64: string;
+  mimeType?: string;
+  filename?: string;
+}
+
+export interface UploadAssetResult {
+  /** Document-relative POSIX path, e.g. `.assets/image-20261228-165000-ab12cd.png`. */
+  relPath: string;
+  workspaceRelPath: string;
+  bytes: number;
+  mimeType: string;
 }
 
 export interface WatchlistManifest {

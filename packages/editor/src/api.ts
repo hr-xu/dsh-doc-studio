@@ -145,6 +145,7 @@ export function createHttpAdapter(options: HttpAdapterOptions = {}): DocStudioAd
       if (/^(https?:|data:image\/)/i.test(clean)) return clean;
       return url(`asset?${q({ workdir, file, src: clean })}`).toString();
     },
+    uploadAsset: (input) => post("asset/upload", input),
     texProject: (workdir, file, rootFile) =>
       get(`tex/project?${q({ workdir, file, ...(rootFile ? { root: rootFile } : {}) })}`),
     texCompile: (input) => post("tex/compile", input),
@@ -370,6 +371,7 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
   const wait = () => new Promise<void>((resolve) => setTimeout(resolve, latencyMs));
   const mockWatchlist: WatchlistManifest = { version: 1, files: [], dirs: [], ignoredFiles: [], updatedAt: "" };
   const mockNewFiles = new Set<string>();
+  const mockAssets = new Map<string, string>();
   const mockPdfCache = new Map<string, { url: string; version: string; lineRects: Map<number, { x: number; y: number; w: number; h: number }> }>();
   const mockHistory = new Map<string, Array<{ entry: import("./types.js").SnapshotEntry; content: string }>>();
   const recordMockSnap = (
@@ -960,6 +962,23 @@ export function createMockAdapter(store: MockStore = createMockStore(), latencyM
     async revealFile(input) {
       await wait();
       throw new HttpError(501, `离线演示模式下不可调用系统文件管理器（${input.file}），请在桌面版 DSH 中使用。`);
+    },
+    resolveAssetUrl(_workdir, _file, src) {
+      const clean = src.trim().replace(/^<|>$/g, "");
+      if (!clean) return null;
+      if (/^(https?:|data:image\/)/i.test(clean)) return clean;
+      return mockAssets.get(clean) ?? null;
+    },
+    async uploadAsset(input) {
+      await wait();
+      const mime = (input.mimeType || "image/png").split(";")[0]!.toLowerCase();
+      const ext = mime === "image/jpeg" ? ".jpg" : mime === "image/webp" ? ".webp" : mime === "image/gif" ? ".gif" : mime === "image/svg+xml" ? ".svg" : ".png";
+      const relPath = `.assets/image-mock-${++seq}${ext}`;
+      const raw = input.dataBase64.startsWith("data:") ? input.dataBase64 : `data:${mime};base64,${input.dataBase64}`;
+      mockAssets.set(relPath, raw);
+      const bytes = Math.floor((input.dataBase64.replace(/^data:[^,]+,/, "").length * 3) / 4);
+      const dir = input.file.includes("/") ? input.file.slice(0, input.file.lastIndexOf("/") + 1) : "";
+      return { relPath, workspaceRelPath: `${dir}${relPath}`, bytes, mimeType: mime };
     },
     async watchlistStatus(workdir) {
       await wait();

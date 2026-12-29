@@ -22,50 +22,165 @@ import { buildDomSourceMap, domRangeOf, sourceRangeForSelection } from "../dom-s
 import { widgetCommentRanges, commentsField, commentsHandlers, setCommentsEffect, setActiveCommentEffect, type CommentEntry } from "./comments.js";
 import { marksField, marksHandlers, setMarksEffect, setMarksVisibleEffect, setMarksVisibleKindsEffect, setActiveMarkEffect, type MarkEntry } from "./marks.js";
 
-/** Local renderer for table widgets (avoids a cycle with the Read view). */
-const tableMd = new MarkdownIt({ html: false, linkify: false });
-const renderMarkdownHtml = (text: string): string => tableMd.render(text);
 import { tags as t } from "@lezer/highlight";
-import { mathPreview, mdSyntaxExcludedRanges, scanMath } from "./math-preview.js";
+import { parseMarkdownImageDest, scanFallbackImagesOnLine } from "../image-syntax.js";
+import { mermaidSvgCache, scopeSvgIds, shortHashKey, tableHtmlCache, widgetMetricsCache } from "../render-cache.js";
+import { getSharedViewportMath, mathPreview } from "./math-preview.js";
 type MermaidAPI = typeof import("mermaid").default;
+
+/** Local cached renderer for table widgets (avoids a cycle with the Read view). */
+const tableMd = new MarkdownIt({ html: false, linkify: false });
+const renderMarkdownHtml = (text: string): string => {
+  const cached = tableHtmlCache.get(text);
+  if (cached !== undefined) return cached;
+  const html = tableMd.render(text);
+  tableHtmlCache.set(text, html, html.length * 2 + text.length * 2);
+  return html;
+};
 
 /** Marks hidden on non-cursor lines. */
 const HIDDEN_MARKS = new Set(["HeaderMark", "EmphasisMark", "StrikethroughMark"]);
 
+interface MermaidWaiter {
+  resolve(svg: string): void;
+  reject(err: unknown): void;
+  cleanup(): void;
+}
+
+interface MermaidQueueEntry {
+  cacheKey: string;
+  failKey: string;
+  code: string;
+  bytes: number;
+  waiters: Set<MermaidWaiter>;
+}
+
+const mermaidCleanup = new WeakMap<HTMLElement, () => void>();
+const mermaidPendingQueue: MermaidQueueEntry[] = [];
+const mermaidPendingByKey = new Map<string, MermaidQueueEntry>();
+let mermaidActiveEntry: MermaidQueueEntry | null = null;
+let mermaidPendingBytes = 0;
+const mermaidFailedUntil = new Map<string, { message: string; expiresAt: number }>();
+const MAX_MERMAID_FAILURE_ENTRIES = 64;
+const MAX_MERMAID_QUEUE_ENTRIES = 24;
+const MAX_MERMAID_QUEUE_BYTES = 512 * 1024;
+let mermaidMountSeq = 0;
+
+/** Scope a cached Mermaid SVG with a fresh per-mount ID prefix (safe for multiple concurrent mounts). */
+export function scopeMermaidSvg(svg: string): string {
+  return scopeSvgIds(svg, `dsm${++mermaidMountSeq}`);
+}
+
+function getMermaidFailure(failKey: string): string | null {
+  const entry = mermaidFailedUntil.get(failKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    mermaidFailedUntil.delete(failKey);
+    return null;
+  }
+  return entry.message;
+}
+
+function setMermaidFailure(failKey: string, message: string): void {
+  const now = Date.now();
+  for (const [k, v] of mermaidFailedUntil) {
+    if (v.expiresAt <= now) mermaidFailedUntil.delete(k);
+  }
+  if (mermaidFailedUntil.has(failKey)) mermaidFailedUntil.delete(failKey);
+  while (mermaidFailedUntil.size >= MAX_MERMAID_FAILURE_ENTRIES) {
+    const oldest = mermaidFailedUntil.keys().next().value;
+    if (oldest === undefined) break;
+    mermaidFailedUntil.delete(oldest);
+  }
+  mermaidFailedUntil.set(failKey, { message, expiresAt: now + 30_000 });
+}
+
+function removeQueuedMermaidEntry(entry: MermaidQueueEntry): void {
+  const idx = mermaidPendingQueue.indexOf(entry);
+  if (idx !== -1) {
+    mermaidPendingQueue.splice(idx, 1);
+    mermaidPendingBytes = Math.max(0, mermaidPendingBytes - entry.bytes);
+  }
+  if (mermaidPendingByKey.get(entry.cacheKey) === entry) {
+    mermaidPendingByKey.delete(entry.cacheKey);
+  }
+}
+
 class MermaidWidget extends WidgetType {
+  private readonly cacheKey: string;
+  private readonly failKey: string;
+  private readonly metricsKey: string;
   constructor(readonly code: string) {
     super();
+    this.cacheKey = `neutral\x00${code}`;
+    this.failKey = shortHashKey("mermaid-fail", this.cacheKey);
+    this.metricsKey = shortHashKey("mermaid", this.cacheKey);
   }
   override eq(other: MermaidWidget): boolean {
     return other.code === this.code;
+  }
+  override get estimatedHeight(): number {
+    const saved = widgetMetricsCache.get(this.metricsKey);
+    if (saved && saved.height > 0) return saved.height;
+    return 180;
   }
   override toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement("div");
     wrap.className = "ds-mermaid";
     wrap.dataset.code = this.code;
     const holder = document.createElement("div");
+    const cachedSvg = mermaidSvgCache.get(this.cacheKey);
+    if (cachedSvg !== undefined) {
+      holder.className = "ds-mermaid-svg";
+      holder.innerHTML = scopeMermaidSvg(cachedSvg);
+      wrap.appendChild(holder);
+      void view;
+      return wrap;
+    }
+
+    const failedMsg = getMermaidFailure(this.failKey);
+    if (failedMsg !== null) {
+      holder.className = "ds-mermaid-error";
+      holder.textContent = `mermaid: ${failedMsg}`;
+      wrap.appendChild(holder);
+      void view;
+      return wrap;
+    }
+
+    const prevMetrics = widgetMetricsCache.get(this.metricsKey);
+    if (prevMetrics && prevMetrics.height > 20) {
+      wrap.style.minHeight = `${prevMetrics.height}px`;
+    }
     holder.className = "ds-mermaid-loading";
     holder.textContent = "mermaid…";
     wrap.appendChild(holder);
-    let live = true;
-    void renderMermaid(this.code)
+    const ac = new AbortController();
+    mermaidCleanup.set(wrap, () => {
+      ac.abort();
+    });
+    void renderMermaid(this.code, ac.signal)
       .then((svg) => {
-        if (!live) return;
+        if (ac.signal.aborted) return;
         holder.className = "ds-mermaid-svg";
-        holder.innerHTML = svg;
+        holder.innerHTML = scopeMermaidSvg(svg);
+        wrap.style.minHeight = "";
+        const h = wrap.getBoundingClientRect().height;
+        if (h > 16) widgetMetricsCache.set(this.metricsKey, { height: Math.round(h) }, 128);
         const found = EditorView.findFromDOM(wrap);
         if (found) found.requestMeasure();
       })
       .catch((error: unknown) => {
-        if (!live) return;
+        if (ac.signal.aborted) return;
         holder.className = "ds-mermaid-error";
         holder.textContent = `mermaid: ${error instanceof Error ? error.message : String(error)}`;
+        wrap.style.minHeight = "";
       });
-    wrap.addEventListener("DOMNodeRemoved", () => {
-      live = false;
-    });
     void view;
     return wrap;
+  }
+  override destroy(dom: HTMLElement): void {
+    mermaidCleanup.get(dom)?.();
+    mermaidCleanup.delete(dom);
   }
   override ignoreEvent(event: Event): boolean {
     return event.type !== "mousedown";
@@ -84,22 +199,148 @@ function loadMermaid(): Promise<MermaidAPI> {
   return mermaidReady;
 }
 let mermaidSeq = 0;
-export async function renderMermaid(code: string): Promise<string> {
-  const mermaid = await loadMermaid();
-  const { svg } = await mermaid.render(`ds-mermaid-${++mermaidSeq}`, code);
-  return svg;
+
+function pumpMermaidQueue(): void {
+  if (mermaidActiveEntry) return;
+  while (mermaidPendingQueue.length > 0) {
+    const next = mermaidPendingQueue.shift()!;
+    mermaidPendingBytes = Math.max(0, mermaidPendingBytes - next.bytes);
+    if (mermaidPendingByKey.get(next.cacheKey) === next) {
+      mermaidPendingByKey.delete(next.cacheKey);
+    }
+    if (next.waiters.size === 0) continue;
+
+    mermaidActiveEntry = next;
+    void (async () => {
+      try {
+        const hit = mermaidSvgCache.get(next.cacheKey);
+        if (hit !== undefined) {
+          for (const w of Array.from(next.waiters)) {
+            w.cleanup();
+            w.resolve(hit);
+          }
+          next.waiters.clear();
+          return;
+        }
+        const mermaid = await loadMermaid();
+        if (next.waiters.size === 0) return;
+        const { svg } = await mermaid.render(`ds-mermaid-${++mermaidSeq}`, next.code);
+        mermaidFailedUntil.delete(next.failKey);
+        mermaidSvgCache.set(next.cacheKey, svg, svg.length * 2 + next.cacheKey.length * 2);
+        for (const w of Array.from(next.waiters)) {
+          w.cleanup();
+          w.resolve(svg);
+        }
+        next.waiters.clear();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setMermaidFailure(next.failKey, msg);
+        }
+        for (const w of Array.from(next.waiters)) {
+          w.cleanup();
+          w.reject(err);
+        }
+        next.waiters.clear();
+      } finally {
+        mermaidActiveEntry = null;
+        pumpMermaidQueue();
+      }
+    })();
+    return;
+  }
+}
+
+export async function renderMermaid(code: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    throw new DOMException("Mermaid render aborted", "AbortError");
+  }
+  const cacheKey = `neutral\x00${code}`;
+  const cached = mermaidSvgCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const failKey = shortHashKey("mermaid-fail", cacheKey);
+  const failedMsg = getMermaidFailure(failKey);
+  if (failedMsg !== null) {
+    throw new Error(failedMsg);
+  }
+
+  let entry: MermaidQueueEntry | undefined =
+    mermaidActiveEntry?.cacheKey === cacheKey ? mermaidActiveEntry : mermaidPendingByKey.get(cacheKey);
+
+  if (!entry) {
+    const bytes = code.length * 2;
+    entry = { cacheKey, failKey, code, bytes, waiters: new Set() };
+    // Enforce bounded pending queue (both count and total queued source bytes).
+    while (
+      mermaidPendingQueue.length > 0 &&
+      (mermaidPendingQueue.length >= MAX_MERMAID_QUEUE_ENTRIES ||
+        mermaidPendingBytes + bytes > MAX_MERMAID_QUEUE_BYTES)
+    ) {
+      const dropped = mermaidPendingQueue.shift()!;
+      mermaidPendingBytes = Math.max(0, mermaidPendingBytes - dropped.bytes);
+      if (mermaidPendingByKey.get(dropped.cacheKey) === dropped) {
+        mermaidPendingByKey.delete(dropped.cacheKey);
+      }
+      const abortErr = new DOMException("Mermaid render evicted from pending queue", "AbortError");
+      for (const w of Array.from(dropped.waiters)) {
+        w.cleanup();
+        w.reject(abortErr);
+      }
+      dropped.waiters.clear();
+    }
+    mermaidPendingQueue.push(entry);
+    mermaidPendingByKey.set(cacheKey, entry);
+    mermaidPendingBytes += bytes;
+  }
+
+  const targetEntry = entry;
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => {
+      targetEntry.waiters.delete(waiter);
+      if (targetEntry.waiters.size === 0 && mermaidActiveEntry !== targetEntry) {
+        // Immediately release queued source & closures as soon as all consumers unmount.
+        removeQueuedMermaidEntry(targetEntry);
+      }
+      reject(new DOMException("Mermaid render aborted", "AbortError"));
+    };
+    const waiter: MermaidWaiter = {
+      resolve,
+      reject,
+      cleanup: () => {
+        signal?.removeEventListener("abort", onAbort);
+      },
+    };
+    targetEntry.waiters.add(waiter);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    pumpMermaidQueue();
+  });
 }
 
 class ImageWidget extends WidgetType {
+  private readonly metricsKey: string;
   constructor(
     readonly src: string,
     readonly alt: string,
     readonly rawSrc: string,
+    readonly widthHint?: string,
+    readonly zoomHint?: string,
   ) {
     super();
+    this.metricsKey = shortHashKey("img", `${src}\x00${widthHint ?? ""}\x00${zoomHint ?? ""}`);
   }
   override eq(other: ImageWidget): boolean {
-    return other.src === this.src && other.alt === this.alt && other.rawSrc === this.rawSrc;
+    return (
+      other.src === this.src &&
+      other.alt === this.alt &&
+      other.rawSrc === this.rawSrc &&
+      other.widthHint === this.widthHint &&
+      other.zoomHint === this.zoomHint
+    );
+  }
+  override get estimatedHeight(): number {
+    const saved = widgetMetricsCache.get(this.metricsKey);
+    return saved && saved.height > 0 ? saved.height : -1;
   }
   override toDOM(): HTMLElement {
     const wrap = document.createElement("span");
@@ -109,11 +350,43 @@ class ImageWidget extends WidgetType {
     img.alt = this.alt;
     img.title = this.alt || this.rawSrc;
     img.className = "ds-image";
-    img.loading = "lazy";
+    img.decoding = "async";
+    if (this.widthHint) {
+      img.style.width = this.widthHint;
+      img.style.maxWidth = "100%";
+    }
+    if (this.zoomHint) {
+      (img.style as CSSStyleDeclaration & { zoom?: string }).zoom = this.zoomHint;
+      img.style.maxWidth = "100%";
+    }
+    const prevMetrics = widgetMetricsCache.get(this.metricsKey);
+    if (prevMetrics?.naturalWidth && prevMetrics?.naturalHeight) {
+      // `auto W / H` reserves placeholder ratio before load and lets intrinsic aspect ratio win once decoded.
+      img.style.aspectRatio = `auto ${prevMetrics.naturalWidth} / ${prevMetrics.naturalHeight}`;
+      if (!this.widthHint && !this.zoomHint && prevMetrics.height > 0) {
+        wrap.style.minHeight = `${prevMetrics.height}px`;
+      }
+    }
     img.addEventListener("load", () => {
-      EditorView.findFromDOM(wrap)?.requestMeasure();
+      wrap.style.minHeight = "";
+      img.style.aspectRatio = "";
+      const renderedH = Math.round(wrap.getBoundingClientRect().height || img.getBoundingClientRect().height);
+      const ratioChanged =
+        Boolean(prevMetrics?.naturalWidth && prevMetrics?.naturalHeight) &&
+        (prevMetrics!.naturalWidth !== img.naturalWidth || prevMetrics!.naturalHeight !== img.naturalHeight);
+      const changed = !prevMetrics || ratioChanged || Math.abs((prevMetrics.height || 0) - renderedH) > 4;
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        widgetMetricsCache.set(
+          this.metricsKey,
+          { height: renderedH > 0 ? renderedH : prevMetrics?.height ?? 0, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight },
+          128,
+        );
+      }
+      if (changed) EditorView.findFromDOM(wrap)?.requestMeasure();
     });
     img.addEventListener("error", () => {
+      wrap.style.minHeight = "";
+      img.style.aspectRatio = "";
       wrap.textContent = `图片无法加载：${this.alt || this.rawSrc}`;
       wrap.classList.add("ds-image-broken");
       EditorView.findFromDOM(wrap)?.requestMeasure();
@@ -218,8 +491,9 @@ class HorizontalRuleWidget extends WidgetType {
 
 const tableHighlightCleanup = new WeakMap<HTMLElement, () => void>();
 
-/** Rendered table widget: markdown-it + KaTeX; clicking a row puts the cursor on its source line (the table expands). */
+/** Rendered table widget: markdown-it + cached HTML; lazy DOM source map when no highlights exist. */
 class TableWidget extends WidgetType {
+  private readonly metricsKey: string;
   constructor(
     readonly markdown: string,
     readonly firstLine: number,
@@ -229,6 +503,13 @@ class TableWidget extends WidgetType {
     readonly activeMarkId: string | null = null,
   ) {
     super();
+    this.metricsKey = shortHashKey("table", markdown);
+  }
+  override get estimatedHeight(): number {
+    const saved = widgetMetricsCache.get(this.metricsKey);
+    if (saved && saved.height > 0) return saved.height;
+    const rows = Math.max(1, this.markdown.split("\n").length - 1);
+    return rows * 34 + 32;
   }
   override eq(other: TableWidget): boolean {
     return other.markdown === this.markdown && other.firstLine === this.firstLine && other.activeId === this.activeId && this.activeMarkId === other.activeMarkId &&
@@ -247,51 +528,65 @@ class TableWidget extends WidgetType {
     if (!table) return wrap;
     table.className = "ds-live-table";
     table.dataset.sourceLines = `0:${this.markdown.split("\n").length}`;
-    const points = buildDomSourceMap(wrap, this.markdown);
+    if (typeof requestAnimationFrame !== "undefined") {
+      const mKey = this.metricsKey;
+      requestAnimationFrame(() => {
+        const h = wrap.getBoundingClientRect().height;
+        if (h > 20) widgetMetricsCache.set(mKey, { height: Math.round(h) }, 128);
+      });
+    }
     const base = view.state.doc.line(this.firstLine + 1).from;
     const ranges: Array<{ id: string; range: Range; key: string }> = [];
     const markRanges: Array<{ id: string; range: Range; key: string }> = [];
-    const located = widgetCommentRanges.get(view) ?? new Map<string, Range>();
-    widgetCommentRanges.set(view, located);
-    for (const mark of this.marks) {
-      const range = domRangeOf(points, Math.max(0, mark.from - base), Math.min(this.markdown.length, mark.to - base));
-      if (!range) continue;
-      const key = `ds-comment-${mark.id === this.activeId ? "active" : mark.status}`;
-      ranges.push({ id: mark.id, range, key });
-      located.set(mark.id, range);
-      if (typeof Highlight !== "undefined" && CSS.highlights) {
-        const group = CSS.highlights.get(key) ?? new Highlight();
-        group.add(range);
-        CSS.highlights.set(key, group);
+    let points: ReturnType<typeof buildDomSourceMap> | null = null;
+    const ensurePoints = () => {
+      if (!points) points = buildDomSourceMap(wrap, this.markdown);
+      return points;
+    };
+    if (this.marks.length > 0 || this.highlights.length > 0) {
+      const pts = ensurePoints();
+      const located = widgetCommentRanges.get(view) ?? new Map<string, Range>();
+      widgetCommentRanges.set(view, located);
+      for (const mark of this.marks) {
+        const range = domRangeOf(pts, Math.max(0, mark.from - base), Math.min(this.markdown.length, mark.to - base));
+        if (!range) continue;
+        const key = `ds-comment-${mark.id === this.activeId ? "active" : mark.status}`;
+        ranges.push({ id: mark.id, range, key });
+        located.set(mark.id, range);
+        if (typeof Highlight !== "undefined" && CSS.highlights) {
+          const group = CSS.highlights.get(key) ?? new Highlight();
+          group.add(range);
+          CSS.highlights.set(key, group);
+        }
       }
+      for (const mark of this.highlights) {
+        const range = domRangeOf(pts, Math.max(0, mark.from - base), Math.min(this.markdown.length, mark.to - base));
+        if (!range) continue;
+        const key = mark.id === this.activeMarkId ? "ds-comment-active" : `ds-mark-${mark.kind}`;
+        markRanges.push({ id: mark.id, range, key });
+        if (typeof Highlight !== "undefined" && CSS.highlights) {
+          const group = CSS.highlights.get(key) ?? new Highlight();
+          group.add(range);
+          CSS.highlights.set(key, group);
+        }
+      }
+      tableHighlightCleanup.set(wrap, () => {
+        for (const { id, range } of ranges) if (located.get(id) === range) located.delete(id);
+        if (typeof Highlight === "undefined" || !CSS.highlights) return;
+        for (const { range, key } of [...ranges, ...markRanges]) {
+          const group = CSS.highlights.get(key);
+          group?.delete(range);
+          if (group?.size === 0) CSS.highlights.delete(key);
+        }
+      });
     }
-    for (const mark of this.highlights) {
-      const range = domRangeOf(points, Math.max(0, mark.from - base), Math.min(this.markdown.length, mark.to - base));
-      if (!range) continue;
-      const key = mark.id === this.activeMarkId ? "ds-comment-active" : `ds-mark-${mark.kind}`;
-      markRanges.push({ id: mark.id, range, key });
-      if (typeof Highlight !== "undefined" && CSS.highlights) {
-        const group = CSS.highlights.get(key) ?? new Highlight();
-        group.add(range);
-        CSS.highlights.set(key, group);
-      }
-    }
-    tableHighlightCleanup.set(wrap, () => {
-      for (const { id, range } of ranges) if (located.get(id) === range) located.delete(id);
-      if (typeof Highlight === "undefined" || !CSS.highlights) return;
-      for (const { range, key } of [...ranges, ...markRanges]) {
-        const group = CSS.highlights.get(key);
-        group?.delete(range);
-        if (group?.size === 0) CSS.highlights.delete(key);
-      }
-    });
     wrap.addEventListener("mouseup", event => {
       if (event.button !== 0) return;
       const sel = wrap.ownerDocument.getSelection();
       if (sel?.rangeCount && !sel.isCollapsed) {
         const range = sel.getRangeAt(0);
         if (!wrap.contains(range.commonAncestorContainer)) return;
-        const selected = sourceRangeForSelection(points, range);
+        const selected = sourceRangeForSelection(ensurePoints(), range);
         if (!selected) return;
         view.dispatch({ selection: { anchor: base + selected.from, head: base + selected.to }, userEvent: "select.pointer" });
       } else {
@@ -311,8 +606,10 @@ class TableWidget extends WidgetType {
     return wrap;
   }
   override ignoreEvent(): boolean { return true; }
-  override destroy(dom: HTMLElement): void { tableHighlightCleanup.get(dom)?.(); }
-
+  override destroy(dom: HTMLElement): void {
+    tableHighlightCleanup.get(dom)?.();
+    tableHighlightCleanup.delete(dom);
+  }
 }
 
 /** The selection touches (or is adjacent to) `from..to`: only then are that node's marks left visible. */
@@ -442,6 +739,8 @@ export function buildInlineLivePreview(
   const resolver = state.facet(assetUrlResolver);
   const nodeTouched = (node: { from: number; to: number }) => touched(sel, node.from, node.to);
   const items: Array<{ from: number; to: number; deco: Decoration }> = [];
+  const fallbackImageSpans: Array<{ from: number; to: number }> = [];
+  const fallbackImageItems: Array<{ from: number; to: number; deco: Decoration }> = [];
   const headingLines = new Set<number>();
   const listLines = new Set<number>();
   const quoteLines = new Set<number>();
@@ -455,11 +754,13 @@ export function buildInlineLivePreview(
     const rangeTo = endLine.to;
     if (rangeTo <= rangeFrom) continue;
 
-    // Only scan math inside this visible slice, and skip entirely when there is no `$`.
-    const slice = doc.sliceString(rangeFrom, rangeTo);
-    const math = slice.includes("$") ? scanMath(slice, 0, slice.length, "md", mdSyntaxExcludedRanges(state, rangeFrom, rangeTo)) : [];
+    // Reuse shared viewport math scan with `math-preview.ts` (zero duplicate scanMath per slice).
+    const math = getSharedViewportMath(state, rangeFrom, rangeTo, "md");
     const inMath = (from: number, to: number) =>
       math.length > 0 && math.some((m) => from < rangeFrom + m.to && to > rangeFrom + m.from);
+    const skippedImageRanges: Array<{ from: number; to: number }> = [];
+    const inSkippedImageRange = (from: number, to: number) =>
+      skippedImageRanges.some((r) => from < r.to && to > r.from);
     const hide = (from: number, to: number) => {
       if (from < to) items.push({ from, to, deco: Decoration.replace({ inclusive: true }) });
     };
@@ -469,12 +770,16 @@ export function buildInlineLivePreview(
       to: rangeTo,
       enter(node) {
         const name = node.type.name;
-        // Skip block widgets owned by `livePreviewField`.
-        if (name === "Table" || name === "FencedCode") {
+        // Skip block widgets owned by `livePreviewField` and indented code blocks.
+        if (name === "Table" || name === "FencedCode" || name === "CodeBlock") {
           const first = doc.lineAt(Math.max(rangeFrom, node.from)).number;
           const last = doc.lineAt(Math.min(rangeTo, Math.max(node.from, node.to - 1))).number;
           for (let ln = first; ln <= last; ln++) skippedBlockLines.add(ln);
           return false;
+        }
+        if (name === "InlineCode") {
+          skippedImageRanges.push({ from: node.from, to: node.to });
+          return true;
         }
         const headingMatch = /^(?:ATX|Setext)Heading([1-6])$/.exec(name);
         if (headingMatch) {
@@ -637,20 +942,47 @@ export function buildInlineLivePreview(
         }
         if (name === "Image") {
           const urlNode = node.node.getChild("URL");
-          const rawUrl = urlNode ? doc.sliceString(urlNode.from, urlNode.to).trim().replace(/^<|>$/g, "") : "";
+          const rawUrl = urlNode ? parseMarkdownImageDest(doc.sliceString(urlNode.from, urlNode.to)) : "";
           const rawImage = doc.sliceString(node.from, node.to);
           const label = rawImage.match(/^!\[([^\]]*)\]/)?.[1] ?? "";
           const resolved = rawUrl
             ? (/^(https?:|data:image\/)/i.test(rawUrl) ? rawUrl : resolver?.(rawUrl) ?? null)
             : null;
-          if (resolved && !nodeTouched(node)) {
-            items.push({ from: node.from, to: node.to, deco: Decoration.replace({ widget: new ImageWidget(resolved, label, rawUrl) }) });
+          if (urlNode && resolved) {
+            skippedImageRanges.push({ from: node.from, to: node.to });
+            if (!nodeTouched(node)) {
+              items.push({ from: node.from, to: node.to, deco: Decoration.replace({ widget: new ImageWidget(resolved, label, rawUrl) }) });
+            }
           }
           return false;
         }
         return true;
       },
     });
+
+    // Fallback scan for Typora-style unescaped-space `![alt](path with spaces.png)` and
+    // safe `<img src="..." style="zoom:50%" />` tags that strict CommonMark leaves unparsed.
+    for (let ln = startLine.number; ln <= endLine.number; ln++) {
+      if (skippedBlockLines.has(ln)) continue;
+      const line = doc.line(ln);
+      const matches = scanFallbackImagesOnLine(line.text);
+      if (matches.length === 0) continue;
+      for (const m of matches) {
+        const from = line.from + m.from;
+        const to = line.from + m.to;
+        if (inSkippedImageRange(from, to) || inMath(from, to)) continue;
+        if (fallbackImageSpans.some((s) => from < s.to && to > s.from)) continue;
+        const resolved = /^(https?:|data:image\/)/i.test(m.src) ? m.src : resolver?.(m.src) ?? null;
+        if (resolved && !touched(sel, from, to)) {
+          fallbackImageSpans.push({ from, to });
+          fallbackImageItems.push({
+            from,
+            to,
+            deco: Decoration.replace({ widget: new ImageWidget(resolved, m.alt, m.src, m.widthHint, m.zoomHint) }),
+          });
+        }
+      }
+    }
 
     // Fallback for ordered items (`2. …`, `3. …`) immediately following a 2-space sub-bullet
     // without a blank line (CommonMark parses them as lazy paragraph continuations).
@@ -682,12 +1014,24 @@ export function buildInlineLivePreview(
     }
   }
 
-  items.sort((a, b) => a.from - b.from || a.deco.startSide - b.deco.startSide || a.to - b.to);
+  // Remove any inline marks (e.g. `_` parsed as EmphasisMark inside an unescaped-space path)
+  // that overlap a fallback image replacement so CM6 never sees nested replace decorations.
+  const finalItems =
+    fallbackImageSpans.length > 0
+      ? [
+          ...items.filter(
+            (item) => item.to <= item.from || !fallbackImageSpans.some((s) => item.from < s.to && item.to > s.from),
+          ),
+          ...fallbackImageItems,
+        ]
+      : items;
+
+  finalItems.sort((a, b) => a.from - b.from || a.deco.startSide - b.deco.startSide || a.to - b.to);
   const builder = new RangeSetBuilder<Decoration>();
   let prevFrom = -1;
   let prevTo = -1;
   let prevSide = -Infinity;
-  for (const item of items) {
+  for (const item of finalItems) {
     // Deduplicate identical range replacements across overlapping visible ranges while keeping
     // distinct line decorations (e.g. blockquote + list on the same line) intact.
     if (item.to > item.from && item.from === prevFrom && item.to === prevTo && item.deco.startSide === prevSide) continue;

@@ -20,6 +20,16 @@ import type {
   TexProjectInfo,
 } from "../types.js";
 import { isAgentHandledThread } from "../thread-state.js";
+import {
+  clampPdfDpr,
+  DEFAULT_MAX_SINGLE_PAGE_PIXELS,
+  estimatePdfCanvasBytes,
+  PdfPriorityQueue,
+  PdfResidencyManager,
+  type CanvasReservationResult,
+  type PdfResidencyConfig,
+  type PriorityTaskHandle,
+} from "../pdf-perf.js";
 
 type PdfJsModule = typeof import("pdfjs-dist");
 type PdfDocumentProxy = import("pdfjs-dist").PDFDocumentProxy;
@@ -50,8 +60,9 @@ async function resolveBlobWorkerUrl(workerUrl: string): Promise<string> {
         }
       }
     } catch {
-      // Fall back to the raw URL (e.g. offline/mock environments)
+      // Allow retry on subsequent loads instead of caching a transient failure forever.
     }
+    resolvedWorkerUrlCache.delete(workerUrl);
     return workerUrl;
   })();
   resolvedWorkerUrlCache.set(workerUrl, pending);
@@ -81,43 +92,6 @@ async function loadPdfJs(workerUrl: string | null): Promise<PdfJsModule> {
   return mod;
 }
 
-/**
- * Concurrency-limited LIFO render queue (max 2 concurrent page renders) so scrolling fast
- * across a 20+ page paper never blasts 6 simultaneous Retina canvas + TextLayer renders.
- */
-class PdfRenderQueue {
-  private running = 0;
-  private readonly pending: Array<{ run: () => Promise<void>; cancelled: boolean }> = [];
-  constructor(private readonly maxConcurrency = 2) {}
-
-  enqueue(fn: () => Promise<void>): () => void {
-    const task = { run: fn, cancelled: false };
-    this.pending.push(task);
-    this.pump();
-    return () => {
-      task.cancelled = true;
-      const idx = this.pending.indexOf(task);
-      if (idx !== -1) this.pending.splice(idx, 1);
-    };
-  }
-
-  private pump(): void {
-    while (this.running < this.maxConcurrency && this.pending.length > 0) {
-      // Pop from the end (LIFO) so the page the user just scrolled to renders first
-      const next = this.pending.pop()!;
-      if (next.cancelled) continue;
-      this.running += 1;
-      void next
-        .run()
-        .catch(() => {})
-        .finally(() => {
-          this.running -= 1;
-          this.pump();
-        });
-    }
-  }
-}
-
 const EMPTY_OVERLAYS: readonly PageOverlayItem[] = [];
 const EMPTY_RECTS: readonly PdfRect[] = [];
 
@@ -125,6 +99,12 @@ function sameIntSet(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
   if (a.size !== b.size) return false;
   for (const v of a) if (!b.has(v)) return false;
   return true;
+}
+
+export interface PdfLoadedIdentity {
+  rootFile: string;
+  pdfVersion: string | null;
+  docGen: number;
 }
 
 export interface PdfSelectionPayload {
@@ -135,6 +115,9 @@ export interface PdfSelectionPayload {
   selectedText: string;
   pageSize: { width: number; height: number };
   panelTop: number;
+  docGen?: number;
+  pdfVersion?: string | null;
+  rootFile?: string;
 }
 
 export interface PdfRegionPayload {
@@ -142,6 +125,9 @@ export interface PdfRegionPayload {
   rect: PdfRect;
   pageSize: { width: number; height: number };
   panelTop: number;
+  docGen?: number;
+  pdfVersion?: string | null;
+  rootFile?: string;
 }
 
 export interface PdfReviewViewProps {
@@ -167,18 +153,28 @@ export interface PdfReviewViewProps {
   markPdfBoxes: ReadonlyMap<string, TexForwardSyncHit[]>;
   flashTarget: { page: number; rects: PdfRect[]; seq: number } | null;
   onPageSizes?(sizes: Record<string, { width: number; height: number }>): void;
-  onJumpToSource?(page: number, x: number, y: number, pageSize: { width: number; height: number }): void;
+  onLoadedIdentity?(identity: PdfLoadedIdentity | null): void;
+  onJumpToSource?(
+    page: number,
+    x: number,
+    y: number,
+    pageSize: { width: number; height: number },
+    identity?: PdfLoadedIdentity,
+  ): void;
   onTextAction?(action: "comment" | "mark" | "edit" | "ask", payload: PdfSelectionPayload): void;
   onRegionComment?(payload: PdfRegionPayload): void;
   onSelectThread?(id: string, panelTop: number): void;
   onOpenMark?(id: string): void;
   onJumpError?(diag: TexDiagnostic): void;
   onAskAiFixErrors?(errors: TexDiagnostic[]): void;
+  /** Optional override for PDF canvas/text LRU residency budgets (primarily for tests). */
+  residencyConfig?: PdfResidencyConfig;
 }
 
 interface PdfCapsuleState {
   top: number;
   left: number;
+  docGen: number;
   payload: PdfSelectionPayload;
 }
 
@@ -199,6 +195,7 @@ interface PageOverlayItem {
 
 interface DragRegionState {
   page: number;
+  docGen: number;
   startX: number;
   startY: number;
   curX: number;
@@ -212,10 +209,20 @@ function clamp01(n: number): number {
 const PdfPageView = memo(function PdfPageView({
   pdfjs,
   doc,
-  renderQueue,
+  docGen,
+  pdfVersion,
+  canvasQueue,
+  textQueue,
   meta,
   scale,
-  visible,
+  devicePixelRatio,
+  shouldRenderCanvas,
+  keepCanvas,
+  isResidentCanvas,
+  shouldRenderText,
+  keepText,
+  isResidentText,
+  renderPriority,
   overlays,
   flashRects,
   flashSeq,
@@ -224,13 +231,28 @@ const PdfPageView = memo(function PdfPageView({
   onPageDoubleClick,
   onRegionPointerDown,
   onActualPageSize,
+  onReserveCanvas,
+  onReleaseCanvasReservation,
+  onCanvasReady,
+  onTextLayerReady,
+  onRegisterNode,
 }: {
   pdfjs: PdfJsModule;
   doc: PdfDocumentProxy;
-  renderQueue: PdfRenderQueue;
+  docGen: number;
+  pdfVersion: string | null;
+  canvasQueue: PdfPriorityQueue;
+  textQueue: PdfPriorityQueue;
   meta: PageMeta;
   scale: number;
-  visible: boolean;
+  devicePixelRatio: number;
+  shouldRenderCanvas: boolean;
+  keepCanvas: boolean;
+  isResidentCanvas: boolean;
+  shouldRenderText: boolean;
+  keepText: boolean;
+  isResidentText: boolean;
+  renderPriority: number;
   overlays: readonly PageOverlayItem[];
   flashRects: readonly PdfRect[];
   flashSeq: number;
@@ -238,122 +260,304 @@ const PdfPageView = memo(function PdfPageView({
   onSelectOverlay(item: PageOverlayItem, clientY: number): void;
   onPageDoubleClick(page: number, xNorm: number, yNorm: number): void;
   onRegionPointerDown(page: number, e: React.MouseEvent<HTMLDivElement>): void;
-  onActualPageSize(page: number, width: number, height: number): void;
+  onActualPageSize(page: number, width: number, height: number, gen: number): void;
+  onReserveCanvas(page: number, bytes: number, wantsDoubleBuffer: boolean, gen: number): CanvasReservationResult;
+  onReleaseCanvasReservation(page: number, gen: number): void;
+  onCanvasReady(page: number, bytes: number, gen: number): boolean;
+  onTextLayerReady(page: number, gen: number): void;
+  onRegisterNode(page: number, el: HTMLDivElement | null): void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
-  const pageWrapRef = useRef<HTMLDivElement>(null);
-  const renderedKeyRef = useRef<string>("");
+  const pageWrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasKeyRef = useRef<string>("");
+  const canvasBytesRef = useRef<number>(0);
+  const textKeyRef = useRef<string>("");
+  const metaSizeRef = useRef<{ width: number; height: number }>({ width: meta.width, height: meta.height });
+  metaSizeRef.current = { width: meta.width, height: meta.height };
+  const renderPriorityRef = useRef(renderPriority);
+  renderPriorityRef.current = renderPriority;
+  const isResidentCanvasRef = useRef(isResidentCanvas);
+  isResidentCanvasRef.current = isResidentCanvas;
+  const isResidentTextRef = useRef(isResidentText);
+  isResidentTextRef.current = isResidentText;
+  const canvasHandleRef = useRef<PriorityTaskHandle | null>(null);
+  const textHandleRef = useRef<PriorityTaskHandle | null>(null);
+
+  const setWrapRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      pageWrapRef.current = el;
+      onRegisterNode(meta.page, el);
+    },
+    [meta.page, onRegisterNode],
+  );
 
   const cssW = Math.max(1, Math.round(meta.width * scale));
   const cssH = Math.max(1, Math.round(meta.height * scale));
+  const dpr = clampPdfDpr(meta.width, meta.height, scale, devicePixelRatio);
+  const targetCanvasKey = `${docGen}:${pdfVersion ?? "v0"}:${meta.page}@${scale.toFixed(3)}@${dpr.toFixed(3)}`;
+  const targetTextKey = `${docGen}:${pdfVersion ?? "v0"}:${meta.page}@${scale.toFixed(3)}`;
 
+  // Dynamically reprioritize queued tasks without cancelling or restarting in-flight renders.
+  useEffect(() => {
+    canvasHandleRef.current?.updatePriority(renderPriority);
+    textHandleRef.current?.updatePriority(renderPriority);
+  }, [renderPriority]);
+
+  // Keep an already-rendered canvas aligned with the resized page frame while a double-buffered
+  // zoom re-render is in flight so there is no visual drift or jump.
   useEffect(() => {
     const canvas = canvasRef.current;
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+    }
+  }, [cssW, cssH]);
+
+  // Mark old-scale TextLayer stale immediately on zoom so users never select misaligned text
+  // while the new-scale TextLayer is queued or paused during fast scrolling.
+  useEffect(() => {
     const textEl = textLayerRef.current;
-    if (!visible) {
-      // Immediately evict off-screen GPU canvas backing store & TextLayer DOM nodes so
-      // scrolling a 20–50 page paper keeps GPU memory & DOM span counts strictly O(1).
-      renderedKeyRef.current = "";
+    if (!textEl || textEl.childNodes.length === 0) return;
+    if (textKeyRef.current && textKeyRef.current !== targetTextKey) {
+      textEl.dataset.stale = "true";
+    }
+  }, [targetTextKey]);
+
+  const shouldEvictCanvas = !keepCanvas && !shouldRenderCanvas;
+  const shouldEvictText = !keepText && !shouldRenderText;
+
+  // 1) Independent Canvas lifecycle: LRU-resident pages stay intact off-screen until evicted.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (shouldEvictCanvas) {
+      canvasKeyRef.current = "";
+      canvasBytesRef.current = 0;
       if (canvas && (canvas.width !== 0 || canvas.height !== 0)) {
         canvas.width = 0;
         canvas.height = 0;
         canvas.style.width = "";
         canvas.style.height = "";
       }
-      if (textEl && textEl.childNodes.length > 0) {
-        textEl.replaceChildren();
+      return;
+    }
+    if (!shouldRenderCanvas) return;
+    if (canvasKeyRef.current === targetCanvasKey && canvas && canvas.width > 0) {
+      if (!isResidentCanvasRef.current) {
+        const bytes = canvasBytesRef.current || estimatePdfCanvasBytes(metaSizeRef.current.width, metaSizeRef.current.height, scale, dpr);
+        const evictedSelf = onCanvasReady(meta.page, bytes, docGen);
+        if (evictedSelf) {
+          canvasKeyRef.current = "";
+          canvasBytesRef.current = 0;
+          canvas.width = 0;
+          canvas.height = 0;
+          canvas.style.width = "";
+          canvas.style.height = "";
+        }
       }
       return;
     }
 
-    const renderKey = `${meta.page}@${scale.toFixed(3)}`;
-    if (renderedKeyRef.current === renderKey && canvas && canvas.width > 0) return;
-
     let cancelled = false;
     let renderTask: { cancel(): void; promise: Promise<void> } | null = null;
-    let textLayerInst: { cancel(): void; render(): Promise<void> } | null = null;
-    let textTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const cancelQueue = renderQueue.enqueue(async () => {
+    const handle = canvasQueue.enqueue(`c:${docGen}:${meta.page}`, renderPriorityRef.current, async () => {
       if (cancelled) return;
+      let offscreenCanvas: HTMLCanvasElement | null = null;
+      let reserved = false;
       try {
         const pageProxy: PdfPageProxy = await doc.getPage(meta.page);
         if (cancelled) return;
         const unitVp = pageProxy.getViewport({ scale: 1 });
-        if (Math.abs(unitVp.width - meta.width) > 1.5 || Math.abs(unitVp.height - meta.height) > 1.5) {
-          onActualPageSize(meta.page, unitVp.width, unitVp.height);
+        const curSize = metaSizeRef.current;
+        if (Math.abs(unitVp.width - curSize.width) > 1.5 || Math.abs(unitVp.height - curSize.height) > 1.5) {
+          onActualPageSize(meta.page, unitVp.width, unitVp.height, docGen);
         }
         const viewport = pageProxy.getViewport({ scale });
-        // Cap DPR at 2 (crisp Retina on HiDPI screens while cutting GPU pixel memory vs 2.5x)
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const curCanvas = canvasRef.current;
-        if (curCanvas) {
-          const ctx = curCanvas.getContext("2d", { alpha: false });
-          if (ctx) {
-            curCanvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-            curCanvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-            curCanvas.style.width = `${viewport.width}px`;
-            curCanvas.style.height = `${viewport.height}px`;
-            const task = pageProxy.render({
-              canvasContext: ctx,
-              canvas: curCanvas,
-              viewport,
-              transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-            });
-            renderTask = task;
-            await task.promise;
-            if (!cancelled) renderedKeyRef.current = renderKey;
-          }
+        let effDpr = clampPdfDpr(unitVp.width, unitVp.height, scale, devicePixelRatio);
+        let pxW = Math.max(1, Math.floor(viewport.width * effDpr));
+        let pxH = Math.max(1, Math.floor(viewport.height * effDpr));
+        // Final allocation safeguard: guarantee physical backing store never exceeds single-page pixel cap.
+        if (pxW * pxH > DEFAULT_MAX_SINGLE_PAGE_PIXELS) {
+          const shrink = Math.sqrt(DEFAULT_MAX_SINGLE_PAGE_PIXELS / (pxW * pxH));
+          effDpr *= shrink;
+          pxW = Math.max(1, Math.floor(viewport.width * effDpr));
+          pxH = Math.max(1, Math.floor(viewport.height * effDpr));
         }
-        if (cancelled) return;
+        const curCanvas = canvasRef.current;
+        if (!curCanvas || cancelled) return;
 
-        // Defer TextLayer DOM construction briefly so fast scrolling never churns thousands of spans
-        textTimer = setTimeout(() => {
-          textTimer = null;
-          if (cancelled) return;
-          void (async () => {
-            try {
-              const curTextEl = textLayerRef.current;
-              if (!curTextEl || cancelled) return;
-              const textContent = await pageProxy.getTextContent();
-              if (cancelled || !textLayerRef.current) return;
-              curTextEl.replaceChildren();
-              curTextEl.style.setProperty("--total-scale-factor", String(viewport.scale));
-              curTextEl.style.setProperty("--scale-round-x", "1px");
-              curTextEl.style.setProperty("--scale-round-y", "1px");
-              if (typeof pdfjs.setLayerDimensions === "function") {
-                pdfjs.setLayerDimensions(curTextEl, viewport);
-              }
-              const layer = new pdfjs.TextLayer({
-                textContentSource: textContent,
-                container: curTextEl,
-                viewport,
-              });
-              textLayerInst = layer;
-              await layer.render();
-            } catch {
-              // Ignore expected render cancellations on rapid scroll/zoom
-            }
-          })();
-        }, 120);
+        // Pre-allocate budget (including resident + in-flight + optional double-buffer) BEFORE resizing canvas.
+        const actualBytes = pxW * pxH * 4;
+        const wantsDoubleBuffer = curCanvas.width > 0 && curCanvas.height > 0 && typeof document !== "undefined";
+        const reservation = onReserveCanvas(meta.page, actualBytes, wantsDoubleBuffer, docGen);
+        if (!reservation.allowed || cancelled) return;
+        reserved = true;
+
+        const useDoubleBuffer = wantsDoubleBuffer && reservation.allowDoubleBuffer;
+        const targetCanvas = useDoubleBuffer ? (offscreenCanvas = document.createElement("canvas")) : curCanvas;
+        targetCanvas.width = pxW;
+        targetCanvas.height = pxH;
+        if (!useDoubleBuffer) {
+          targetCanvas.style.width = `${viewport.width}px`;
+          targetCanvas.style.height = `${viewport.height}px`;
+        }
+        const ctx = targetCanvas.getContext("2d", { alpha: false });
+        if (!ctx) return;
+        const task = pageProxy.render({
+          canvasContext: ctx,
+          canvas: targetCanvas,
+          viewport,
+          transform: effDpr !== 1 ? [effDpr, 0, 0, effDpr, 0, 0] : undefined,
+        });
+        renderTask = task;
+        await task.promise;
+        if (cancelled || !canvasRef.current) return;
+
+        if (useDoubleBuffer && offscreenCanvas) {
+          const live = canvasRef.current;
+          live.width = pxW;
+          live.height = pxH;
+          live.style.width = `${viewport.width}px`;
+          live.style.height = `${viewport.height}px`;
+          const liveCtx = live.getContext("2d", { alpha: false });
+          liveCtx?.drawImage(offscreenCanvas, 0, 0);
+        }
+
+        const evictedSelf = onCanvasReady(meta.page, actualBytes, docGen);
+        reserved = false;
+        if (evictedSelf) {
+          // Self-evicted oversized preload page: zero its DOM backing store immediately.
+          canvasKeyRef.current = "";
+          canvasBytesRef.current = 0;
+          const live = canvasRef.current;
+          if (live) {
+            live.width = 0;
+            live.height = 0;
+            live.style.width = "";
+            live.style.height = "";
+          }
+          return;
+        }
+        canvasKeyRef.current = targetCanvasKey;
+        canvasBytesRef.current = actualBytes;
       } catch {
         // Ignore expected render cancellations on rapid zoom/scroll/recompile
+      } finally {
+        if (reserved) onReleaseCanvasReservation(meta.page, docGen);
+        if (offscreenCanvas) {
+          offscreenCanvas.width = 0;
+          offscreenCanvas.height = 0;
+          offscreenCanvas = null;
+        }
+        if (canvasHandleRef.current === handle) canvasHandleRef.current = null;
       }
     });
+    canvasHandleRef.current = handle;
 
     return () => {
       cancelled = true;
-      cancelQueue();
-      if (textTimer !== null) clearTimeout(textTimer);
+      if (canvasHandleRef.current === handle) canvasHandleRef.current = null;
+      handle.cancel();
       try { renderTask?.cancel(); } catch { /* ignore */ }
+    };
+  }, [
+    doc,
+    docGen,
+    canvasQueue,
+    meta.page,
+    scale,
+    dpr,
+    devicePixelRatio,
+    shouldRenderCanvas,
+    shouldEvictCanvas,
+    targetCanvasKey,
+    onActualPageSize,
+    onReserveCanvas,
+    onReleaseCanvasReservation,
+    onCanvasReady,
+  ]);
+
+  // 2) Independent TextLayer lifecycle: single-concurrency queue paused during fast scroll.
+  useEffect(() => {
+    const textEl = textLayerRef.current;
+    if (shouldEvictText) {
+      textKeyRef.current = "";
+      if (textEl) {
+        delete textEl.dataset.stale;
+        if (textEl.childNodes.length > 0) textEl.replaceChildren();
+      }
+      return;
+    }
+    if (!shouldRenderText) return;
+    if (textKeyRef.current === targetTextKey && textEl && textEl.childNodes.length > 0) {
+      delete textEl.dataset.stale;
+      if (!isResidentTextRef.current) onTextLayerReady(meta.page, docGen);
+      return;
+    }
+
+    let cancelled = false;
+    let textLayerInst: { cancel(): void; render(): Promise<void> } | null = null;
+
+    const handle = textQueue.enqueue(`t:${docGen}:${meta.page}`, renderPriorityRef.current, async () => {
+      if (cancelled) return;
+      try {
+        const pageProxy: PdfPageProxy = await doc.getPage(meta.page);
+        if (cancelled) return;
+        const viewport = pageProxy.getViewport({ scale });
+        const curTextEl = textLayerRef.current;
+        if (!curTextEl || cancelled) return;
+        const textContent = await pageProxy.getTextContent();
+        if (cancelled || !textLayerRef.current) return;
+        curTextEl.replaceChildren();
+        curTextEl.style.setProperty("--total-scale-factor", String(viewport.scale));
+        curTextEl.style.setProperty("--scale-round-x", "1px");
+        curTextEl.style.setProperty("--scale-round-y", "1px");
+        if (typeof pdfjs.setLayerDimensions === "function") {
+          pdfjs.setLayerDimensions(curTextEl, viewport);
+        }
+        const layer = new pdfjs.TextLayer({
+          textContentSource: textContent,
+          container: curTextEl,
+          viewport,
+        });
+        textLayerInst = layer;
+        await layer.render();
+        if (!cancelled) {
+          delete curTextEl.dataset.stale;
+          textKeyRef.current = targetTextKey;
+          onTextLayerReady(meta.page, docGen);
+        }
+      } catch {
+        // Ignore expected cancellations on rapid scroll/zoom
+      } finally {
+        if (textHandleRef.current === handle) textHandleRef.current = null;
+      }
+    });
+    textHandleRef.current = handle;
+
+    return () => {
+      cancelled = true;
+      if (textHandleRef.current === handle) textHandleRef.current = null;
+      handle.cancel();
       try { textLayerInst?.cancel(); } catch { /* ignore */ }
     };
-  }, [pdfjs, doc, renderQueue, meta.page, meta.width, meta.height, scale, visible, onActualPageSize]);
+  }, [
+    pdfjs,
+    doc,
+    docGen,
+    textQueue,
+    meta.page,
+    scale,
+    shouldRenderText,
+    shouldEvictText,
+    targetTextKey,
+    onTextLayerReady,
+  ]);
 
   return (
     <div
-      ref={pageWrapRef}
+      ref={setWrapRef}
       className="ds-pdf-page"
       data-page={meta.page}
       style={{ width: cssW, height: cssH }}
@@ -440,6 +644,7 @@ export function PdfReviewView({
   markPdfBoxes,
   flashTarget,
   onPageSizes,
+  onLoadedIdentity,
   onJumpToSource,
   onTextAction,
   onRegionComment,
@@ -447,17 +652,31 @@ export function PdfReviewView({
   onOpenMark,
   onJumpError,
   onAskAiFixErrors,
+  residencyConfig,
 }: PdfReviewViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [pdfjs, setPdfjs] = useState<PdfJsModule | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PdfDocumentProxy | null>(null);
+  const [docGen, setDocGen] = useState(0);
+  const docGenRef = useRef(0);
+  const [loadedVersion, setLoadedVersion] = useState<string | null>(null);
+  const [loadedRootFile, setLoadedRootFile] = useState<string | null>(null);
+  const loadedIdentityRef = useRef<PdfLoadedIdentity | null>(null);
+  const activeDocRef = useRef<PdfDocumentProxy | null>(null);
+  const [, setEvictTick] = useState(0);
   const [pages, setPages] = useState<PageMeta[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [zoomMode, setZoomMode] = useState<"fit" | "fixed">("fit");
   const [fixedScale, setFixedScale] = useState(1.15);
   const [containerWidth, setContainerWidth] = useState(720);
+  const [dprTick, setDprTick] = useState(0);
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([1, 2]));
+  const [residentCanvasPages, setResidentCanvasPages] = useState<Set<number>>(() => new Set([1, 2]));
+  const [residentTextPages, setResidentTextPages] = useState<Set<number>>(() => new Set([1, 2]));
+  const [fastScrolling, setFastScrolling] = useState(false);
+  const [scrollDirection, setScrollDirection] = useState<1 | -1>(1);
+  const [jumpTargetPage, setJumpTargetPage] = useState<number | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [regionMode, setRegionMode] = useState(false);
   const [darkPaper, setDarkPaper] = useState(false);
@@ -467,6 +686,10 @@ export function PdfReviewView({
 
   const onPageSizesRef = useRef(onPageSizes);
   onPageSizesRef.current = onPageSizes;
+  const onLoadedIdentityRef = useRef(onLoadedIdentity);
+  onLoadedIdentityRef.current = onLoadedIdentity;
+  const rootFileRef = useRef(rootFile);
+  rootFileRef.current = rootFile;
   const onSelectThreadRef = useRef(onSelectThread);
   onSelectThreadRef.current = onSelectThread;
   const onOpenMarkRef = useRef(onOpenMark);
@@ -478,10 +701,84 @@ export function PdfReviewView({
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const pageMapRef = useRef<Map<number, PageMeta>>(new Map());
-  const renderQueueRef = useRef<PdfRenderQueue>(new PdfRenderQueue(2));
+  const canvasQueueRef = useRef<PdfPriorityQueue>(new PdfPriorityQueue(2));
+  const textQueueRef = useRef<PdfPriorityQueue>(new PdfPriorityQueue(1));
+  const residencyRef = useRef<PdfResidencyManager>(new PdfResidencyManager(residencyConfig));
   const currentPageRef = useRef(1);
   currentPageRef.current = currentPage;
-  const intersectingPagesRef = useRef<Set<number>>(new Set());
+  const visiblePagesRef = useRef<Set<number>>(visiblePages);
+  visiblePagesRef.current = visiblePages;
+  const intersectingRatiosRef = useRef<Map<number, number>>(new Map());
+  const pageNodesRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const ioRef = useRef<IntersectionObserver | null>(null);
+  const capsulePageRef = useRef<number | null>(null);
+  capsulePageRef.current = capsule?.payload.page ?? dragRegion?.page ?? null;
+  const jumpTargetPageRef = useRef<number | null>(null);
+  jumpTargetPageRef.current = jumpTargetPage;
+  const evictedPreloadRef = useRef<Set<number>>(new Set());
+  const lastPlanKeyRef = useRef<string>("");
+  const scrollRestoreRafRef = useRef<number>(0);
+  const jumpClearTimerRef = useRef<number>(0);
+
+  const devicePixelRatio = useMemo(() => {
+    void dprTick;
+    return typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  }, [dprTick]);
+
+  // Listen for monitor DPR changes (e.g. moving window between Retina and 1x external display).
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    let active = true;
+    let detach: (() => void) | null = null;
+    const attach = () => {
+      const cur = window.devicePixelRatio || 1;
+      const mql = window.matchMedia(`(resolution: ${cur}dppx)`);
+      const onChange = () => {
+        if (!active) return;
+        detach?.();
+        detach = null;
+        setDprTick((n) => n + 1);
+        attach();
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+        detach = () => mql.removeEventListener("change", onChange);
+      }
+    };
+    attach();
+    return () => {
+      active = false;
+      detach?.();
+    };
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(jumpClearTimerRef.current), []);
+
+  const activateJumpTarget = useCallback((page: number) => {
+    setJumpTargetPage(page);
+    window.clearTimeout(jumpClearTimerRef.current);
+    jumpClearTimerRef.current = window.setTimeout(() => {
+      jumpClearTimerRef.current = 0;
+      setJumpTargetPage(null);
+    }, 650);
+  }, []);
+
+  const getProtectedPages = useCallback((): Set<number> => {
+    const set = new Set<number>(visiblePagesRef.current);
+    if (capsulePageRef.current !== null) set.add(capsulePageRef.current);
+    if (jumpTargetPageRef.current !== null) set.add(jumpTargetPageRef.current);
+    if (typeof window !== "undefined") {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const anchor = sel.getRangeAt(0).commonAncestorContainer;
+        const el = anchor instanceof Element ? anchor : anchor.parentElement;
+        const pageEl = el?.closest?.(".ds-pdf-page[data-page]") as HTMLElement | null;
+        const p = pageEl ? Number(pageEl.dataset.page) : NaN;
+        if (Number.isFinite(p)) set.add(p);
+      }
+    }
+    return set;
+  }, []);
 
   const handleSelectOverlay = useCallback((item: PageOverlayItem, clientY: number) => {
     const hostTop = hostRef.current?.getBoundingClientRect().top ?? 0;
@@ -491,18 +788,131 @@ export function PdfReviewView({
   }, []);
 
   const handlePageDoubleClick = useCallback((p: number, x: number, y: number) => {
+    const id = loadedIdentityRef.current;
+    // Block inverse jump while the displayed PDF still belongs to an older rootFile.
+    if (!id || id.rootFile !== rootFileRef.current) return;
     const meta = pageMapRef.current.get(p) ?? { page: p, width: 612, height: 792 };
-    onJumpToSourceRef.current?.(p, x, y, { width: meta.width, height: meta.height });
+    onJumpToSourceRef.current?.(p, x, y, { width: meta.width, height: meta.height }, id);
   }, []);
 
-  const handleActualPageSize = useCallback((pageNum: number, width: number, height: number) => {
+  // Batch mixed-size page corrections (every 120ms) so SyncTeX forward sync runs once per batch.
+  const pendingSizesRef = useRef<Map<number, { width: number; height: number }>>(new Map());
+  const pendingSizesGenRef = useRef(0);
+  const sizeFlushTimerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(sizeFlushTimerRef.current), []);
+
+  const handleActualPageSize = useCallback((pageNum: number, width: number, height: number, gen: number) => {
+    if (gen !== docGenRef.current) return;
     const prev = pageMapRef.current.get(pageNum);
     if (prev && Math.abs(prev.width - width) <= 1.5 && Math.abs(prev.height - height) <= 1.5) return;
+    if (pendingSizesGenRef.current !== gen) {
+      pendingSizesRef.current.clear();
+      pendingSizesGenRef.current = gen;
+    }
     pageMapRef.current.set(pageNum, { page: pageNum, width, height });
-    setPages((list) => list.map((m) => (m.page === pageNum ? { page: pageNum, width, height } : m)));
-    const sizesRecord: Record<string, { width: number; height: number }> = {};
-    for (const [p, m] of pageMapRef.current) sizesRecord[String(p)] = { width: m.width, height: m.height };
-    onPageSizesRef.current?.(sizesRecord);
+    pendingSizesRef.current.set(pageNum, { width, height });
+    if (sizeFlushTimerRef.current === 0) {
+      const scheduledGen = gen;
+      sizeFlushTimerRef.current = window.setTimeout(() => {
+        sizeFlushTimerRef.current = 0;
+        if (docGenRef.current !== scheduledGen || pendingSizesGenRef.current !== scheduledGen) {
+          pendingSizesRef.current.clear();
+          return;
+        }
+        const batch = pendingSizesRef.current;
+        if (batch.size === 0) return;
+        const snapshot = new Map(batch);
+        batch.clear();
+        setPages((list) =>
+          list.map((m) => {
+            const next = snapshot.get(m.page);
+            return next ? { page: m.page, width: next.width, height: next.height } : m;
+          }),
+        );
+        const sizesRecord: Record<string, { width: number; height: number }> = {};
+        for (const [p, m] of pageMapRef.current) sizesRecord[String(p)] = { width: m.width, height: m.height };
+        onPageSizesRef.current?.(sizesRecord);
+      }, 120);
+    }
+  }, []);
+
+  const zeroDomCanvas = useCallback((pageNum: number) => {
+    const canvas = pageNodesRef.current.get(pageNum)?.querySelector<HTMLCanvasElement>("canvas");
+    if (canvas && (canvas.width !== 0 || canvas.height !== 0)) {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.style.width = "";
+      canvas.style.height = "";
+    }
+  }, []);
+
+  const handleReserveCanvas = useCallback(
+    (pageNum: number, bytes: number, wantsDoubleBuffer: boolean, gen: number): CanvasReservationResult => {
+      if (gen !== docGenRef.current) {
+        return { allowed: false, allowDoubleBuffer: false, evicted: [] };
+      }
+      const res = residencyRef.current.reserveCanvas(pageNum, bytes, wantsDoubleBuffer, gen, getProtectedPages());
+      if (res.evicted.length > 0) {
+        for (const p of res.evicted) {
+          evictedPreloadRef.current.add(p);
+          zeroDomCanvas(p);
+        }
+        const next = residencyRef.current.residentCanvasPages;
+        setResidentCanvasPages((prev) => (sameIntSet(prev, next) ? prev : next));
+        setEvictTick((n) => n + 1);
+      }
+      if (!res.allowed) {
+        evictedPreloadRef.current.add(pageNum);
+      }
+      return res;
+    },
+    [getProtectedPages, zeroDomCanvas],
+  );
+
+  const handleReleaseCanvasReservation = useCallback((pageNum: number, gen: number) => {
+    residencyRef.current.releaseReservation(pageNum, gen);
+  }, []);
+
+  const handleCanvasReady = useCallback(
+    (pageNum: number, bytes: number, gen: number): boolean => {
+      if (gen !== docGenRef.current) return false;
+      const evicted = residencyRef.current.recordCanvas(pageNum, bytes, gen, getProtectedPages());
+      let evictedSelf = false;
+      if (evicted.length > 0) {
+        for (const p of evicted) {
+          evictedPreloadRef.current.add(p);
+          if (p === pageNum) evictedSelf = true;
+          else zeroDomCanvas(p);
+        }
+        setEvictTick((n) => n + 1);
+      }
+      const next = residencyRef.current.residentCanvasPages;
+      setResidentCanvasPages((prev) => (sameIntSet(prev, next) ? prev : next));
+      return evictedSelf;
+    },
+    [getProtectedPages, zeroDomCanvas],
+  );
+
+  const handleTextLayerReady = useCallback(
+    (pageNum: number, gen: number) => {
+      if (gen !== docGenRef.current) return;
+      residencyRef.current.recordTextLayer(pageNum, gen, getProtectedPages());
+      const next = residencyRef.current.residentTextPages;
+      setResidentTextPages((prev) => (sameIntSet(prev, next) ? prev : next));
+    },
+    [getProtectedPages],
+  );
+
+  const handleRegisterPageNode = useCallback((pageNum: number, el: HTMLDivElement | null) => {
+    const prev = pageNodesRef.current.get(pageNum) ?? null;
+    if (prev && prev !== el) {
+      ioRef.current?.unobserve(prev);
+      pageNodesRef.current.delete(pageNum);
+    }
+    if (el) {
+      pageNodesRef.current.set(pageNum, el);
+      ioRef.current?.observe(el);
+    }
   }, []);
 
   // Track scroller width for responsive fit-width zoom (debounced + jitter-filtered to avoid
@@ -529,17 +939,55 @@ export function PdfReviewView({
     };
   }, []);
 
+  // Destroy the currently active PDF.js document only on unmount or after a replacement succeeds.
+  useEffect(
+    () => () => {
+      const prev = activeDocRef.current;
+      activeDocRef.current = null;
+      void (prev as { destroy?: () => Promise<void> } | null)?.destroy?.().catch(() => {});
+    },
+    [],
+  );
+
+  // Clear stale selection capsule/drag when rootFile changes before the new PDF loads.
+  useEffect(() => {
+    if (loadedRootFile !== null && loadedRootFile !== rootFile) {
+      setCapsule(null);
+      setDragRegion(null);
+    }
+  }, [rootFile, loadedRootFile]);
+
   // Load PDF document via authenticated fetch + real Blob Web Worker (O(1) initial page open).
   useEffect(() => {
     if (!pdfUrl) {
+      docGenRef.current += 1;
+      loadedIdentityRef.current = null;
+      onLoadedIdentityRef.current?.(null);
+      window.clearTimeout(sizeFlushTimerRef.current);
+      sizeFlushTimerRef.current = 0;
+      pendingSizesRef.current.clear();
+      if (scrollRestoreRafRef.current) {
+        cancelAnimationFrame(scrollRestoreRafRef.current);
+        scrollRestoreRafRef.current = 0;
+      }
+      const prev = activeDocRef.current;
+      activeDocRef.current = null;
+      void (prev as { destroy?: () => Promise<void> } | null)?.destroy?.().catch(() => {});
+      setLoadedVersion(null);
+      setLoadedRootFile(null);
       setPdfDoc(null);
       setPages([]);
+      setCapsule(null);
+      setDragRegion(null);
+      setJumpTargetPage(null);
       return;
     }
     let cancelled = false;
+    const requestVersion = pdfVersion;
+    const requestRootFile = rootFile;
     const ac = new AbortController();
     let loadingTask: { destroy(): Promise<void>; promise: Promise<PdfDocumentProxy> } | null = null;
-    let loadedDoc: PdfDocumentProxy | null = null;
+    let installed = false;
     const savedScrollTop = scrollerRef.current?.scrollTop ?? 0;
 
     void (async () => {
@@ -563,11 +1011,13 @@ export function PdfReviewView({
           void (doc as { destroy?: () => Promise<void> }).destroy?.();
           return;
         }
-        loadedDoc = doc;
         // O(1) instant open: probe page 1 only and seed remaining pages with page 1 dimensions
         // (lazy per-page correction runs when a differently-sized page enters the viewport).
         const firstPage = await doc.getPage(1);
-        if (cancelled) return;
+        if (cancelled) {
+          void (doc as { destroy?: () => Promise<void> }).destroy?.();
+          return;
+        }
         const firstVp = firstPage.getViewport({ scale: 1 });
         const metas: PageMeta[] = [];
         const sizesRecord: Record<string, { width: number; height: number }> = {};
@@ -578,16 +1028,68 @@ export function PdfReviewView({
           pMap.set(p, meta);
           sizesRecord[String(p)] = { width: firstVp.width, height: firstVp.height };
         }
+        const nextGen = docGenRef.current + 1;
+        docGenRef.current = nextGen;
+        const nextIdentity: PdfLoadedIdentity = {
+          rootFile: requestRootFile,
+          pdfVersion: requestVersion,
+          docGen: nextGen,
+        };
+        loadedIdentityRef.current = nextIdentity;
+        onLoadedIdentityRef.current?.(nextIdentity);
+        // Destroy previous PDF.js document ONLY after the new document is ready to mount.
+        const prevDoc = activeDocRef.current;
+        activeDocRef.current = doc;
+        installed = true;
+        if (prevDoc && prevDoc !== doc) {
+          void (prevDoc as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});
+        }
+        window.clearTimeout(sizeFlushTimerRef.current);
+        sizeFlushTimerRef.current = 0;
+        pendingSizesRef.current.clear();
+        pendingSizesGenRef.current = nextGen;
+        if (scrollRestoreRafRef.current) {
+          cancelAnimationFrame(scrollRestoreRafRef.current);
+          scrollRestoreRafRef.current = 0;
+        }
+        canvasQueueRef.current.clear();
+        textQueueRef.current.clear();
+        residencyRef.current.reset(nextGen);
+        evictedPreloadRef.current.clear();
         pageMapRef.current = pMap;
-        intersectingPagesRef.current.clear();
+        intersectingRatiosRef.current.clear();
+        // Estimate the landing page from savedScrollTop so a recompile restores right at the
+        // user's reading position instead of always booting from pages 1–2.
+        const estScale =
+          zoomMode === "fixed"
+            ? fixedScale
+            : Math.max(0.55, Math.min(2.2, (containerWidth - 40) / (firstVp.width || 612)));
+        const estPageH = Math.max(120, firstVp.height * estScale + 16);
+        const landingPage = savedScrollTop > 0
+          ? Math.max(1, Math.min(doc.numPages, Math.floor(savedScrollTop / estPageH) + 1))
+          : 1;
+        const initialSeed = new Set<number>([landingPage]);
+        if (landingPage + 1 <= doc.numPages) initialSeed.add(landingPage + 1);
         setLoadError(null);
+        setCapsule(null);
+        setDragRegion(null);
+        setJumpTargetPage(null);
+        setLoadedVersion(requestVersion);
+        setLoadedRootFile(requestRootFile);
         setPdfDoc(doc);
+        setDocGen(nextGen);
         setPages(metas);
-        setVisiblePages(new Set(metas.slice(0, 2).map((m) => m.page)));
+        setCurrentPage(landingPage);
+        setVisiblePages(initialSeed);
+        setResidentCanvasPages(new Set());
+        setResidentTextPages(new Set());
         onPageSizesRef.current?.(sizesRecord);
         if (savedScrollTop > 0) {
-          requestAnimationFrame(() => {
-            if (scrollerRef.current) scrollerRef.current.scrollTop = savedScrollTop;
+          scrollRestoreRafRef.current = requestAnimationFrame(() => {
+            scrollRestoreRafRef.current = 0;
+            if (docGenRef.current === nextGen && scrollerRef.current) {
+              scrollerRef.current.scrollTop = savedScrollTop;
+            }
           });
         }
       } catch (err) {
@@ -600,10 +1102,15 @@ export function PdfReviewView({
     return () => {
       cancelled = true;
       ac.abort();
-      void loadingTask?.destroy().catch(() => {});
-      void (loadedDoc as { destroy?: () => Promise<void> } | null)?.destroy?.().catch(() => {});
+      if (scrollRestoreRafRef.current) {
+        cancelAnimationFrame(scrollRestoreRafRef.current);
+        scrollRestoreRafRef.current = 0;
+      }
+      if (!installed) {
+        void loadingTask?.destroy().catch(() => {});
+      }
     };
-  }, [pdfUrl, pdfVersion, workerUrl]);
+  }, [pdfUrl, pdfVersion, rootFile, workerUrl]);
 
   // Auto-open error drawer when a real compile fails with errors; collapse when compile succeeds
   useEffect(() => {
@@ -617,66 +1124,186 @@ export function PdfReviewView({
     }
   }, [compileResult]);
 
-  // IntersectionObserver for strict bounded virtualization (at most intersecting + ±1 buffer)
-  // with zero React re-renders when visible page membership has not changed.
+  // Callback-ref IntersectionObserver bound to `docGen` so even a same-page-count recompile
+  // re-observes every freshly mounted `.ds-pdf-page` DOM node without stale observers.
   const pageCount = pages.length;
   useEffect(() => {
     const scroller = scrollerRef.current;
-    if (!scroller || pageCount === 0 || typeof IntersectionObserver === "undefined") return;
-    const intersecting = intersectingPagesRef.current;
+    if (!scroller || pageCount === 0 || docGen === 0 || typeof IntersectionObserver === "undefined") return;
+    const activeGen = docGen;
+    const ratios = intersectingRatiosRef.current;
+    ratios.clear();
     const io = new IntersectionObserver(
       (entries) => {
-        let bestPage = -1;
-        let bestRatio = 0;
+        if (docGenRef.current !== activeGen) return;
         for (const entry of entries) {
           const p = Number((entry.target as HTMLElement).dataset.page);
           if (!Number.isFinite(p)) continue;
           if (entry.isIntersecting) {
-            intersecting.add(p);
-            if (entry.intersectionRatio > bestRatio) {
-              bestRatio = entry.intersectionRatio;
-              bestPage = p;
-            }
+            ratios.set(p, entry.intersectionRatio);
           } else {
-            intersecting.delete(p);
+            ratios.delete(p);
+          }
+        }
+        let bestPage = -1;
+        let bestRatio = -1;
+        for (const [p, r] of ratios) {
+          if (r > bestRatio) {
+            bestRatio = r;
+            bestPage = p;
           }
         }
         if (bestPage > 0 && bestPage !== currentPageRef.current) {
           setCurrentPage(bestPage);
         }
         const next = new Set<number>();
-        if (intersecting.size > 0) {
-          let minP = Infinity;
-          let maxP = -Infinity;
-          for (const p of intersecting) {
-            next.add(p);
-            if (p < minP) minP = p;
-            if (p > maxP) maxP = p;
-          }
-          if (minP > 1) next.add(minP - 1);
-          if (maxP < pageCount) next.add(maxP + 1);
+        if (ratios.size > 0) {
+          for (const p of ratios.keys()) next.add(p);
         } else {
           next.add(Math.max(1, Math.min(pageCount, currentPageRef.current)));
         }
+        residencyRef.current.touchVisible(next);
         setVisiblePages((prev) => (sameIntSet(prev, next) ? prev : next));
       },
-      { root: scroller, rootMargin: "160px 0px", threshold: [0, 0.25] },
+      { root: scroller, rootMargin: "0px", threshold: [0, 0.25, 0.5, 0.75] },
     );
-    for (const el of Array.from(scroller.querySelectorAll<HTMLElement>(".ds-pdf-page[data-page]"))) {
+    ioRef.current = io;
+    for (const el of pageNodesRef.current.values()) {
       io.observe(el);
     }
-    return () => io.disconnect();
-  }, [pageCount]);
+    return () => {
+      if (ioRef.current === io) ioRef.current = null;
+      io.disconnect();
+    };
+  }, [pageCount, docGen]);
+
+  // Passive scroll velocity & direction detector: pauses TextLayer creation and trims concurrency
+  // during high-speed flings, then resumes full fidelity 150ms after scrolling settles.
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    let lastTop = scroller.scrollTop;
+    let lastTs = performance.now();
+    let rafId = 0;
+    let settleTimer = 0;
+    let fastNow = false;
+    let dirNow: 1 | -1 = 1;
+
+    const onScroll = () => {
+      setCapsule((prev) => (prev ? null : prev));
+      if (rafId === 0) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          const now = performance.now();
+          const curTop = scroller.scrollTop;
+          const dt = Math.max(1, now - lastTs);
+          const dy = curTop - lastTop;
+          lastTop = curTop;
+          lastTs = now;
+          if (Math.abs(dy) >= 2) {
+            const nextDir: 1 | -1 = dy >= 0 ? 1 : -1;
+            if (nextDir !== dirNow) {
+              dirNow = nextDir;
+              setScrollDirection(nextDir);
+            }
+          }
+          const speed = Math.abs(dy) / dt; // CSS px / ms
+          if (speed > 1.6 && !fastNow) {
+            fastNow = true;
+            canvasQueueRef.current.setMaxConcurrency(1);
+            textQueueRef.current.setPaused(true);
+            setFastScrolling(true);
+          }
+          window.clearTimeout(settleTimer);
+          settleTimer = window.setTimeout(() => {
+            settleTimer = 0;
+            setJumpTargetPage(null);
+            if (fastNow) {
+              fastNow = false;
+              canvasQueueRef.current.setMaxConcurrency(2);
+              textQueueRef.current.setPaused(false);
+              setFastScrolling(false);
+            }
+          }, 150);
+        });
+      }
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      canvasQueueRef.current.setMaxConcurrency(2);
+      textQueueRef.current.setPaused(false);
+    };
+  }, []);
+
+  const effectiveScale = useMemo(() => {
+    if (zoomMode === "fixed") return fixedScale;
+    const baseWidth = pages[0]?.width ?? 612;
+    return Math.max(0.55, Math.min(2.2, (containerWidth - 40) / baseWidth));
+  }, [zoomMode, fixedScale, pages, containerWidth]);
+
+  // Immediately release stale off-screen canvases on zoom/DPR changes so double-buffered re-renders
+  // stay well inside peak GPU memory budgets.
+  useEffect(() => {
+    if (docGen === 0) return;
+    const evicted = residencyRef.current.evictAllExcept(getProtectedPages());
+    if (evicted.length > 0) {
+      for (const p of evicted) {
+        zeroDomCanvas(p);
+      }
+      const next = residencyRef.current.residentCanvasPages;
+      setResidentCanvasPages((prev) => (sameIntSet(prev, next) ? prev : next));
+    }
+  }, [docGen, effectiveScale, devicePixelRatio, getProtectedPages, zeroDomCanvas]);
+
+  const estimatedPageBytes = useMemo(() => {
+    const sample = pages[Math.max(0, Math.min(pages.length - 1, currentPage - 1))] ?? pages[0];
+    if (!sample) return undefined;
+    const dpr = clampPdfDpr(sample.width, sample.height, effectiveScale, devicePixelRatio);
+    return estimatePdfCanvasBytes(sample.width, sample.height, effectiveScale, dpr);
+  }, [pages, currentPage, effectiveScale, devicePixelRatio]);
+
+  const windowPlan = useMemo(
+    () =>
+      residencyRef.current.planWindow({
+        visiblePages,
+        pageCount,
+        direction: scrollDirection,
+        fastScrolling,
+        targetPage: jumpTargetPage,
+        currentPage,
+        estimatedPageBytes,
+      }),
+    [visiblePages, pageCount, scrollDirection, fastScrolling, jumpTargetPage, currentPage, estimatedPageBytes],
+  );
+
+  // Drop stale queued (not yet started) renders outside the active window so rapid scrolling never backlogs.
+  useEffect(() => {
+    const activeGen = docGen;
+    canvasQueueRef.current.dropWhere((key) => {
+      const m = /^c:(\d+):(\d+)$/.exec(key);
+      if (!m) return false;
+      return Number(m[1]) !== activeGen || !windowPlan.renderPages.has(Number(m[2]));
+    });
+    textQueueRef.current.dropWhere((key) => {
+      const m = /^t:(\d+):(\d+)$/.exec(key);
+      if (!m) return false;
+      return Number(m[1]) !== activeGen || !windowPlan.textRenderPages.has(Number(m[2]));
+    });
+  }, [docGen, windowPlan]);
 
   // Scroll to page when `flashTarget` triggers (source -> PDF forward sync)
   useEffect(() => {
     if (!flashTarget || !scrollerRef.current) return;
+    activateJumpTarget(flashTarget.page);
     const pageEl = scrollerRef.current.querySelector<HTMLElement>(`.ds-pdf-page[data-page="${flashTarget.page}"]`);
     if (pageEl) {
       pageEl.scrollIntoView({ block: "center", behavior: "smooth" });
       setCurrentPage(flashTarget.page);
     }
-  }, [flashTarget]);
+  }, [flashTarget, activateJumpTarget]);
 
   // Scroll to page ONLY when `activeId` itself changes (never fight user scrolling on unrelated re-renders)
   useEffect(() => {
@@ -685,15 +1312,10 @@ export function PdfReviewView({
     const activeThread = threadsRef.current.find((t) => t.id === activeId);
     const page = hits?.[0]?.page ?? activeThread?.anchor?.pdfHint?.page;
     if (!page) return;
+    activateJumpTarget(page);
     const pageEl = scrollerRef.current.querySelector<HTMLElement>(`.ds-pdf-page[data-page="${page}"]`);
     pageEl?.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [activeId]);
-
-  const effectiveScale = useMemo(() => {
-    if (zoomMode === "fixed") return fixedScale;
-    const baseWidth = pages[0]?.width ?? 612;
-    return Math.max(0.55, Math.min(2.2, (containerWidth - 40) / baseWidth));
-  }, [zoomMode, fixedScale, pages, containerWidth]);
+  }, [activeId, activateJumpTarget]);
 
   // Group all comment & mark overlays by 1-based page number
   const overlaysByPage = useMemo(() => {
@@ -727,7 +1349,7 @@ export function PdfReviewView({
         (!syncHits ||
           syncHits.length === 0 ||
           (syncHits.some((h) => h.page === hint!.page) &&
-            (hint!.pdfVersion ? hint!.pdfVersion === pdfVersion : hint!.kind === "region")));
+            (hint!.pdfVersion ? hint!.pdfVersion === loadedVersion : hint!.kind === "region")));
 
       if (useHint && hint) {
         push(hint.page, { id: t.id, kind: "comment", rects: hint.rects, statusClass, region: hint.kind === "region", title });
@@ -748,7 +1370,7 @@ export function PdfReviewView({
         (!syncHits ||
           syncHits.length === 0 ||
           (syncHits.some((h) => h.page === hint!.page) &&
-            (hint!.pdfVersion ? hint!.pdfVersion === pdfVersion : hint!.kind === "region")));
+            (hint!.pdfVersion ? hint!.pdfVersion === loadedVersion : hint!.kind === "region")));
       if (useHint && hint) {
         push(hint.page, { id: m.id, kind: "mark", rects: hint.rects, statusClass, title });
       } else if (syncHits && syncHits.length > 0) {
@@ -758,7 +1380,7 @@ export function PdfReviewView({
       }
     }
     return map;
-  }, [threads, marks, activeId, threadPdfBoxes, markPdfBoxes, pdfVersion]);
+  }, [threads, marks, activeId, threadPdfBoxes, markPdfBoxes, loadedVersion]);
 
   // Text selection mouseup → show floating `.ds-capsule`
   const handleScrollerMouseUp = useCallback(
@@ -774,7 +1396,10 @@ export function PdfReviewView({
         const w = Math.abs(dragRegion.curX - dragRegion.startX);
         const h = Math.abs(dragRegion.curY - dragRegion.startY);
         const page = dragRegion.page;
+        const dragGen = dragRegion.docGen;
+        const id = loadedIdentityRef.current;
         setDragRegion(null);
+        if (!id || dragGen !== id.docGen || id.rootFile !== rootFileRef.current) return;
         if (box && w * box.width >= 12 && h * box.height >= 12) {
           const meta = pageMapRef.current.get(page) ?? { page, width: 612, height: 792 };
           const panelTop = hostBox ? Math.max(8, box.top + y * box.height - hostBox.top) : 8;
@@ -783,12 +1408,20 @@ export function PdfReviewView({
             rect: { x, y, w, h },
             pageSize: { width: meta.width, height: meta.height },
             panelTop,
+            docGen: id.docGen,
+            pdfVersion: id.pdfVersion,
+            rootFile: id.rootFile,
           });
           setRegionMode(false);
         }
         return;
       }
 
+      const id = loadedIdentityRef.current;
+      if (!id || id.rootFile !== rootFileRef.current) {
+        setCapsule(null);
+        return;
+      }
       const sel = window.getSelection();
       const text = sel?.toString().trim() ?? "";
       if (!sel || sel.isCollapsed || text.length === 0 || sel.rangeCount === 0) {
@@ -804,6 +1437,10 @@ export function PdfReviewView({
       const scroller = scrollerRef.current;
       const host = hostRef.current;
       if (!pageEl || !scroller || !host) {
+        setCapsule(null);
+        return;
+      }
+      if (pageEl.querySelector(".textLayer")?.getAttribute("data-stale") === "true") {
         setCapsule(null);
         return;
       }
@@ -833,6 +1470,7 @@ export function PdfReviewView({
       setCapsule({
         top: visibleTop >= 44 ? contentTop - 34 : contentTop + bound.height + 6,
         left: Math.max(8, Math.min(bound.left - scrollerBox.left + scroller.scrollLeft, scroller.clientWidth - 260)),
+        docGen: id.docGen,
         payload: {
           page: pageNum,
           x: clamp01(first.x + first.w / 2),
@@ -841,6 +1479,9 @@ export function PdfReviewView({
           selectedText: text,
           pageSize: { width: meta.width, height: meta.height },
           panelTop: Math.max(8, bound.top - hostBox.top),
+          docGen: id.docGen,
+          pdfVersion: id.pdfVersion,
+          rootFile: id.rootFile,
         },
       });
     },
@@ -851,6 +1492,8 @@ export function PdfReviewView({
     (page: number, e: React.MouseEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
       if (!regionMode && !e.altKey) return;
+      const id = loadedIdentityRef.current;
+      if (!id || id.rootFile !== rootFileRef.current) return;
       const pageEl = e.currentTarget;
       const box = pageEl.getBoundingClientRect();
       if (box.width <= 0 || box.height <= 0) return;
@@ -858,7 +1501,7 @@ export function PdfReviewView({
       setCapsule(null);
       const x = clamp01((e.clientX - box.left) / box.width);
       const y = clamp01((e.clientY - box.top) / box.height);
-      setDragRegion({ page, startX: x, startY: y, curX: x, curY: y });
+      setDragRegion({ page, docGen: id.docGen, startX: x, startY: y, curX: x, curY: y });
     },
     [regionMode],
   );
@@ -878,9 +1521,28 @@ export function PdfReviewView({
 
   const jumpToPage = (targetPage: number) => {
     const clamped = Math.max(1, Math.min(pages.length, targetPage));
+    activateJumpTarget(clamped);
     const el = scrollerRef.current?.querySelector<HTMLElement>(`.ds-pdf-page[data-page="${clamped}"]`);
     el?.scrollIntoView({ block: "start", behavior: "smooth" });
     setCurrentPage(clamped);
+  };
+
+  const planKey = `${docGen}:${effectiveScale.toFixed(3)}:${devicePixelRatio}:${jumpTargetPage ?? ""}:${Array.from(visiblePages).sort((a, b) => a - b).join(",")}`;
+  if (lastPlanKeyRef.current !== planKey) {
+    lastPlanKeyRef.current = planKey;
+    evictedPreloadRef.current.clear();
+  }
+
+  const triggerCapsuleAction = (action: "comment" | "mark" | "edit" | "ask") => {
+    if (!capsule || !onTextAction) return;
+    const id = loadedIdentityRef.current;
+    if (!id || capsule.docGen !== id.docGen || id.rootFile !== rootFileRef.current) {
+      setCapsule(null);
+      return;
+    }
+    onTextAction(action, capsule.payload);
+    window.getSelection()?.removeAllRanges();
+    setCapsule(null);
   };
 
   const errorCount = compileResult?.errors.length ?? 0;
@@ -1053,7 +1715,6 @@ export function PdfReviewView({
         className={`ds-pdf-scroller${regionMode ? " ds-pdf-region-mode" : ""}`}
         onMouseUp={handleScrollerMouseUp}
         onMouseMove={handleScrollerMouseMove}
-        onScroll={() => setCapsule(null)}
       >
         {capsule && onTextAction && (
           <div
@@ -1066,11 +1727,7 @@ export function PdfReviewView({
               type="button"
               className="ds-capsule-btn ds-capsule-comment"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onTextAction("comment", capsule.payload);
-                window.getSelection()?.removeAllRanges();
-                setCapsule(null);
-              }}
+              onClick={() => triggerCapsuleAction("comment")}
             >
               批注
             </button>
@@ -1078,11 +1735,7 @@ export function PdfReviewView({
               type="button"
               className="ds-capsule-btn ds-capsule-mark"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onTextAction("mark", capsule.payload);
-                window.getSelection()?.removeAllRanges();
-                setCapsule(null);
-              }}
+              onClick={() => triggerCapsuleAction("mark")}
             >
               标记
             </button>
@@ -1090,11 +1743,7 @@ export function PdfReviewView({
               type="button"
               className="ds-capsule-btn ds-capsule-edit"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onTextAction("edit", capsule.payload);
-                window.getSelection()?.removeAllRanges();
-                setCapsule(null);
-              }}
+              onClick={() => triggerCapsuleAction("edit")}
             >
               改写 ⌘K
             </button>
@@ -1102,11 +1751,7 @@ export function PdfReviewView({
               type="button"
               className="ds-capsule-btn ds-capsule-ask"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onTextAction("ask", capsule.payload);
-                window.getSelection()?.removeAllRanges();
-                setCapsule(null);
-              }}
+              onClick={() => triggerCapsuleAction("ask")}
             >
               提问
             </button>
@@ -1146,15 +1791,34 @@ export function PdfReviewView({
                     h: Math.abs(dragRegion.curY - dragRegion.startY),
                   }
                 : null;
+            const isProtectedCanvas = visiblePages.has(meta.page) || meta.page === jumpTargetPage || capsulePageRef.current === meta.page;
+            const isResidentCanvas = residentCanvasPages.has(meta.page);
+            const shouldRenderCanvas =
+              windowPlan.renderPages.has(meta.page) && (isProtectedCanvas || !evictedPreloadRef.current.has(meta.page));
+            const keepCanvas = isProtectedCanvas || isResidentCanvas;
+            const isResidentText = residentTextPages.has(meta.page);
+            const shouldRenderText = windowPlan.textRenderPages.has(meta.page);
+            const keepText = visiblePages.has(meta.page) || isResidentText || capsulePageRef.current === meta.page;
+            const renderPriority = windowPlan.priorities.get(meta.page) ?? 10;
             return (
               <PdfPageView
-                key={`${pdfVersion ?? "v0"}-${meta.page}`}
+                key={`${docGen}-${meta.page}`}
                 pdfjs={pdfjs}
                 doc={pdfDoc}
-                renderQueue={renderQueueRef.current}
+                docGen={docGen}
+                pdfVersion={loadedVersion}
+                canvasQueue={canvasQueueRef.current}
+                textQueue={textQueueRef.current}
                 meta={meta}
                 scale={effectiveScale}
-                visible={visiblePages.has(meta.page)}
+                devicePixelRatio={devicePixelRatio}
+                shouldRenderCanvas={shouldRenderCanvas}
+                keepCanvas={keepCanvas}
+                isResidentCanvas={isResidentCanvas}
+                shouldRenderText={shouldRenderText}
+                keepText={keepText}
+                isResidentText={isResidentText}
+                renderPriority={renderPriority}
                 overlays={overlaysByPage.get(meta.page) ?? EMPTY_OVERLAYS}
                 flashRects={flashTarget?.page === meta.page ? flashTarget.rects : EMPTY_RECTS}
                 flashSeq={flashTarget?.seq ?? 0}
@@ -1163,6 +1827,11 @@ export function PdfReviewView({
                 onPageDoubleClick={handlePageDoubleClick}
                 onRegionPointerDown={handleRegionPointerDown}
                 onActualPageSize={handleActualPageSize}
+                onReserveCanvas={handleReserveCanvas}
+                onReleaseCanvasReservation={handleReleaseCanvasReservation}
+                onCanvasReady={handleCanvasReady}
+                onTextLayerReady={handleTextLayerReady}
+                onRegisterNode={handleRegisterPageNode}
               />
             );
           })}

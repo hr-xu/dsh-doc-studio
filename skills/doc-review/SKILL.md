@@ -72,6 +72,19 @@ marks_list({ file: "paper.md" })
 
 For a Markdown suggestion, use `comments_reply` on the corresponding thread. Explain the reason and append one fenced `doc-studio-suggestion` block containing a JSON object with string fields `original` and `replacement`. Copy `original` verbatim from a unique span inside the thread's selected source text. For a file-level note use a unique passage in the document. An empty `replacement` proposes deletion. The human opens the suggestion from the thread and chooses which changes to apply.
 
+## Opening Doc Studio from external Agents (`open_review_studio`)
+
+When running via the standalone MCP server (Codex CLI, Claude Code, Cursor, etc.), you also have
+`open_review_studio({ file?, workdir?, openBrowser? })`:
+
+- Call `open_review_studio({ file })` whenever the user asks to open a draft for human review,
+  or after producing a substantial draft they want to inspect and annotate.
+- It starts a lightweight localhost web server inside the MCP session, launches the user's browser
+  straight to the document, and returns immediately (no timeout).
+- Once the user finishes annotating in the browser and replies in chat, proceed with the standard
+  `comments_list` / `marks_list` / `doc_history_read` loop below; edits you write to disk stream
+  live red/green diffs back into their open browser tab.
+
 ## Typical loop
 
 ```

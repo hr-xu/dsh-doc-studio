@@ -15,6 +15,7 @@ import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType, typ
 import { RangeSetBuilder, StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type Text } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import katex from "katex";
+import { katexHtmlCache, macroSignature, shortHashKey, widgetMetricsCache } from "../render-cache.js";
 
 export interface MathSpan {
   from: number;
@@ -393,9 +394,53 @@ export function extractTexMacros(doc: string): Record<string, string> {
   return macros;
 }
 
+/**
+ * Shared per-immutable-doc viewport math scan cache: `md-live-preview` and `math-preview`
+ * share the exact same `scanMath` result for identical `(doc, tree, kind, from, to)` slices
+ * instead of scanning every visible line twice.
+ */
+const sharedViewportMathCache = new WeakMap<Text, Map<string, { tree: unknown; spans: MathSpan[] }>>();
+
+export function getSharedViewportMath(
+  state: EditorState,
+  from: number,
+  to: number,
+  kind: "md" | "tex",
+): MathSpan[] {
+  const doc = state.doc;
+  const tree = kind === "md" ? syntaxTree(state) : null;
+  const key = `${kind}:${from}:${to}`;
+  let byRange = sharedViewportMathCache.get(doc);
+  if (byRange) {
+    const cached = byRange.get(key);
+    if (cached && cached.tree === tree) return cached.spans;
+  } else {
+    byRange = new Map();
+    sharedViewportMathCache.set(doc, byRange);
+  }
+  const slice = doc.sliceString(from, to);
+  let spans: MathSpan[];
+  if (!slice.includes("$") && (kind !== "tex" || (!slice.includes("\\(") && !slice.includes("\\[") && !slice.includes("\\begin{")))) {
+    spans = [];
+  } else {
+    const excluded = kind === "md" ? mdSyntaxExcludedRanges(state, from, to) : undefined;
+    spans = scanMath(slice, 0, slice.length, kind, excluded);
+  }
+  if (byRange.size >= 64) {
+    const oldest = byRange.keys().next().value;
+    if (oldest !== undefined) byRange.delete(oldest);
+  }
+  byRange.set(key, { tree, spans });
+  return spans;
+}
+
 export function renderKatex(tex: string, display: boolean, macros?: Record<string, string>): string {
+  const cacheKey = `${display ? "D" : "I"}\x00${macroSignature(macros)}\x00${tex}`;
+  const cached = katexHtmlCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let html: string;
   try {
-    return katex.renderToString(tex, {
+    html = katex.renderToString(tex, {
       displayMode: display,
       throwOnError: false,
       strict: "ignore",
@@ -404,8 +449,10 @@ export function renderKatex(tex: string, display: boolean, macros?: Record<strin
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return `<span class="ds-math-error" title="${message.replace(/"/g, "&quot;")}">${escapeHtml(tex)}</span>`;
+    html = `<span class="ds-math-error" title="${message.replace(/"/g, "&quot;")}">${escapeHtml(tex)}</span>`;
   }
+  katexHtmlCache.set(cacheKey, html, html.length * 2 + cacheKey.length * 2);
+  return html;
 }
 
 function escapeHtml(text: string): string {
@@ -413,21 +460,37 @@ function escapeHtml(text: string): string {
 }
 
 export class MathWidget extends WidgetType {
+  private readonly metricsKey: string;
   constructor(
     readonly tex: string,
     readonly display: boolean,
     readonly macros?: Record<string, string>,
   ) {
     super();
+    this.metricsKey = display ? shortHashKey("math", `${macroSignature(macros)}\x00${tex}`) : "";
   }
   override eq(other: MathWidget): boolean {
     return other.tex === this.tex && other.display === this.display && other.macros === this.macros;
+  }
+  override get estimatedHeight(): number {
+    if (!this.display) return -1;
+    const saved = widgetMetricsCache.get(this.metricsKey);
+    if (saved && saved.height > 0) return saved.height;
+    const lineCount = this.tex.split("\n").length;
+    return Math.max(42, Math.min(260, lineCount * 24 + 24));
   }
   override toDOM(): HTMLElement {
     const node = document.createElement(this.display ? "div" : "span");
     node.className = this.display ? "ds-math ds-math-display" : "ds-math ds-math-inline";
     node.dataset.tex = this.tex;
     node.innerHTML = renderKatex(this.tex, this.display, this.macros);
+    if (this.display && typeof requestAnimationFrame !== "undefined") {
+      const key = this.metricsKey;
+      requestAnimationFrame(() => {
+        const h = node.getBoundingClientRect().height;
+        if (h > 8) widgetMetricsCache.set(key, { height: Math.round(h) }, 128);
+      });
+    }
     return node;
   }
   override ignoreEvent(event: Event): boolean {
@@ -539,10 +602,7 @@ export function buildInlineMathDecorations(
     const from = startLine.from;
     const to = endLine.to;
     if (to <= from) continue;
-    const slice = doc.sliceString(from, to);
-    if (!slice.includes("$") && (kind !== "tex" || !slice.includes("\\("))) continue;
-    const excluded = kind === "md" ? mdSyntaxExcludedRanges(state, from, to) : undefined;
-    for (const span of scanMath(slice, 0, slice.length, kind, excluded)) {
+    for (const span of getSharedViewportMath(state, from, to, kind)) {
       if (span.display) continue;
       const absFrom = from + span.from;
       const absTo = from + span.to;
@@ -660,13 +720,17 @@ export function mathPreview(options: MathPreviewOptions): Extension {
     },
     provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
   });
+  const rangeKeyOf = (ranges: ReadonlyArray<{ from: number; to: number }>) =>
+    ranges.map((r) => `${r.from}:${r.to}`).join(",");
   const inlinePlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
       private wasComposing = false;
       private flushScheduled = false;
+      private lastRangeKey: string;
       constructor(view: EditorView) {
         const macros = view.state.field(displayField).macros;
+        this.lastRangeKey = rangeKeyOf(view.visibleRanges);
         this.decorations = buildInlineMathDecorations(view.state, kind, view.visibleRanges, macros);
       }
       update(update: ViewUpdate) {
@@ -691,15 +755,20 @@ export function mathPreview(options: MathPreviewOptions): Extension {
         }
         const prevMacros = update.startState.field(displayField).macros;
         const nextMacros = field.macros;
+        const nextRangeKey = rangeKeyOf(update.view.visibleRanges);
+        const visibleRangesMoved = nextRangeKey !== this.lastRangeKey;
+        // Short-circuit `geometryChanged` (e.g. image load or widget height settlement) when
+        // neither the text, macros, selection, syntax tree, nor visible ranges actually changed.
         if (
           compositionEnded ||
           prevMacros !== nextMacros ||
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
-          update.geometryChanged ||
+          visibleRangesMoved ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
+          this.lastRangeKey = nextRangeKey;
           this.decorations = buildInlineMathDecorations(update.state, kind, update.view.visibleRanges, nextMacros);
         }
       }

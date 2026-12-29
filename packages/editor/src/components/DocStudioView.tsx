@@ -11,12 +11,18 @@ import { EditorView } from "@codemirror/view";
 import { buildAnchor, resolveAnchor, resolveMark, resolveThreads } from "../anchor.js";
 import { HttpError } from "../api.js";
 import { InlineEditSession, cmdKHandlers, type InlineRun, type InlineSessionPhase } from "../extensions/cmd-k.js";
-import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode } from "../extensions/doc-studio.js";
+import { createDocStudioEditor, type DocStudioEditor, type DocKind, type EditorMode, type PendingImageTarget } from "../extensions/doc-studio.js";
 import { measureAnchors, setActiveCommentEffect, setCommentsEffect, setDraftRangeEffect, type AnchorY, type CommentEntry } from "../extensions/comments.js";
 import { setActiveMarkEffect, setMarksEffect, setMarksVisibleKindsEffect, type MarkEntry, type MarkTarget } from "../extensions/marks.js";
 import { CommentDraftController, type DraftSnapshot, type PendingDraft } from "../comment-draft.js";
 import { proposedDocument } from "../thread-suggestion.js";
 import { buildPointer } from "../pointer.js";
+import {
+  buildInsertedImageSnippet,
+  computeTexImagePath,
+  isTexEngineUnsafeImageExt,
+  MAX_IMAGE_UPLOAD_BYTES,
+} from "../image-syntax.js";
 import { loadInlineModelPreference, observeSharedModel, updateSharedModel, type InlineModelPreference } from "../inline-model-preference.js";
 import type { InlineModelsResult } from "../types.js";
 import { applyReview, buildReview, reviewMarkdown, type ReviewUnit } from "../review-model.js";
@@ -57,7 +63,7 @@ import { CommentRail } from "./CommentRail.js";
 import { HistoryPanel } from "./HistoryPanel.js";
 import { FloatingCommentPopover } from "./FloatingCommentPopover.js";
 import { ReadOnlyView } from "./ReadOnlyView.js";
-import { PdfReviewView, type PdfRegionPayload, type PdfSelectionPayload } from "./PdfReviewView.js";
+import { PdfReviewView, type PdfLoadedIdentity, type PdfRegionPayload, type PdfSelectionPayload } from "./PdfReviewView.js";
 import { CmdKPanel, type CmdKMode } from "./CmdKPanel.js";
 import { SidebarIcon, WatchIcon, WorkbenchSidebar, sortWatchedItems } from "./WorkbenchSidebar.js";
 import { isAgentHandledThread, partitionThreads, previousRoundThreadIds, visibleEditorThreads } from "../thread-state.js";
@@ -448,6 +454,201 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   );
   const resolveAssetUrlRef = useRef(resolveAssetUrl);
   resolveAssetUrlRef.current = resolveAssetUrl;
+
+  const readFileAsBase64 = useCallback(
+    (blob: File): Promise<string> =>
+      new Promise((resolve, reject) => {
+        if (typeof FileReader !== "undefined") {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === "string" ? reader.result : "";
+            const comma = result.indexOf(",");
+            if (comma === -1) reject(new Error("无法读取图片数据"));
+            else resolve(result.slice(comma + 1));
+          };
+          reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
+          reader.readAsDataURL(blob);
+          return;
+        }
+        void blob
+          .arrayBuffer()
+          .then((buf) => {
+            const bytes = new Uint8Array(buf);
+            let bin = "";
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+            }
+            resolve(btoa(bin));
+          })
+          .catch(reject);
+      }),
+    [],
+  );
+
+  const imageUploadChainRef = useRef<Promise<void>>(Promise.resolve());
+  /** True while `openFile` is awaiting `adapter.openDoc` so old editor contents cannot accept new image pastes. */
+  const openingRef = useRef(false);
+  /** Incremented only after `replaceDoc` mounts a newly loaded document (distinguishes same-path reloads). */
+  const mountedDocGenRef = useRef(0);
+  const texProjectPendingRef = useRef<{ file: string; promise: Promise<TexProjectInfo | null> } | null>(null);
+
+  const handlePasteOrDropImages = useCallback(
+    (files: File[], target: PendingImageTarget) => {
+      const currentFile = fileRef.current;
+      const editorInstance = editor.current;
+      if (!currentFile || !editorInstance || files.length === 0) return;
+      if (openingRef.current) {
+        showToast("正在切换文档，请稍后再插入图片");
+        return;
+      }
+      const startOpenSeq = openSeqRef.current;
+      const startMountedGen = mountedDocGenRef.current;
+      if (historyCompareRef.current !== null) {
+        showToast("请先退出历史对比模式，再插入图片");
+        return;
+      }
+      if (reviewRef.current !== null || reviewStateRef.current !== null) {
+        showToast("请先完成当前审阅，再插入图片");
+        return;
+      }
+      if (editorInstance.view.state.readOnly || (cmdkRef.current.open && (cmdkRef.current.phase === "streaming" || cmdkRef.current.phase === "done"))) {
+        showToast("当前文档已锁定，暂不能插入图片");
+        return;
+      }
+      if (typeof adapter.uploadAsset !== "function") {
+        showToast("当前环境暂不支持粘贴图片");
+        return;
+      }
+
+      // Capture and track the paste/drop position immediately in CM6 so typing, selecting
+      // elsewhere, or preceding async inserts never overwrite unrelated text.
+      const anchorId = editorInstance.trackPendingImageRange(target.from, target.to);
+      showToast(files.length === 1 ? "正在保存图片…" : `正在保存 ${files.length} 张图片…`);
+
+      const isDocStale = () =>
+        openingRef.current ||
+        fileRef.current !== currentFile ||
+        openSeqRef.current !== startOpenSeq ||
+        mountedDocGenRef.current !== startMountedGen ||
+        editor.current !== editorInstance;
+
+      const run = async () => {
+        const uploaded: Array<{ relPath: string; workspaceRelPath: string }> = [];
+        const errors: string[] = [];
+        try {
+          for (const f of files) {
+            if (isDocStale()) break;
+            if (f.size > MAX_IMAGE_UPLOAD_BYTES) {
+              errors.push(`图片超过 20 MB 限制：${f.name || "剪贴板图片"}`);
+              continue;
+            }
+            try {
+              const dataBase64 = await readFileAsBase64(f);
+              if (isDocStale()) break;
+              const res = await adapter.uploadAsset!({
+                workdir,
+                file: currentFile,
+                dataBase64,
+                ...(f.type ? { mimeType: f.type } : {}),
+                ...(f.name ? { filename: f.name } : {}),
+              });
+              uploaded.push({ relPath: res.relPath, workspaceRelPath: res.workspaceRelPath });
+            } catch (err) {
+              errors.push(err instanceof Error ? err.message : String(err));
+            }
+          }
+
+          // If pasting into a `.tex` file while `texProject` discovery is still running (even when
+          // reusing a previous project cache across subfiles), wait for the active probe first.
+          const docKind = fileKind(currentFile);
+          let resolvedTexProject = texProjectRef.current;
+          if (uploaded.length > 0 && docKind === "tex" && !isDocStale()) {
+            const pending = texProjectPendingRef.current;
+            if (pending && pending.file === currentFile) {
+              resolvedTexProject = (await pending.promise) ?? texProjectRef.current;
+            }
+          }
+
+          const mapped = editor.current === editorInstance ? editorInstance.readPendingImageRange(anchorId) : null;
+          const cmdkLocked = cmdkRef.current.open && (cmdkRef.current.phase === "streaming" || cmdkRef.current.phase === "done");
+          const blocked =
+            isDocStale() ||
+            historyCompareRef.current !== null ||
+            reviewRef.current !== null ||
+            reviewStateRef.current !== null ||
+            editorInstance.view.state.readOnly ||
+            cmdkLocked ||
+            !mapped;
+
+          if (blocked) {
+            if (uploaded.length > 0) {
+              showToast(`已保存 ${uploaded.length} 张图片至原文档 .assets/（因切换文档或当前状态锁定，未自动插入）`);
+            }
+            if (errors.length > 0) setError(errors[0]!);
+            return;
+          }
+
+          if (uploaded.length > 0) {
+            const view = editorInstance.view;
+            const texRootMissing = docKind === "tex" && typeof adapter.texProject === "function" && !resolvedTexProject?.rootFile;
+            const insertPaths =
+              docKind === "tex"
+                ? uploaded.map((item) =>
+                    computeTexImagePath(item.workspaceRelPath, resolvedTexProject?.rootFile, item.relPath),
+                  )
+                : uploaded.map((item) => item.relPath);
+            const snippet = buildInsertedImageSnippet(docKind, insertPaths);
+            const docLen = view.state.doc.length;
+            const origWasSelection = target.from !== target.to;
+            // If the original non-empty selection was edited while uploading, never overwrite user text.
+            const from = origWasSelection && mapped.touched
+              ? Math.max(0, Math.min(docLen, mapped.to))
+              : Math.max(0, Math.min(docLen, mapped.from));
+            const to = origWasSelection && mapped.touched
+              ? from
+              : Math.max(from, Math.min(docLen, mapped.to));
+            const line = view.state.doc.lineAt(from);
+            const onEmptyLine = docKind === "md" && from === line.from && to === line.to && line.text.trim() === "";
+            const insertText = onEmptyLine ? `${snippet}\n\n` : snippet;
+
+            // Only move the user's cursor if it hasn't moved elsewhere during upload.
+            const curSel = view.state.selection.main;
+            const cursorStayedAtTarget = curSel.from === from && curSel.to === to;
+            view.dispatch({
+              changes: { from, to, insert: insertText },
+              ...(cursorStayedAtTarget ? { selection: { anchor: from + insertText.length } } : {}),
+              userEvent: "input.paste",
+            });
+            if (cursorStayedAtTarget) view.focus();
+
+            const skippedNote = target.skippedCount ? `（已跳过 ${target.skippedCount} 个非图片文件）` : "";
+            const texWarn =
+              docKind === "tex" && insertPaths.some((p) => isTexEngineUnsafeImageExt(p))
+                ? "；部分格式可能不被常用 TeX 引擎直接支持"
+                : "";
+            const texRootNote = texRootMissing ? "；未识别到 TeX 主文件，已按当前目录插入" : "";
+            const touchedNote = origWasSelection && mapped.touched ? "（原选区已变更，已改在末尾插入）" : "";
+            const baseMsg = uploaded.length === 1 ? "已保存图片至 .assets/" : `已保存 ${uploaded.length} 张图片至 .assets/`;
+            showToast(`${baseMsg}${skippedNote}${touchedNote}${texRootNote}${texWarn}`);
+          }
+
+          if (errors.length > 0) {
+            setError(errors[0]!);
+          }
+        } finally {
+          if (editor.current === editorInstance) {
+            editorInstance.clearPendingImageRange(anchorId);
+          }
+        }
+      };
+
+      imageUploadChainRef.current = imageUploadChainRef.current.then(run, run);
+    },
+    [adapter, workdir, readFileAsBase64, showToast],
+  );
+  const handlePasteOrDropImagesRef = useRef(handlePasteOrDropImages);
+  handlePasteOrDropImagesRef.current = handlePasteOrDropImages;
   fileRef.current = file;
   threadsRef.current = threads;
   marksRef.current = marks;
@@ -887,6 +1088,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         return false;
       }
       const seq = ++openSeqRef.current;
+      openingRef.current = true;
       // Save previous file's scroll & cursor position before switching in-place.
       const prevFile = fileRef.current;
       const prevView = editor.current?.view;
@@ -953,6 +1155,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setModeTracked("live");
         const initialDoc = payload.updatedDocText ?? payload.content;
         replaceDoc(initialDoc, { preserveScroll: false });
+        mountedDocGenRef.current += 1;
         if (editor.current) editor.current.setKind(fileKind(path));
         applyThreads(payload.threads, initialDoc, payload.marks ?? []);
         setMarkPop(null);
@@ -1003,7 +1206,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         if (openSeqRef.current === seq) setError(e instanceof Error ? e.message : String(e));
         return false;
       } finally {
-        if (openSeqRef.current === seq) setBusy(false);
+        if (openSeqRef.current === seq) {
+          openingRef.current = false;
+          setBusy(false);
+        }
       }
     },
     [adapter, workdir, applyThreads, applySync, replaceDoc, setModeTracked],
@@ -1096,6 +1302,9 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         isCmdKBusy: () => {
           const c = cmdkRef.current;
           return c.open && (c.phase === "streaming" || c.phase === "done");
+        },
+        onPasteOrDropImages: (files, target) => {
+          handlePasteOrDropImagesRef.current(files, target);
         },
       },
       mergeDiff: {
@@ -2769,6 +2978,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
   useEffect(() => {
     window.clearTimeout(texRecompileTimerRef.current);
     if (!file || fileKind(file) !== "tex" || !adapter.texProject) {
+      texProjectPendingRef.current = null;
       texProjectRef.current = null;
       texRootRef.current = "";
       setTexProject(null);
@@ -2803,10 +3013,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
       setMarkPdfBoxes(new Map());
     }
     let alive = true;
-    void (async () => {
+    let probePromise: Promise<TexProjectInfo | null> | null = null;
+    probePromise = (async () => {
       try {
         const proj = await adapter.texProject!(workdir, file);
-        if (!alive || fileRef.current !== file) return;
+        if (!alive || fileRef.current !== file) return null;
         const switchedRoot = Boolean(texRootRef.current && texRootRef.current !== proj.rootFile);
         texProjectRef.current = proj;
         texRootRef.current = proj.rootFile;
@@ -2825,10 +3036,18 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           setTexPdfVersion(proj.pdfVersion);
         }
         void refreshTexAnnotations(proj.rootFile);
+        return proj;
       } catch {
         // leave source mode usable even if project inspection fails
+        return null;
+      } finally {
+        if (probePromise && texProjectPendingRef.current?.promise === probePromise) {
+          texProjectPendingRef.current = null;
+        }
       }
     })();
+    texProjectPendingRef.current = { file, promise: probePromise };
+    void probePromise;
     return () => {
       alive = false;
       window.clearTimeout(texRecompileTimerRef.current);
@@ -2965,38 +3184,77 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
     return () => window.removeEventListener("keydown", onKey);
   }, [kind, texSupported, jumpSourceToPdf, scheduleTexCompile]);
 
+  const texLoadedPdfRef = useRef<PdfLoadedIdentity | null>(null);
+
+  const isStalePdfInteraction = useCallback(
+    (
+      startFile: string,
+      startOpenSeq: number,
+      expectedRoot: string,
+      expectedVersion: string | null,
+      expectedDocGen: number | undefined,
+    ): boolean => {
+      if (fileRef.current !== startFile || openSeqRef.current !== startOpenSeq) return true;
+      const activeRoot = texRootRef.current || startFile;
+      if (expectedRoot && activeRoot !== expectedRoot) return true;
+      if (expectedVersion !== null && (texPdfVersionRef.current || null) !== expectedVersion) return true;
+      if (expectedDocGen !== undefined && texLoadedPdfRef.current && texLoadedPdfRef.current.docGen !== expectedDocGen) {
+        return true;
+      }
+      return false;
+    },
+    [],
+  );
+
   const handlePdfJumpToSource = useCallback(
-    async (page: number, x: number, y: number, pageSize: { width: number; height: number }) => {
+    async (
+      page: number,
+      x: number,
+      y: number,
+      pageSize: { width: number; height: number },
+      identity?: PdfLoadedIdentity,
+    ) => {
       const current = fileRef.current;
       if (!current || !adapter.texInverseSync) return;
+      const startOpenSeq = openSeqRef.current;
+      const expectedRoot = identity?.rootFile ?? (texRootRef.current || current);
+      const expectedVersion = identity ? identity.pdfVersion : (texPdfVersionRef.current || null);
+      const expectedDocGen = identity?.docGen;
+      if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
       try {
         const res = await adapter.texInverseSync({
           workdir,
           file: current,
-          rootFile: texRootRef.current || undefined,
+          rootFile: expectedRoot || undefined,
           page,
           x,
           y,
           kind: "jump",
           pageSize,
         });
+        if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
         if (res.hit) jumpToSourceLine(res.hit.file, res.hit.line);
       } catch {
         // ignore
       }
     },
-    [adapter, workdir, jumpToSourceLine],
+    [adapter, workdir, jumpToSourceLine, isStalePdfInteraction],
   );
 
   const handlePdfTextAction = useCallback(
     async (action: "comment" | "mark" | "edit" | "ask", payload: PdfSelectionPayload) => {
       const current = fileRef.current;
       if (!current || !adapter.texInverseSync) return;
+      const startOpenSeq = openSeqRef.current;
+      const expectedRoot = payload.rootFile ?? (texRootRef.current || current);
+      const expectedVersion = payload.pdfVersion !== undefined ? payload.pdfVersion : (texPdfVersionRef.current || null);
+      const expectedDocGen = payload.docGen;
+      if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
       try {
         const res = await adapter.texInverseSync({
           workdir,
           file: current,
-          rootFile: texRootRef.current || undefined,
+          rootFile: expectedRoot || undefined,
           page: payload.page,
           x: payload.x,
           y: payload.y,
@@ -3005,9 +3263,11 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           kind: "text",
           pageSize: payload.pageSize,
         });
+        // Drop stale SyncTeX results if user switched files, changed rootFile, or recompiled in flight.
+        if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
         const hit = res.hit;
         const targetFile = hit?.file ?? current;
-        const currentPdfVersion = texPdfVersionRef.current || undefined;
+        const currentPdfVersion = expectedVersion || texPdfVersionRef.current || undefined;
         const baseAnchor: TextQuoteAnchor = hit?.anchor ?? {
           exact: payload.selectedText,
           prefix: "",
@@ -3047,18 +3307,23 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [adapter, workdir, jumpToSourceLine],
+    [adapter, workdir, jumpToSourceLine, isStalePdfInteraction],
   );
 
   const handlePdfRegionComment = useCallback(
     async (payload: PdfRegionPayload) => {
       const current = fileRef.current;
       if (!current || !adapter.texInverseSync) return;
+      const startOpenSeq = openSeqRef.current;
+      const expectedRoot = payload.rootFile ?? (texRootRef.current || current);
+      const expectedVersion = payload.pdfVersion !== undefined ? payload.pdfVersion : (texPdfVersionRef.current || null);
+      const expectedDocGen = payload.docGen;
+      if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
       try {
         const res = await adapter.texInverseSync({
           workdir,
           file: current,
-          rootFile: texRootRef.current || undefined,
+          rootFile: expectedRoot || undefined,
           page: payload.page,
           x: payload.rect.x + payload.rect.w / 2,
           y: payload.rect.y + payload.rect.h / 2,
@@ -3066,9 +3331,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
           kind: "region",
           pageSize: payload.pageSize,
         });
+        if (isStalePdfInteraction(current, startOpenSeq, expectedRoot, expectedVersion, expectedDocGen)) return;
         const hit = res.hit;
         const targetFile = hit?.file ?? current;
-        const currentPdfVersion = texPdfVersionRef.current || undefined;
+        const currentPdfVersion = expectedVersion || texPdfVersionRef.current || undefined;
         const baseAnchor: TextQuoteAnchor = hit?.anchor ?? {
           exact: `[PDF P${payload.page} 区域批注]`,
           prefix: "",
@@ -3097,7 +3363,7 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [adapter, workdir],
+    [adapter, workdir, isStalePdfInteraction],
   );
 
   const handleAskAiFixErrors = useCallback(
@@ -4780,7 +5046,10 @@ export const DocStudioView = forwardRef<DocStudioViewHandle, DocStudioViewProps>
                 texPageSizesRef.current = sizes;
                 setTexPageSizesVersion((v) => v + 1);
               }}
-              onJumpToSource={(p, x, y, ps) => void handlePdfJumpToSource(p, x, y, ps)}
+              onLoadedIdentity={(id) => {
+                texLoadedPdfRef.current = id;
+              }}
+              onJumpToSource={(p, x, y, ps, id) => void handlePdfJumpToSource(p, x, y, ps, id)}
               onTextAction={(action, payload) => void handlePdfTextAction(action, payload)}
               onRegionComment={(payload) => void handlePdfRegionComment(payload)}
               onSelectThread={(id, panelTop) => {

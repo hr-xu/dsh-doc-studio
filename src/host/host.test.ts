@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -114,7 +114,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
     return { status: response.status, json: (await response.json()) as any };
   };
 
-  it("registers forty-six exact routes, eight flat tools and the bundled skill", () => {
+  it("registers forty-seven exact routes, eight flat tools and the bundled skill", () => {
     expect([...fake.routes.keys()].sort()).toEqual([
       "GET /api/doc-studio/asset",
       "GET /api/doc-studio/comments",
@@ -129,6 +129,7 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       "GET /api/doc-studio/tex/pdf-worker.mjs",
       "GET /api/doc-studio/tex/project",
       "GET /api/doc-studio/watchlist",
+      "POST /api/doc-studio/asset/upload",
       "POST /api/doc-studio/comments/add",
       "POST /api/doc-studio/comments/delete",
       "POST /api/doc-studio/comments/delete-message",
@@ -600,4 +601,213 @@ describe("Host plugin (plugin.js → dist/host/index.js)", () => {
       globalThis.fetch = originalFetch;
     }
   }, 30_000);
+
+  it("uploads pasted/dropped images into sibling .assets/ and serves them back safely", async () => {
+    // 1x1 transparent PNG
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const nestedDir = join(root, "articles", "post-1");
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, "draft.md"), "# Draft\n");
+
+    const res = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: pngBase64,
+      mimeType: "image/png",
+      filename: "clipboard.png",
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.ok).toBe(true);
+    expect(res.json.relPath).toMatch(/^\.assets\/image-\d{8}-\d{6}-[0-9a-f]{12}\.png$/);
+    expect(res.json.workspaceRelPath).toBe(`articles/post-1/${res.json.relPath}`);
+    expect(res.json.mimeType).toBe("image/png");
+    expect(res.json.bytes).toBeGreaterThan(0);
+
+    // Written atomically into sibling .assets/ and readable via GET /api/doc-studio/asset
+    const onDisk = await readFile(join(nestedDir, res.json.relPath));
+    expect(onDisk.equals(Buffer.from(pngBase64, "base64"))).toBe(true);
+
+    const assetRoute = fake.routes.get("GET /api/doc-studio/asset");
+    const assetUrl = `http://127.0.0.1:62030/api/doc-studio/asset?file=${encodeURIComponent("articles/post-1/draft.md")}&src=${encodeURIComponent(res.json.relPath)}`;
+    const fetched = await assetRoute.fetch(new Request(assetUrl));
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("content-type")).toBe("image/png");
+    expect(fetched.headers.get("cache-control")).toBe("private, no-cache");
+    const uploadEtag = fetched.headers.get("etag");
+    expect(uploadEtag).toBeTruthy();
+    expect(Buffer.from(await fetched.arrayBuffer()).equals(onDisk)).toBe(true);
+
+    // Conditional If-None-Match returns 304 Not Modified without resending bytes
+    const cached304 = await assetRoute.fetch(new Request(assetUrl, { headers: { "if-none-match": uploadEtag! } }));
+    expect(cached304.status).toBe(304);
+
+    // Even files inside `.assets/` immediately revalidate on disk overwrite instead of staying stale
+    const updatedBytes = Buffer.concat([onDisk, Buffer.from([0xde, 0xad, 0xbe, 0xef])]);
+    await writeFile(join(nestedDir, res.json.relPath), updatedBytes);
+    const revalidated = await assetRoute.fetch(new Request(assetUrl, { headers: { "if-none-match": uploadEtag! } }));
+    expect(revalidated.status).toBe(200);
+    expect(revalidated.headers.get("etag")).not.toBe(uploadEtag);
+    expect(Buffer.from(await revalidated.arrayBuffer()).equals(updatedBytes)).toBe(true);
+
+    // Ordinary user-editable image uses `private, no-cache` + ETag and invalidates when modified on disk
+    const editablePng = join(nestedDir, "figure.png");
+    await writeFile(editablePng, onDisk);
+    const figUrl = `http://127.0.0.1:62030/api/doc-studio/asset?file=${encodeURIComponent("articles/post-1/draft.md")}&src=figure.png`;
+    const fig1 = await assetRoute.fetch(new Request(figUrl));
+    expect(fig1.status).toBe(200);
+    expect(fig1.headers.get("cache-control")).toBe("private, no-cache");
+    const figEtag1 = fig1.headers.get("etag")!;
+    const fig304 = await assetRoute.fetch(new Request(figUrl, { headers: { "if-none-match": figEtag1 } }));
+    expect(fig304.status).toBe(304);
+    await writeFile(editablePng, Buffer.concat([onDisk, Buffer.from([0x00, 0x01])]));
+    const fig2 = await assetRoute.fetch(new Request(figUrl, { headers: { "if-none-match": figEtag1 } }));
+    expect(fig2.status).toBe(200);
+    expect(fig2.headers.get("etag")).not.toBe(figEtag1);
+
+    // Reject spoofed magic bytes (text claiming to be image/png)
+    const spoofed = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: Buffer.from("not-a-real-png-header").toString("base64"),
+      mimeType: "image/png",
+    });
+    expect(spoofed.status).toBe(400);
+    expect(spoofed.json.error.code).toBe("INVALID_IMAGE_DATA");
+
+    // Reject unsupported non-image MIME even when filename looks like .png (no unsafe ext fallback)
+    const badMime = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: pngBase64,
+      mimeType: "text/html",
+      filename: "disguised.png",
+    });
+    expect(badMime.status).toBe(400);
+    expect(badMime.json.error.code).toBe("UNSUPPORTED_IMAGE_TYPE");
+
+    // Reject non-AVIF ISO BMFF container (e.g. mp42) masquerading as image/avif; accept valid avif brand
+    const fakeMp4 = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size + ftyp
+      0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00, // mp42 + minor
+      0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d, // mp42 isom
+    ]);
+    const badAvif = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: fakeMp4.toString("base64"),
+      mimeType: "image/avif",
+    });
+    expect(badAvif.status).toBe(400);
+    expect(badAvif.json.error.code).toBe("INVALID_IMAGE_DATA");
+
+    const realAvif = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+      0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31,
+    ]);
+    const okAvif = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: realAvif.toString("base64"),
+      mimeType: "image/avif",
+    });
+    expect(okAvif.status).toBe(200);
+    expect(okAvif.json.relPath).toMatch(/\.avif$/);
+
+    // Reject SVG uploads (paused in v1 for safety; viewing existing SVGs via GET /asset stays supported)
+    const svgUpload = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/draft.md",
+      dataBase64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>').toString("base64"),
+      mimeType: "image/svg+xml",
+      filename: "diagram.svg",
+    });
+    expect(svgUpload.status).toBe(400);
+    expect(svgUpload.json.error.code).toBe("UNSUPPORTED_IMAGE_TYPE");
+
+    // Existing .svg files on disk still serve safely with sandbox CSP via GET /api/doc-studio/asset
+    await writeFile(join(nestedDir, "existing.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    const svgGet = await assetRoute.fetch(
+      new Request(
+        `http://127.0.0.1:62030/api/doc-studio/asset?file=${encodeURIComponent("articles/post-1/draft.md")}&src=existing.svg`,
+      ),
+    );
+    expect(svgGet.status).toBe(200);
+    expect(svgGet.headers.get("content-security-policy")).toBe("sandbox");
+
+    // Reject nonexistent doc, non-md/tex doc, and directory impersonating a .md file
+    const ghostDoc = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "ghost-dir/does-not-exist.md",
+      dataBase64: pngBase64,
+      mimeType: "image/png",
+    });
+    expect(ghostDoc.status).toBe(404);
+    expect(ghostDoc.json.error.code).toBe("DOC_NOT_FOUND");
+
+    await writeFile(join(nestedDir, "notes.txt"), "plain");
+    const badDocExt = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/notes.txt",
+      dataBase64: pngBase64,
+      mimeType: "image/png",
+    });
+    expect(badDocExt.status).toBe(400);
+    expect(badDocExt.json.error.code).toBe("UNSUPPORTED_DOCUMENT");
+
+    const fakeMdDir = join(nestedDir, "dir-as-file.md");
+    await mkdir(fakeMdDir, { recursive: true });
+    const dirAsFile = await call("POST", "/api/doc-studio/asset/upload", {
+      file: "articles/post-1/dir-as-file.md",
+      dataBase64: pngBase64,
+      mimeType: "image/png",
+    });
+    expect(dirAsFile.status).toBe(400);
+    expect(dirAsFile.json.error.code).toBe("NOT_A_FILE");
+
+    // Reject oversized content-length header on upload route, without capping unrelated POST routes like doc/save
+    const uploadRoute = fake.routes.get("POST /api/doc-studio/asset/upload");
+    const tooBig = await uploadRoute.fetch(
+      new Request("http://127.0.0.1:62030/api/doc-studio/asset/upload", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": String(30 * 1024 * 1024) },
+        body: "{}",
+      }),
+    );
+    expect(tooBig.status).toBe(413);
+
+    const saveRoute = fake.routes.get("POST /api/doc-studio/doc/save");
+    const saveWithLargeHeader = await saveRoute.fetch(
+      new Request("http://127.0.0.1:62030/api/doc-studio/doc/save", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": String(30 * 1024 * 1024) },
+        body: JSON.stringify({ file: "articles/post-1/draft.md", content: "# Draft\n" }),
+      }),
+    );
+    expect(saveWithLargeHeader.status).toBe(200);
+
+    // Reject .assets symlink (both outside and inside workdir)
+    const outsideDir = await mkdtemp(join(tmpdir(), "ds-outside-"));
+    try {
+      const symDocDir = join(root, "sym-escape");
+      await mkdir(symDocDir, { recursive: true });
+      await writeFile(join(symDocDir, "note.md"), "# Note\n");
+      await symlink(outsideDir, join(symDocDir, ".assets"));
+      const escaped = await call("POST", "/api/doc-studio/asset/upload", {
+        file: "sym-escape/note.md",
+        dataBase64: pngBase64,
+        mimeType: "image/png",
+      });
+      expect(escaped.status).toBe(400);
+      expect(escaped.json.error.code).toBe("DOC_STUDIO_PATH");
+
+      const insideSymDocDir = join(root, "sym-inside");
+      const insideTarget = join(root, "real-folder");
+      await mkdir(insideSymDocDir, { recursive: true });
+      await mkdir(insideTarget, { recursive: true });
+      await writeFile(join(insideSymDocDir, "note.md"), "# Note\n");
+      await symlink(insideTarget, join(insideSymDocDir, ".assets"));
+      const insideSym = await call("POST", "/api/doc-studio/asset/upload", {
+        file: "sym-inside/note.md",
+        dataBase64: pngBase64,
+        mimeType: "image/png",
+      });
+      expect(insideSym.status).toBe(400);
+      expect(insideSym.json.error.code).toBe("DOC_STUDIO_PATH");
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
 });
