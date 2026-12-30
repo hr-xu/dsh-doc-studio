@@ -7,11 +7,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hr-xu/dsh-doc-studio.git"
+    "url": "git+https://github.com/context-overflow/dsh-doc-studio.git"
   },
-  "homepage": "https://github.com/hr-xu/dsh-doc-studio#readme",
+  "homepage": "https://github.com/context-overflow/dsh-doc-studio#readme",
   "bugs": {
-    "url": "https://github.com/hr-xu/dsh-doc-studio/issues"
+    "url": "https://github.com/context-overflow/dsh-doc-studio/issues"
   },
   "keywords": [
     "dsh",

@@ -153,16 +153,16 @@ dsh plugin --profile web add dsh-doc-studio
 
 - **GitHub Release 固定最新版直链**（无需 npm 镜像时使用）：
   ```text
-  https://github.com/hr-xu/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
+  https://github.com/context-overflow/dsh-doc-studio/releases/latest/download/dsh-doc-studio-latest.tgz
   ```
   或锁定版本直链：
   ```text
-  https://github.com/hr-xu/dsh-doc-studio/releases/download/v0.5.1/dsh-doc-studio-0.5.1.tgz
+  https://github.com/context-overflow/dsh-doc-studio/releases/download/v0.5.1/dsh-doc-studio-0.5.1.tgz
   ```
-- **离线安装**：从 [GitHub Releases](https://github.com/hr-xu/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.5.1.tgz`，将本地绝对路径填入插件输入框或传给 `dsh plugin add`。
+- **离线安装**：从 [GitHub Releases](https://github.com/context-overflow/dsh-doc-studio/releases) 手动下载 `dsh-doc-studio-0.5.1.tgz`，将本地绝对路径填入插件输入框或传给 `dsh plugin add`。
 - **本地开发热更新**：拉取源码并执行 `pnpm build` 后，填入 `link:/path/to/dsh-doc-studio/release/dsh-doc-studio` 安装软链；后续每次 `pnpm build` 都会就地刷新目录内容，无需卸载重装。
 
-> **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 npm 包与 Release 的 `.tgz`（仅含 17 个运行时文件），**请勿直接填写 `github:hr-xu/dsh-doc-studio` 源码地址安装**。
+> **提示**：仓库源码为 monorepo 结构，完整运行产物已精简打包进 npm 包与 Release 的 `.tgz`（仅含 17 个运行时文件），**请勿直接填写 `github:context-overflow/dsh-doc-studio` 源码地址安装**。
 
 #### 安装后开始审阅
 
@@ -201,7 +201,7 @@ pnpm --filter @dsh-doc-studio/core build
 无需安装 DSH，可直接在浏览器中体验完整编辑器与交互（需要 Git、Node.js 24+ 与 pnpm 11+）：
 
 ```bash
-git clone https://github.com/hr-xu/dsh-doc-studio.git
+git clone https://github.com/context-overflow/dsh-doc-studio.git
 cd dsh-doc-studio
 pnpm install --frozen-lockfile
 pnpm playground:dev
@@ -231,7 +231,7 @@ pnpm build       # 构建全部产物并就地更新 release/dsh-doc-studio/ 及
 - 将与宿主无关的 `core` + `editor` 封装为独立本地 Web 工作台（`npx dsh-doc-studio`），方便非 DSH 用户配合 Claude Code / Codex 零门槛使用
 - 针对不可信外部 LaTeX 项目的操作系统级进程沙箱隔离与 PDF 超链接/交叉引用跳转增强
 
-欢迎在 [GitHub Issues](https://github.com/hr-xu/dsh-doc-studio/issues) 分享真实长稿与论文写作中的卡点、功能建议或 Bug 复现。
+欢迎在 [GitHub Issues](https://github.com/context-overflow/dsh-doc-studio/issues) 分享真实长稿与论文写作中的卡点、功能建议或 Bug 复现。
 
 ---
 
